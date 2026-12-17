@@ -34,7 +34,9 @@ public final class RunnerDaemon: @unchecked Sendable {
                 let creds: RunnerCredentials
                 do { creds = try store.credentials(for: rec.name) }
                 catch { log.error("cannot unseal credentials for '\(rec.name)': \(error)"); continue }
-                let slot = try SlotLoop(record: rec, credentials: creds, daemon: self)
+                let context = SlotContext(paths: paths, config: config, http: http, log: log,
+                                          store: store, secrets: secrets)
+                let slot = try SlotLoop(record: rec, credentials: creds, daemon: context)
                 slots.append(slot)
                 group.addTask { try await slot.run() }
             }
@@ -48,16 +50,55 @@ public final class RunnerDaemon: @unchecked Sendable {
     }
 }
 
+/// A job only needs these services. The one-job path has no persistent
+/// registration, vault, or local secrets to load.
+struct SlotContext: Sendable {
+    let paths: Paths
+    let config: RunskiConfig
+    let http: HTTPClient
+    let log: Logger
+    let store: RunnerStore?
+    let secrets: SecretStore?
+}
+
+extension RunnerDaemon {
+    /// Keep the one-job registration in memory. The temporary home holds
+    /// only the job's workspace, tools, and logs. Never open the user's vault.
+    public static func runOnce(record: RunnerRecord, credentials: RunnerCredentials, log: Logger) async throws {
+        guard record.ephemeral else { throw WorkerError("run-once requires an ephemeral registration") }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("runski-once-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: home) }
+        let paths = Paths(home: home)
+        try paths.ensure()
+        var cfg = RunskiConfig()
+        cfg.exposeLocalSecrets = false
+        let context = SlotContext(paths: paths, config: cfg, http: HTTPClient(), log: log, store: nil, secrets: nil)
+        let slot = try SlotLoop(record: record, credentials: credentials, daemon: context)
+        try await withTaskCancellationHandler {
+            try await slot.run()
+        } onCancel: {
+            Task { await slot.shutdown() }
+        }
+        if !Task.isCancelled && slot.oneJobReported != true {
+            throw WorkerError("ephemeral registration ended without completing a job")
+        }
+    }
+}
+
 /// One registered runner: poll → dispatch → repeat.
 final class SlotLoop: @unchecked Sendable {
     let record: RunnerRecord
-    let daemon: RunnerDaemon
+    let daemon: SlotContext
+    // nil before dispatch. A failed completion report must also stop a one-job slot.
+    private(set) var oneJobReported: Bool?
     let listener: MessageListener
     let log: Logger
     private var currentJob: JobDispatch?
     private let lock = NSLock()
 
-    init(record: RunnerRecord, credentials: RunnerCredentials, daemon: RunnerDaemon) throws {
+    init(record: RunnerRecord, credentials: RunnerCredentials, daemon: SlotContext) throws {
         self.record = record
         self.daemon = daemon
         log = daemon.log.child(record.name)
@@ -75,8 +116,10 @@ final class SlotLoop: @unchecked Sendable {
             } catch let e as ListenerError {
                 switch e {
                 case .runnerRemoved:
-                    log.error("\(e). Removing local registration for '\(record.name)'.")
-                    try? daemon.store.remove(record.name)
+                    if let store = daemon.store {
+                        log.error("\(e). Removing local registration for '\(record.name)'.")
+                        try? store.remove(record.name)
+                    }
                     return
                 case .sessionConflict, .fatal:
                     log.error("\(e)")
@@ -122,6 +165,7 @@ final class SlotLoop: @unchecked Sendable {
                 await listener.acknowledge(msg)
                 log.info("ignoring message of type \(msg.type)")
             }
+            if oneJobReported != nil { return }
         }
     }
 
@@ -153,7 +197,7 @@ final class SlotLoop: @unchecked Sendable {
     private func dispatch(_ job: AgentJobRequestMessage, runServiceUrl: URL?) async {
         await listener.setStatus(.busy)
         defer { Task { await listener.setStatus(.online) } }
-        let localSecrets = (try? daemon.secrets.all()) ?? [:]
+        let localSecrets = daemon.config.exposeLocalSecrets ? ((try? daemon.secrets?.all()) ?? [:]) : [:]
         let d = JobDispatch(message: job, runServiceUrl: runServiceUrl, slot: self, localSecrets: localSecrets)
         lock.withLock { currentJob = d }
         defer { lock.withLock { currentJob = nil } }
@@ -175,8 +219,11 @@ final class SlotLoop: @unchecked Sendable {
                 }
             }
         }
-        await d.run()
+        let reported = await d.run()
         poller.cancel()
+        if daemon.store == nil {
+            oneJobReported = reported
+        }
     }
 }
 
@@ -195,7 +242,7 @@ final class JobDispatch: @unchecked Sendable {
 
     func cancel() { lock.withLock { runner }?.cancel() }
 
-    func run() async {
+    func run() async -> Bool {
         let log = slot.log
         let daemon = slot.daemon
         let name = message.jobDisplayName ?? message.jobName ?? message.jobId
@@ -254,9 +301,11 @@ final class JobDispatch: @unchecked Sendable {
                 let event = JobCompletedEvent(jobId: message.jobId, requestId: message.requestId ?? 0, result: outcome.result,
                                               outputs: outcome.outputs.isEmpty ? nil : outcome.outputs, actionsEnvironment: nil)
                 try await legacy.raiseJobCompleted(event)
-            }
+            } else { return false }
+            return true
         } catch {
             log.error("failed to report job completion: \(error)")
+            return false
         }
     }
 }

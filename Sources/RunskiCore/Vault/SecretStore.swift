@@ -19,7 +19,13 @@ public final class SecretStore: @unchecked Sendable {
         self.fileURL = directory.appendingPathComponent("secrets.json")
     }
 
-    private func load() -> File {
+    private func load() -> File { Self.load(from: fileURL) }
+
+    public static func names(in directory: URL) -> [String] {
+        load(from: directory.appendingPathComponent("secrets.json")).secrets.keys.sorted()
+    }
+
+    private static func load(from fileURL: URL) -> File {
         guard let data = try? Data(contentsOf: fileURL),
               let file = try? JSONDecoder().decode(File.self, from: data) else { return File() }
         return file

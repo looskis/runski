@@ -72,6 +72,34 @@ runski status
 runski logs
 ```
 
+## Headless jobs and vault access
+
+For a disposable GitHub.com repository job over SSH, use `run-once`. Pipe a
+short-lived repository registration token to stdin from a trusted coordinator.
+The runner keeps its identity in memory, uses a private temporary work directory
+and never opens the persistent vault or exposes local secrets.
+
+```bash
+gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token |
+  ssh studio '~/.local/bin/runski run-once --url https://github.com/acme/app --name studio-ci'
+```
+
+Wait for the runner to come online before dispatching the job. GitHub removes
+the ephemeral registration when the job finishes. If interrupted before
+dispatch, remove the offline registration on GitHub. Check the job conclusion
+on GitHub. A successful process exit indicates the result was reported.
+
+For persistent use, register from the macOS runner user's signed-in session.
+A Mac can advertise a Secure Enclave while key operations are unavailable over
+SSH. In that case Runski reports the access error instead of creating a
+software vault. Sign in to macOS as the runner user, unlock the session and
+try again. Status and secret listing do not initialize a vault.
+
+Existing vaults retain their backend. A software vault stores its key alongside
+the ciphertext. Never delete its key while registered runners or secrets depend
+on it. To change backend, register in a new home and provision secrets there.
+Machines without Secure Enclave support retain the documented software fallback.
+
 ## Local secrets (never leave the Mac)
 
 ```bash

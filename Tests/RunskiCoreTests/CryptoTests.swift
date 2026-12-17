@@ -1,4 +1,5 @@
 import XCTest
+import Security
 @testable import RunskiCore
 
 final class CryptoTests: XCTestCase {
@@ -63,11 +64,82 @@ final class CryptoTests: XCTestCase {
     func testVaultSecureEnclaveIfAvailable() throws {
         guard Vault.secureEnclaveAvailable else { throw XCTSkip("no Secure Enclave") }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("runski-se-\(UUID().uuidString)")
-        let vault = try Vault(directory: dir)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault: Vault
+        do { vault = try Vault(directory: dir) }
+        catch Vault.Error.interactionNotAllowed {
+            XCTAssertNil(try Vault.storedBackend(in: dir))
+            throw XCTSkip("Secure Enclave present but inaccessible in this login session (-25308)")
+        }
         XCTAssertEqual(vault.backend, .secureEnclave)
         let blob = try vault.seal(Data("hello".utf8))
         XCTAssertEqual(try Vault(directory: dir).open(blob), Data("hello".utf8))
-        try? FileManager.default.removeItem(at: dir)
+    }
+
+    func testLockedSessionNeverPersistsSoftware() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertNil(try Vault.storedBackend(in: dir))
+        XCTAssertThrowsError(try Vault(directory: dir, useEnclave: true) {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecInteractionNotAllowed))
+        }) { error in
+            guard case Vault.Error.interactionNotAllowed = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertNil(try Vault.storedBackend(in: dir))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    func testUnexpectedEnclaveErrorIsNotSwallowed() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertThrowsError(try Vault(directory: dir, useEnclave: true) {
+            throw NSError(domain: "fixture", code: 12)
+        }) { error in
+            XCTAssertEqual((error as NSError).domain, "fixture")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    func testExistingSoftwareKeySurvivesHardwareAvailability() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = try Vault(directory: dir, preferSecureEnclave: false)
+        let bytes = try Data(contentsOf: first.keyFileURL)
+        let blob = try first.sealString("compatibility")
+        let reopened = try Vault(directory: dir, useEnclave: true) {
+            XCTFail("Existing key must be reused")
+            throw Vault.Error.enclaveUnavailable
+        }
+        XCTAssertEqual(try reopened.openString(blob), "compatibility")
+        XCTAssertEqual(try Data(contentsOf: first.keyFileURL), bytes)
+        XCTAssertEqual(try Vault.storedBackend(in: dir), .software)
+        let attr = try FileManager.default.attributesOfItem(atPath: first.keyFileURL.path)
+        XCTAssertEqual(attr[.posixPermissions] as? Int, 0o600)
+    }
+
+    func testNoReplacementForMissingOrCorruptKey() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Paths(home: dir).ensure()
+        let key = dir.appendingPathComponent("vault.key")
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("secrets.json"))
+        XCTAssertThrowsError(try Vault(directory: dir, preferSecureEnclave: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: key.path))
+        try Data([0xFF]).write(to: key)
+        XCTAssertThrowsError(try Vault(directory: dir, preferSecureEnclave: false))
+        XCTAssertEqual(try Data(contentsOf: key), Data([0xFF]))
+    }
+
+    func testNoNewKeyOverRunnerRecord() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = Paths(home: dir)
+        try paths.ensure()
+        try FileManager.default.createDirectory(at: paths.runnerDir("prior"), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try Vault(directory: dir, preferSecureEnclave: false))
+        XCTAssertNil(try Vault.storedBackend(in: dir))
     }
 
     func testTimestamps() {

@@ -46,6 +46,19 @@ final class JobRunnerTests: XCTestCase {
                                       steps: steps, fileTable: nil, billingOwnerId: nil, snapshot: nil)
     }
 
+    func testRunOnceRefusesPersistentRegistration() async throws {
+        let (paths, record, _, log) = try makeEnv()
+        defer { try? FileManager.default.removeItem(at: paths.home) }
+        let credentials = RunnerCredentials(clientId: "fixture", authorizationUrl: "https://example.invalid",
+                                            requireFipsCryptography: true, rsaPrivateKeyPKCS1: Data())
+        do {
+            try await RunnerDaemon.runOnce(record: record, credentials: credentials, log: log)
+            XCTFail("Expected an ephemeral-only guard")
+        } catch let error as WorkerError {
+            XCTAssertTrue(error.description.contains("ephemeral"))
+        }
+    }
+
     func testEndToEndScriptJob() async throws {
         let (paths, record, cfg, log) = try makeEnv()
         let steps = [

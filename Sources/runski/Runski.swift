@@ -13,7 +13,7 @@ struct Runski: AsyncParsableCommand {
         Credentials and local secrets are sealed with the Secure Enclave.
         """,
         version: RunskiVersion.current,
-        subcommands: [Register.self, Remove.self, Run.self, Daemon.self, Secrets.self, Status.self, Config.self, Logs.self],
+        subcommands: [Register.self, Remove.self, Run.self, RunOnce.self, Daemon.self, Secrets.self, Status.self, Config.self, Logs.self],
         defaultSubcommand: Status.self)
 }
 
@@ -26,15 +26,16 @@ struct GlobalOptions: ParsableArguments {
 
     var paths: Paths { Paths(home: home.map { URL(fileURLWithPath: $0) }) }
 
-    func environment() throws -> (Paths, RunskiConfig, Vault, RunnerStore, SecretStore, Logger) {
+    func environment(create: Bool = false) throws -> (Paths, RunskiConfig, Vault, RunnerStore, SecretStore, Logger) {
         let p = paths
+        if !create, try Vault.storedBackend(in: p.home) == nil { throw Vault.Error.missingKey }
         try p.ensure()
         var cfg = RunskiConfig.load(p)
         if trace { cfg.trace = true }
         let logger = Logger(level: cfg.trace ? .debug : .info, fileURL: p.logsDir.appendingPathComponent("runski.log"))
         let vault = try Vault(directory: p.home)
         if vault.backend == .software {
-            logger.warn("Secure Enclave unavailable on this machine; using a software key for the vault")
+            logger.warn("This vault uses a software key stored alongside its encrypted files.")
         }
         let store = RunnerStore(paths: p, vault: vault)
         let secrets = SecretStore(vault: vault, directory: p.home)
@@ -66,7 +67,7 @@ extension Runski {
         var ephemeral = false
 
         func run() async throws {
-            let (paths, cfg, _, store, _, log) = try global.environment()
+            let (paths, cfg, _, store, _, log) = try global.environment(create: true)
             _ = try GitHubAPI.scope(for: url)   // validate before touching the network
             let http = HTTPClient()
             if cfg.trace { http.trace = { log.debug($0) } }
@@ -145,6 +146,40 @@ extension Runski {
         }
     }
 
+    struct RunOnce: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "run-once",
+            abstract: "Register from stdin, serve one GitHub job without saving a runner key, then exit.")
+        @Option(name: .long, help: "GitHub repository URL.") var url: String
+        @Option(name: .long, help: "Unique runner name.") var name: String
+        @Option(name: .long, help: "Additional comma-separated labels.") var labels: String = ""
+
+        func run() async throws {
+            guard let u = URLComponents(string: url), u.scheme == "https", u.host == "github.com",
+                  u.user == nil, u.password == nil, u.port == nil, u.query == nil, u.fragment == nil,
+                  case .repo = try GitHubAPI.scope(for: url) else {
+                throw ValidationError("Use https://github.com/owner/repository")
+            }
+            guard name.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", options: .regularExpression) != nil else {
+                throw ValidationError("Invalid runner name")
+            }
+            guard isatty(STDIN_FILENO) == 0, let token = readLine(), !token.isEmpty else {
+                throw ValidationError("Pipe a repository registration token on stdin")
+            }
+            let log = Logger()
+            var opts = Registrar.Options(githubUrl: url, name: name, labels: labels.split(separator: ",").map(String.init))
+            opts.ephemeral = true
+            let registrar = Registrar(http: HTTPClient())
+            let record: RunnerRecord
+            let credentials: RunnerCredentials
+            do { (record, credentials) = try await registrar.register(opts, registrationToken: token) }
+            catch let error as HTTPError { throw ValidationError("Registration failed (HTTP \(error.status))") }
+            let task = Task { try await RunnerDaemon.runOnce(record: record, credentials: credentials, log: log) }
+            let signals = SignalWatcher([SIGINT, SIGTERM]) { task.cancel() }
+            defer { signals.cancel() }
+            try await task.value
+        }
+    }
+
     struct Daemon: ParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Manage the launchd agent (starts at login, restarts on crash).",
                                                         subcommands: [Install.self, Uninstall.self, Restart.self, DaemonStatus.self])
@@ -189,13 +224,13 @@ extension Runski {
             @Option(name: .long, help: "Secret value (prefer piping via stdin).") var value: String?
             func run() throws {
                 guard SecretStore.validate(name: name) else { throw ValidationError("secret names must match [A-Za-z_][A-Za-z0-9_]*") }
-                let (_, _, vault, _, secrets, _) = try global.environment()
                 var v = value
                 if v == nil {
                     if isatty(STDIN_FILENO) != 0 { FileHandle.standardError.write(Data("value for \(name): ".utf8)) }
                     v = readLine(strippingNewline: true)
                 }
                 guard let v, !v.isEmpty else { throw ValidationError("empty value") }
+                let (_, _, vault, _, secrets, _) = try global.environment(create: true)
                 try secrets.set(name, value: v)
                 print("✓ sealed \(name) with \(vault.backend.rawValue) key")
             }
@@ -203,8 +238,7 @@ extension Runski {
         struct List: ParsableCommand {
             @OptionGroup var global: GlobalOptions
             func run() throws {
-                let (_, _, _, _, secrets, _) = try global.environment()
-                let names = secrets.names()
+                let names = SecretStore.names(in: global.paths.home)
                 print(names.isEmpty ? "(no local secrets)" : names.joined(separator: "\n"))
             }
         }
@@ -223,11 +257,13 @@ extension Runski {
         static let configuration = CommandConfiguration(abstract: "Show registered runners, vault backend and daemon state.")
         @OptionGroup var global: GlobalOptions
         func run() throws {
-            let (paths, cfg, vault, store, secrets, _) = try global.environment()
+            let paths = global.paths
+            let cfg = RunskiConfig.load(paths)
+            let backend = try Vault.storedBackend(in: paths.home)
             print("runski \(RunskiVersion.current)  home: \(paths.home.path)")
-            print("vault: \(vault.backend.rawValue)\(Vault.secureEnclaveAvailable ? "" : " (no Secure Enclave on this Mac)")  local secrets: \(secrets.names().count)")
+            print("vault: \(backend?.rawValue ?? "not initialized")\(Vault.secureEnclaveAvailable ? "" : " (no Secure Enclave on this Mac)")  local secrets: \(SecretStore.names(in: paths.home).count)")
             print("daemon: \(Launchd(paths: paths).status)  idle gate: \(cfg.idle.requiredIdleSeconds > 0 ? "\(Int(cfg.idle.requiredIdleSeconds))s" : "off")  idle now: \(Int(HostPower.idleSeconds()))s")
-            let runners = store.list()
+            let runners = RunnerStore.list(paths: paths)
             if runners.isEmpty { print("runners: none (run `runski register`)"); return }
             print("runners:")
             for r in runners {
@@ -248,7 +284,8 @@ extension Runski {
         @Flag(name: .long) var clearLogSink = false
 
         func run() throws {
-            let (paths, _, _, _, _, _) = try global.environment()
+            let paths = global.paths
+            try paths.ensure()
             var cfg = RunskiConfig.load(paths)
             if let idleSeconds { cfg.idle.requiredIdleSeconds = idleSeconds }
             if let preventSleep { cfg.preventSleepDuringJobs = preventSleep }
