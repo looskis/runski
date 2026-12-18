@@ -15,6 +15,8 @@ public final class Vault: @unchecked Sendable {
     public enum Error: Swift.Error, CustomStringConvertible {
         case enclaveUnavailable
         case interactionNotAllowed
+        case hardwareRequired
+        case verificationFailed
         case missingKey
         case corruptKeyFile
         case corruptBlob
@@ -25,6 +27,10 @@ public final class Vault: @unchecked Sendable {
                 return "This vault requires its original Secure Enclave. No key was replaced."
             case .interactionNotAllowed:
                 return "Secure Enclave access denied (-25308). Sign in to macOS as the runner user and unlock that session, then retry. No software key was substituted."
+            case .hardwareRequired:
+                return "This operation requires a Secure Enclave vault. Existing software vaults must be kept intact. Use a separate runner home for hardware registration."
+            case .verificationFailed:
+                return "Secure Enclave vault verification failed."
             case .missingKey:
                 return "Vault key missing. Restore the original vault or register in a new runner home."
             case .corruptKeyFile: return "vault key file is corrupt"
@@ -111,7 +117,15 @@ public final class Vault: @unchecked Sendable {
                       generate: { try SecureEnclave.P256.KeyAgreement.PrivateKey() })
     }
 
-    init(directory: URL, useEnclave: Bool,
+    /// Require a usable hardware key, even if the device reports no enclave.
+    /// A check must never create a replacement if the key is missing.
+    public convenience init(hardwareIn directory: URL, createIfMissing: Bool = false) throws {
+        try self.init(directory: directory, useEnclave: SecureEnclave.isAvailable,
+                      requireHardware: true, createIfMissing: createIfMissing,
+                      generate: { try SecureEnclave.P256.KeyAgreement.PrivateKey() })
+    }
+
+    init(directory: URL, useEnclave: Bool, requireHardware: Bool = false, createIfMissing: Bool = true,
          generate: () throws -> SecureEnclave.P256.KeyAgreement.PrivateKey) throws {
         let fm = FileManager.default
         let url = directory.appendingPathComponent("vault.key")
@@ -122,11 +136,15 @@ public final class Vault: @unchecked Sendable {
                 guard SecureEnclave.isAvailable else { throw Error.enclaveUnavailable }
                 key = .enclave(try Self.usableKey(file.key))
             case .software:
+                guard !requireHardware else { throw Error.hardwareRequired }
                 key = .software(try P256.KeyAgreement.PrivateKey(rawRepresentation: file.key))
             }
             backend = file.backend
             return
         }
+
+        guard createIfMissing else { throw Error.missingKey }
+        guard !requireHardware || useEnclave else { throw Error.enclaveUnavailable }
 
         // Never strand existing ciphertext by making a replacement key.
         let paths = Paths(home: directory)
@@ -158,6 +176,14 @@ public final class Vault: @unchecked Sendable {
             throw CocoaError(.fileWriteUnknown)
         }
         try fm.linkItem(at: temp, to: url)
+    }
+
+    /// Exercise this exact wrapping key without reading any runner or job secret.
+    public func verifyHardware() throws {
+        guard backend == .secureEnclave else { throw Error.hardwareRequired }
+        let challenge = Data(UUID().uuidString.utf8)
+        let sealed = try seal(challenge)
+        guard try open(sealed) == challenge else { throw Error.verificationFailed }
     }
 
     public static var secureEnclaveAvailable: Bool { SecureEnclave.isAvailable }

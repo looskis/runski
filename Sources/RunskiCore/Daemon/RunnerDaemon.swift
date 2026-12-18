@@ -29,17 +29,17 @@ public final class RunnerDaemon: @unchecked Sendable {
         if config.idle.requiredIdleSeconds > 0 {
             log.info("idle gating enabled: accepting jobs only after \(Int(config.idle.requiredIdleSeconds))s without user input")
         }
+        // Verify every stored identity before any listener can accept work.
+        let context = SlotContext(paths: paths, config: config, http: http, log: log,
+                                  store: store, secrets: secrets)
+        slots = try records.map { rec in
+            let creds: RunnerCredentials
+            do { creds = try store.credentials(for: rec.name) }
+            catch { throw WorkerError("Cannot unseal credentials for runner '\(rec.name)'. Check vault access.") }
+            return try SlotLoop(record: rec, credentials: creds, daemon: context)
+        }
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for rec in records {
-                let creds: RunnerCredentials
-                do { creds = try store.credentials(for: rec.name) }
-                catch { log.error("cannot unseal credentials for '\(rec.name)': \(error)"); continue }
-                let context = SlotContext(paths: paths, config: config, http: http, log: log,
-                                          store: store, secrets: secrets)
-                let slot = try SlotLoop(record: rec, credentials: creds, daemon: context)
-                slots.append(slot)
-                group.addTask { try await slot.run() }
-            }
+            for slot in slots { group.addTask { try await slot.run() } }
             try await group.waitForAll()
         }
     }
@@ -197,8 +197,7 @@ final class SlotLoop: @unchecked Sendable {
     private func dispatch(_ job: AgentJobRequestMessage, runServiceUrl: URL?) async {
         await listener.setStatus(.busy)
         defer { Task { await listener.setStatus(.online) } }
-        let localSecrets = daemon.config.exposeLocalSecrets ? ((try? daemon.secrets?.all()) ?? [:]) : [:]
-        let d = JobDispatch(message: job, runServiceUrl: runServiceUrl, slot: self, localSecrets: localSecrets)
+        let d = JobDispatch(message: job, runServiceUrl: runServiceUrl, slot: self)
         lock.withLock { currentJob = d }
         defer { lock.withLock { currentJob = nil } }
 
@@ -232,12 +231,11 @@ final class JobDispatch: @unchecked Sendable {
     let message: AgentJobRequestMessage
     let runServiceUrl: URL?
     unowned let slot: SlotLoop
-    let localSecrets: [String: String]
     private var runner: JobRunner?
     private let lock = NSLock()
 
-    init(message: AgentJobRequestMessage, runServiceUrl: URL?, slot: SlotLoop, localSecrets: [String: String]) {
-        self.message = message; self.runServiceUrl = runServiceUrl; self.slot = slot; self.localSecrets = localSecrets
+    init(message: AgentJobRequestMessage, runServiceUrl: URL?, slot: SlotLoop) {
+        self.message = message; self.runServiceUrl = runServiceUrl; self.slot = slot
     }
 
     func cancel() { lock.withLock { runner }?.cancel() }
@@ -282,7 +280,7 @@ final class JobDispatch: @unchecked Sendable {
         }
 
         let r = JobRunner(message: message, record: slot.record, paths: daemon.paths, config: daemon.config, http: daemon.http,
-                          log: log, localSecrets: localSecrets)
+                          log: log, secretStore: daemon.secrets)
         lock.withLock { runner = r }
         let outcome = await r.run()
         renew.cancel()

@@ -13,7 +13,7 @@ struct Runski: AsyncParsableCommand {
         Credentials and local secrets are sealed with the Secure Enclave.
         """,
         version: RunskiVersion.current,
-        subcommands: [Register.self, Remove.self, Run.self, RunOnce.self, Pipeline.self, Daemon.self, Secrets.self, Status.self, Config.self, Logs.self],
+        subcommands: [Register.self, Remove.self, Run.self, RunOnce.self, Pipeline.self, Daemon.self, VaultCommand.self, Secrets.self, Status.self, Config.self, Logs.self],
         defaultSubcommand: Status.self)
 }
 
@@ -26,14 +26,16 @@ struct GlobalOptions: ParsableArguments {
 
     var paths: Paths { Paths(home: home.map { URL(fileURLWithPath: $0) }) }
 
-    func environment(create: Bool = false) throws -> (Paths, RunskiConfig, Vault, RunnerStore, SecretStore, Logger) {
+    func environment(create: Bool = false, requireHardware: Bool = false) throws -> (Paths, RunskiConfig, Vault, RunnerStore, SecretStore, Logger) {
         let p = paths
         if !create, try Vault.storedBackend(in: p.home) == nil { throw Vault.Error.missingKey }
         try p.ensure()
         var cfg = RunskiConfig.load(p)
         if trace { cfg.trace = true }
         let logger = Logger(level: cfg.trace ? .debug : .info, fileURL: p.logsDir.appendingPathComponent("runski.log"))
-        let vault = try Vault(directory: p.home)
+        let vault = try requireHardware
+            ? Vault(hardwareIn: p.home, createIfMissing: create)
+            : Vault(directory: p.home)
         if vault.backend == .software {
             logger.warn("This vault uses a software key stored alongside its encrypted files.")
         }
@@ -63,11 +65,13 @@ extension Runski {
         var slots: Int = 1
         @Flag(name: .long, help: "Take over an existing runner with the same name.")
         var replace = false
+        @Flag(name: .long, help: "Require a usable Secure Enclave vault before contacting GitHub.")
+        var requireSecureEnclave = false
         @Flag(name: .long, help: "Register as an ephemeral runner (removed after one job).")
         var ephemeral = false
 
         func run() async throws {
-            let (paths, cfg, _, store, _, log) = try global.environment(create: true)
+            let (paths, cfg, _, store, _, log) = try global.environment(create: true, requireHardware: requireSecureEnclave)
             _ = try GitHubAPI.scope(for: url)   // validate before touching the network
             let http = HTTPClient()
             if cfg.trace { http.trace = { log.debug($0) } }
@@ -221,6 +225,8 @@ extension Runski {
             static let configuration = CommandConfiguration(abstract: "Store a secret (value read from stdin or --value).")
             @OptionGroup var global: GlobalOptions
             @Argument var name: String
+            @Flag(name: .long, help: "Refuse to store this secret in a software vault.")
+            var requireSecureEnclave = false
             @Option(name: .long, help: "Secret value (prefer piping via stdin).") var value: String?
             func run() throws {
                 guard SecretStore.validate(name: name) else { throw ValidationError("secret names must match [A-Za-z_][A-Za-z0-9_]*") }
@@ -230,7 +236,7 @@ extension Runski {
                     v = readLine(strippingNewline: true)
                 }
                 guard let v, !v.isEmpty else { throw ValidationError("empty value") }
-                let (_, _, vault, _, secrets, _) = try global.environment(create: true)
+                let (_, _, vault, _, secrets, _) = try global.environment(create: true, requireHardware: requireSecureEnclave)
                 try secrets.set(name, value: v)
                 print("✓ sealed \(name) with \(vault.backend.rawValue) key")
             }
@@ -238,7 +244,7 @@ extension Runski {
         struct List: ParsableCommand {
             @OptionGroup var global: GlobalOptions
             func run() throws {
-                let names = SecretStore.names(in: global.paths.home)
+                let names = try SecretStore.validatedNames(in: global.paths.home)
                 print(names.isEmpty ? "(no local secrets)" : names.joined(separator: "\n"))
             }
         }
@@ -261,7 +267,7 @@ extension Runski {
             let cfg = RunskiConfig.load(paths)
             let backend = try Vault.storedBackend(in: paths.home)
             print("runski \(RunskiVersion.current)  home: \(paths.home.path)")
-            print("vault: \(backend?.rawValue ?? "not initialized")\(Vault.secureEnclaveAvailable ? "" : " (no Secure Enclave on this Mac)")  local secrets: \(SecretStore.names(in: paths.home).count)")
+            print("vault: \(backend?.rawValue ?? "not initialized")\(Vault.secureEnclaveAvailable ? "" : " (no Secure Enclave on this Mac)")  local secrets: \(try SecretStore.validatedNames(in: paths.home).count)")
             print("daemon: \(Launchd(paths: paths).status)  idle gate: \(cfg.idle.requiredIdleSeconds > 0 ? "\(Int(cfg.idle.requiredIdleSeconds))s" : "off")  idle now: \(Int(HostPower.idleSeconds()))s")
             let runners = RunnerStore.list(paths: paths)
             if runners.isEmpty { print("runners: none (run `runski register`)"); return }

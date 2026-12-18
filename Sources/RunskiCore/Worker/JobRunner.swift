@@ -21,6 +21,7 @@ public final class JobRunner: @unchecked Sendable {
     let masker: SecretMasker
     let actions: ActionManager
     let localSecrets: [String: String]
+    private var localSecretsUnavailable = false
 
     // Directories
     let workRoot: String
@@ -88,6 +89,21 @@ public final class JobRunner: @unchecked Sendable {
         workspace = runnerWorkspace + "/" + repoName
     }
 
+    /// Jobs are already acquired here. Report a vault failure through normal
+    /// job setup and completion without sending the underlying error to GitHub.
+    convenience init(message: AgentJobRequestMessage, record: RunnerRecord, paths: Paths, config: RunskiConfig,
+                     http: HTTPClient, log: Logger, secretStore: SecretStore?) {
+        let values: [String: String]?
+        if config.exposeLocalSecrets {
+            values = try? secretStore?.all()
+        } else {
+            values = [:]
+        }
+        self.init(message: message, record: record, paths: paths, config: config, http: http,
+                  log: log, localSecrets: values ?? [:])
+        localSecretsUnavailable = values == nil
+    }
+
     // MARK: - Cancellation
 
     public func cancel() {
@@ -153,6 +169,9 @@ public final class JobRunner: @unchecked Sendable {
     // MARK: - Set up job
 
     private func setUpJob(_ rec: StepRecord) async throws {
+        guard !localSecretsUnavailable else {
+            throw WorkerError("Cannot load local runner secrets. Check vault access on the runner.")
+        }
         logger.write(rec, "Current runner version: '\(record.runnerVersion)' (runski \(RunskiVersion.current))")
         logger.write(rec, "Runner name: '\(record.name)'")
         logger.write(rec, "Machine: \(Platform.hostName) (\(Platform.osDescription), \(Platform.archLabel))")
