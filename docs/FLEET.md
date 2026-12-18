@@ -1,12 +1,14 @@
-# Linux workers on multiple Macs
+# Disposable workers on multiple Macs
 
 Run [fleet.py](../tools/fleet.py) on one trusted coordinator with Python 3.9+,
 OpenSSH and an authenticated GitHub CLI. The coordinator needs permission to
 list and register runners on a single GitHub.com repository. Each SSH alias
 must already identify a trusted Apple Silicon Mac with a verified host key,
 batch login, and a compatible Runski binary at `~/.local/bin/runski` under a
-dedicated non-root account. Check the prerequisites of `runski linux` on
-every host.
+dedicated non-root account for Linux guests. Check the prerequisites of
+`runski linux` on every Linux worker host. For [macOS guests](MACOS-VM.md)
+install the Tart supervisor on each host and use a separate pool with
+`"platform": "macos"` and a digest-pinned image. The default is Linux.
 
 ## Configuration
 
@@ -33,7 +35,7 @@ pool. Do not put credentials in this file.
 `cpus` and `memory` (GiB) apply **per guest** and default to 4 and 8.
 This example allows four VMs, using up to 8 vCPUs and 16 GiB per Mac, plus
 the host OS, cache and guest disks. Reserve headroom for all other workloads.
-`lifetime` sets the Linux worker's time limit in minutes after provisioning,
+`lifetime` sets the worker's time limit in minutes after provisioning,
 including queue and execution. It defaults to 120. `profile` defaults to
 `rust`. Choose `base` for the smaller toolset. The labels list is optional.
 

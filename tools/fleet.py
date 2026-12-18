@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Coordinate a bounded pool of one-job Runski Linux VMs from one operator Mac."""
+"""Coordinate a bounded pool of one-job Runski Linux or macOS VMs from one operator Mac."""
 import argparse
 import fcntl
 import json
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 ALIAS = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"
 RESERVED = {"self-hosted", "linux", "macos", "windows", "arm64", "arm", "x86",
-            "x64", "runski-macos-arm64", "runski-linux", "runski-linux-arm64", "runski-rust"}
+            "x64", "runski-macos", "runski-macos-arm64", "runski-linux", "runski-linux-arm64", "runski-rust"}
 
 
 def require(ok, message):
@@ -31,13 +31,19 @@ def number(value, low, high):
 
 
 def config(data):
-    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime"}
+    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image"}
     require(isinstance(data, dict) and set(data) <= fields, "unknown fleet setting")
     repo = data["repository"]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo)
             and repo.split("/")[1] not in {".", ".."}, "expected a GitHub owner/repo")
     require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", data["pool"]), "invalid pool name")
     require(data.setdefault("profile", "rust") in ("base", "rust"), "invalid profile")
+    require(data.setdefault("platform", "linux") in ("linux", "macos"), "invalid platform")
+    if data["platform"] == "macos":
+        require(re.fullmatch(r"ghcr\.io/cirruslabs/macos-[a-z0-9._-]+@sha256:[0-9a-f]{64}",
+                             data.get("image", "")), "expected a digest-pinned macOS Tart image")
+    else:
+        require("image" not in data, "image applies only to macOS pools")
     number(data.setdefault("lifetime", 120), 10, 1440)
     labels = data.setdefault("labels", [])
     require(isinstance(labels, list) and all(re.fullmatch(ALIAS, s) and s.lower() not in RESERVED
@@ -113,16 +119,17 @@ class Expiry:
     runner_id: int = None
     last_seen: float = 0
     offline: float = None
+    platform: str = "linux"
 
     def matches(self, row):
         return (isinstance(row, dict) and row.get("name") == self.name
                 and type(row.get("id")) is int and row["id"] > 0
                 and (self.runner_id is None or self.runner_id == row["id"])
                 and row.get("busy") is False and isinstance(row.get("os"), str)
-                and row["os"].lower() == "linux"
+                and row["os"].lower() == self.platform
                 and isinstance(row.get("labels"), list)
                 and all(isinstance(label, dict) for label in row["labels"])
-                and {self.label, "runski-linux-arm64"} <= {label.get("name") for label in row["labels"]})
+                and {self.label, f"runski-{self.platform}-arm64"} <= {label.get("name") for label in row["labels"]})
 
     def observe(self, row, retired):
         now = time.monotonic()
@@ -154,14 +161,23 @@ class Expiry:
 
 
 def command(cfg, host, name):
-    args = ["linux", "--url", "https://github.com/" + cfg["repository"], "--name", name,
-            "--cpus", str(host["cpus"]), "--memory", str(host["memory"]),
-            "--profile", cfg["profile"], "--lifetime", str(cfg["lifetime"])]
-    if cfg["labels"]:
-        args += ["--labels", ",".join(cfg["labels"])]
+    url = "https://github.com/" + cfg["repository"]
+    labels = ",".join(cfg["labels"])
+    if cfg["platform"] == "macos":
+        executable = '"$HOME/.local/share/runski/macos-worker.sh"'
+        args = [url, name, labels, str(host["cpus"]), str(host["memory"]), cfg["profile"],
+                str(cfg["lifetime"]), cfg["image"]]
+    else:
+        executable = '"$HOME/.local/bin/runski"'
+        args = ["linux", "--url", url, "--name", name,
+                "--cpus", str(host["cpus"]), "--memory", str(host["memory"]),
+                "--profile", cfg["profile"], "--lifetime", str(cfg["lifetime"])]
+        if labels:
+            args += ["--labels", labels]
     # Never relay guest output. Require the supervisor's final cleanup marker.
-    check = ('last=$("$HOME/.local/bin/runski" ' + shlex.join(args) +
-             ' | /usr/bin/tail -n 1); rc=$?; [[ "$last" == RUNSKI_LINUX_CLEAN=1 ]] || exit 125; '
+    marker = "RUNSKI_" + cfg["platform"].upper() + "_CLEAN=1"
+    check = (f'last=$({executable} ' + shlex.join(args) +
+             f' | /usr/bin/tail -n 1); rc=$?; [[ "$last" == {marker} ]] || exit 125; '
              'echo "RUNSKI_CLEAN_$rc"')
     return ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no",
             "-oClearAllForwardings=yes", "-oConnectTimeout=12", "-oServerAliveInterval=15",
@@ -222,7 +238,7 @@ class Slot:
             label = "runski-lease-" + secrets.token_hex(12)
             cfg = dict(cfg, labels=cfg["labels"] + [label])
             self.expiry = Expiry(cfg["repository"], self.host["alias"], self.name, label,
-                                 time.monotonic() + cfg["lifetime"] * 60)
+                                 time.monotonic() + cfg["lifetime"] * 60, platform=cfg["platform"])
         # Write before spawning. On a crash a subsequent invocation must stop for reconciliation.
         with self.lease.open("x") as f:
             f.write(cfg["repository"] + " " + self.host["alias"] + "\n")
@@ -372,7 +388,7 @@ def main():
         cfg["ssh_config"] = args.ssh_config
     if args.check:
         for host in cfg["hosts"]:
-            print(f"{host['alias']}: {host['slots']} slots, {host['cpus']} CPUs and {host['memory']} GiB each")
+            print(f"{host['alias']}: {host['slots']} {cfg['platform']} slots, {host['cpus']} CPUs and {host['memory']} GiB each")
         return 0
     os.umask(0o077)
     root = Path.home() / ".runski-fleet"

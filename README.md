@@ -95,10 +95,30 @@ Use the [runner picker](actions/pick-runner/README.md) for a variable-driven
 switch and fallback before dispatch. Hard-coded labels queue when no runner
 matches. [Linux workers](docs/LINUX.md) receive native Docker jobs, including
 services and artifacts. The [fleet coordinator](docs/FLEET.md) provisions
-one-job Linux workers across Macs. For trusted macOS jobs, configure
+one-job Linux and [macOS guests](docs/MACOS-VM.md) across Macs. For trusted host jobs, configure
 [operator-owned Rust profiles](docs/PROFILES.md) to set scoped Cargo caches,
 thread counts and optional compiler hooks. The Mac runner is a user process
 with that account's access. Keep untrusted pull requests on hosted runners.
+
+## Workflow accelerators
+
+Choose an accelerator in the job that needs it. Each action runs in the job's
+guest and can be pinned to a reviewed commit of this repository. The runner
+label alone does not change a build command.
+
+* [Rust tests](accelerators/rust/README.md) build a verified ARM64 compiler
+  driver for a selected package, with optional LLD and test dependency tuning.
+* [Test shards](accelerators/shards/README.md) overlap a single archive build
+  with isolated PostgreSQL services and distribute a worker budget across slices.
+* [Parallel lint](accelerators/lint/README.md) overlaps debug and release
+  Clippy with documentation work and preserves the reviewed checks.
+* [Container images](accelerators/image/README.md) cross-compile a reviewed
+  Rust build on ARM64 and load its amd64 runtime image for testing.
+
+Keep private package names, check commands and test weights in the consuming
+workflow. The [selector](actions/pick-runner/README.md) runs on a hosted
+worker and receives a repository-scoped discovery secret. Build steps need
+neither that secret nor the operator's GitHub credentials.
 
 ## Local pipelines
 
