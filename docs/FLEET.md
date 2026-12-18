@@ -79,6 +79,29 @@ It forwards neither the SSH agent nor GitHub CLI credentials. Private
 supervisor output is suppressed. The Linux supervisor must emit the final
 cleanup acknowledgement `RUNSKI_LINUX_CLEAN=1`.
 
+## Optional idle expiration cleanup
+
+By default, an expired idle registration requires operator review. If you
+want the coordinator to remove verified leftovers from its own live launches,
+enable this explicitly for a replenishing pool.
+
+```bash
+python3 tools/fleet.py ~/fleet.json --serve --retire-expired
+```
+
+This requires permission to remove repository runners. A per-launch
+random label links an observed GitHub runner ID to the local pool slot.
+Removal requires an observed online idle registration, a confirmed guest
+teardown with timeout status 124 after the lifetime elapsed, two offline
+and non-busy observations at least 15 seconds apart, and a final matching
+repository runner lookup by ID. Only that ID can be removed. The coordinator
+waits for GitHub to stop listing the registration before reusing the slot.
+
+A busy observation, identity mismatch, lost SSH, interrupted inventory,
+stale observations or coordinator restart disables automatic removal for
+that registration. Keep the normal recovery procedure for these cases.
+The flag is unavailable with `--once` and cannot be enabled by the JSON file.
+
 ## Shutdown and recovery
 
 Run one coordinator per pool. File locks are local. Different coordinator
@@ -119,8 +142,7 @@ For an unconfirmed shutdown:
    only a confirmed orphan's dedicated VM and files. Never clear all Lima
    instances or delete runners by name prefix.
 3. If an exact matching registration remains offline after teardown, remove
-   it in the repository's runner settings. The tool never deletes GitHub
-   registrations. Remove only the corresponding resolved `.active` file and
+   it in the repository's runner settings. Unconfirmed shutdowns never trigger automatic deletion. Remove only the corresponding resolved `.active` file and
    restart the coordinator. The empty `.lock` file can stay in place.
 
 Run `python3 -B Tests/CLI/fleet-test.py` for offline tests with mocked SSH and

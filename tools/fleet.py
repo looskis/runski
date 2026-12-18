@@ -72,8 +72,8 @@ def locked(root, pool):
 
 def api(repo, path, method, query):
     result = subprocess.run(["gh", "api", "--hostname", "github.com", "--method", method,
-                             "repos/" + repo + "/actions/runners" + path, "--jq", query,
-                             *(["--paginate"] if method == "GET" else [])],
+                             "repos/" + repo + "/actions/runners" + path, *(["--jq", query] if query else []),
+                             *(["--paginate"] if method == "GET" and path.startswith("?") else [])],
                             timeout=30, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=True)
     return result.stdout.strip()
@@ -83,6 +83,74 @@ def inventory(repo, prefix):
     rows = api(repo, "?per_page=100", "GET", '.runners[] | [.name, .busy] | @tsv')
     return {name: busy == "true" for line in rows.decode().splitlines()
             for name, busy in [line.split("\t")] if name.startswith(prefix)}
+
+
+def registrations(repo, prefix):
+    # Reject duplicates even across pages. Never pick an ID by name after expiry.
+    rows = api(repo, "?per_page=100", "GET", ".runners[] | @json")
+    seen = set()
+    records = {}
+    for line in rows.splitlines():
+        row = json.loads(line)
+        name, rid = row["name"], row["id"]
+        require(isinstance(name, str) and type(rid) is int and rid > 0
+                and rid not in seen and name not in records and type(row["busy"]) is bool,
+                "ambiguous runner inventory")
+        seen.add(rid)
+        if name.startswith(prefix):
+            records[name] = row
+    return records
+
+
+@dataclass
+class Expiry:
+    # Exists only for this live launch. Never reconstruct authority from disk.
+    repo: str
+    alias: str
+    name: str
+    label: str
+    earliest: float
+    runner_id: int = None
+    last_seen: float = 0
+    offline: float = None
+
+    def matches(self, row):
+        return (isinstance(row, dict) and row.get("name") == self.name
+                and type(row.get("id")) is int and row["id"] > 0
+                and (self.runner_id is None or self.runner_id == row["id"])
+                and row.get("busy") is False and isinstance(row.get("os"), str)
+                and row["os"].lower() == "linux"
+                and isinstance(row.get("labels"), list)
+                and all(isinstance(label, dict) for label in row["labels"])
+                and {self.label, "runski-linux-arm64"} <= {label.get("name") for label in row["labels"]})
+
+    def observe(self, row, retired):
+        now = time.monotonic()
+        if row is None and not retired and self.runner_id is None:
+            return True  # Still provisioning.
+        if not self.matches(row) or (self.runner_id and now - self.last_seen > 90):
+            return False
+        self.last_seen = now
+        if not retired:
+            if row.get("status") == "online":
+                self.runner_id = row["id"]
+                return True
+            return row.get("status") == "offline" and (self.runner_id is None or now >= self.earliest)
+        # Only an acknowledged, timed-out VM with a previously seen online
+        # registration reaches this point. Two offline samples, then re-read by ID.
+        if self.runner_id is None or now < self.earliest or row.get("status") != "offline":
+            return False
+        if self.offline is None:
+            self.offline = now
+            return True
+        if now - self.offline < 15:
+            return True
+        path = "/" + str(self.runner_id)
+        current = json.loads(api(self.repo, path, "GET", None))
+        if self.matches(current) and current.get("status") == "offline":
+            api(self.repo, path, "DELETE", None)
+            print(f"{self.alias}: retired expired {self.name} (id {self.runner_id})", flush=True)
+        return False
 
 
 def command(cfg, host, name):
@@ -112,8 +180,20 @@ class Slot:
     failures: int = 0
     retired: Path = None
     notified: bool = False
+    expiry: Expiry = None
 
-    def reconcile(self, runners):
+    def reconcile(self, runners, records=None):
+        if self.expiry:
+            try:
+                if (self.retired and (self.retired.stem != self.name or
+                        self.retired.read_text().split() != [self.expiry.repo, self.expiry.alias])):
+                    self.expiry = None
+                elif not self.expiry.observe(records.get(self.name), self.retired is not None):
+                    self.expiry = None
+                    if self.retired and self.name in runners:
+                        return  # Allow a refresh before reporting a lingering registration.
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+                self.expiry = None
         if not self.retired:
             return
         name = self.retired.stem
@@ -121,7 +201,7 @@ class Slot:
             self.retired.unlink()
             self.retired = None
             self.notified = False
-        elif not self.notified:
+        elif not self.expiry and not self.notified:
             print(f"{self.host['alias']}: slot paused for {name} after VM teardown. "
                   "If the registration persists, verify it is offline and remove only that exact "
                   "runner in GitHub Actions settings. This slot resumes when it disappears.",
@@ -137,6 +217,12 @@ class Slot:
         require(token and token != b"null" and not re.search(rb"\s", token), "registration token unavailable")
         self.name = prefix + secrets.token_hex(10)
         self.lease = root / (self.name + ".active")
+        self.notified = False
+        if cfg.get("retire_expired"):
+            label = "runski-lease-" + secrets.token_hex(12)
+            cfg = dict(cfg, labels=cfg["labels"] + [label])
+            self.expiry = Expiry(cfg["repository"], self.host["alias"], self.name, label,
+                                 time.monotonic() + cfg["lifetime"] * 60)
         # Write before spawning. On a crash a subsequent invocation must stop for reconciliation.
         with self.lease.open("x") as f:
             f.write(cfg["repository"] + " " + self.host["alias"] + "\n")
@@ -147,6 +233,7 @@ class Slot:
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError:
+            self.expiry = None
             self.lease.unlink()
             raise
         try:
@@ -185,6 +272,8 @@ def run(cfg, root, once, stop):
                 if code or not ack:
                     raise RuntimeError(f"{s.name}: unconfirmed SSH or VM cleanup. Inspect {s.lease}")
                 code = int(ack[1])
+                if code != 124 or (s.expiry and time.monotonic() < s.expiry.earliest):
+                    s.expiry = None
                 if once:
                     s.lease.unlink()
                 else:
@@ -203,15 +292,22 @@ def run(cfg, root, once, stop):
                 stop.wait(2)
                 continue
             try:
-                runners = inventory(cfg["repository"], prefix)
-            except (OSError, subprocess.SubprocessError):
+                records = None
+                if cfg.get("retire_expired"):
+                    records = registrations(cfg["repository"], prefix)
+                    runners = {name: row["busy"] for name, row in records.items()}
+                else:
+                    runners = inventory(cfg["repository"], prefix)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                for s in slots:
+                    s.expiry = None
                 if once:
                     raise
                 print("Runner inventory unavailable. Pausing new starts.", file=sys.stderr)
                 stop.wait(30)
                 continue
             for s in slots:
-                s.reconcile(runners)
+                s.reconcile(runners, records)
             retired = {s.retired.stem for s in slots if s.retired}
             if once and retired:
                 raise RuntimeError("Not all slots are ready. Check the named registrations above.")
@@ -262,8 +358,14 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     for name in ("check", "once", "serve"):
         mode.add_argument("--" + name, action="store_true")
+    parser.add_argument("--retire-expired", action="store_true",
+                        help="In serve mode, remove verified offline registrations of this process's expired idle VMs")
     args = parser.parse_args()
+    if args.retire_expired and not args.serve:
+        parser.error("--retire-expired requires --serve")
     cfg = config(json.loads(args.config.read_text()))
+    if args.retire_expired:
+        cfg["retire_expired"] = True
     if args.ssh_config is not None:
         require(args.ssh_config.is_absolute() and args.ssh_config.is_file(),
                 "--ssh-config requires an absolute path to a file")
