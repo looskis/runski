@@ -63,6 +63,46 @@ to the same locations.
 * `--check` validates syntax and dependencies without creating files or
   launching processes. Executable availability is checked at launch.
 
+## Divide a worker budget
+
+Use the optional `workerPool` to split a fixed number of workers among tasks
+that can run multiple threads or processes. Set `weight` on each participating
+task to its estimated work, such as its previous runtime in milliseconds at
+a common worker count. This example prints each assignment in its task log.
+
+```yaml
+version: 1
+parallelism: 3
+workerPool: {budget: 9, min: 2, max: 4, env: RUNSKI_WORKERS}
+tasks:
+  first:
+    weight: 100
+    command: [/usr/bin/printenv, RUNSKI_WORKERS]
+  second:
+    weight: 60
+    command: [/usr/bin/printenv, RUNSKI_WORKERS]
+  third:
+    weight: 10
+    command: [/usr/bin/printenv, RUNSKI_WORKERS]
+```
+
+Runski gives each weighted task its minimum, then assigns each remaining
+worker to the task with the largest `weight / assigned workers` ratio below
+its cap. The lexicographically first task name wins a tie. Here the counts
+are 4, 3 and 2. They remain fixed for the whole plan, even if dependencies
+or `parallelism` keep some tasks from running together.
+
+The tool must use the assigned count. For example, pass an environment
+variable your tool already reads or run a script that passes
+`"$RUNSKI_WORKERS"` to its worker flag. Runski only injects the named
+variable into weighted tasks. A plan or weighted task may not also set it
+in its own `env` mapping. Other tasks keep their normal environment.
+
+All four pool fields are required. Use decimal integers from 1 to 4096
+for `min`, `max` and `budget` and from 1 to 2147483647 for each weight.
+At least one task must participate. With N weighted tasks, the budget must
+be between N × `min` and N × `max`, inclusive.
+
 ## Outputs and interruption
 
 The output directory must be new and its parent must already exist.
