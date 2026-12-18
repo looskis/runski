@@ -121,14 +121,16 @@ if [[ $profile == rust || $profile == web ]]; then
     # shellcheck disable=SC2016
     COPYFILE_DISABLE=1 tar -cf - -C "$cache" node-22.23.0.txz go-1.27.5.tgz nextest-0.9.152.tgz rustup-1.29.3 |
         guest bash -ec 'umask 077; mkdir "$HOME/packages"; tar -C "$HOME/packages" -xf -'
-    guest bash -se <<'RUST'
+    guest bash -se -- "${10:-stable}" <<'RUST'
 set -euo pipefail
 cd "$HOME/packages"
 sudo -n tar -C /usr/local --strip-components=1 -xJf node-22.23.0.txz
 sudo -n tar -C /usr/local -xzf go-1.27.5.tgz
 sudo -n tar -C /usr/local/bin -xzf nextest-0.9.152.tgz cargo-nextest
 sudo -n install -m 755 rustup-1.29.3 /usr/local/bin/rustup-init
-sudo -n -u ciworker -H /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain stable --profile minimal --component rustfmt,clippy
+components=rustfmt,clippy
+if [[ $1 != stable ]]; then components+=,rustc-dev; fi
+sudo -n -u ciworker -H /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain "$1" --profile minimal --component "$components"
 RUST
 fi
 # shellcheck disable=SC2016

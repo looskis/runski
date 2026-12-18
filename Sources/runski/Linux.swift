@@ -20,7 +20,8 @@ extension Runski {
             let home = FileManager.default.homeDirectoryForCurrentUser
             try LinuxWorker(url: url, name: name, labels: labels, cpus: cpus, memory: memory, disk: disk,
                             profile: profile, lifetime: lifetime,
-                            cache: cache ?? home.appendingPathComponent("Library/Caches/dev.runski/linux").path).run()
+                            cache: cache ?? home.appendingPathComponent("Library/Caches/dev.runski/linux").path,
+                            operatorHome: home).run()
         }
     }
 }

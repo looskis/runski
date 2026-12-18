@@ -10,14 +10,62 @@ inputs:
   output:
     description: Create this directory for report.json if provided.
     default: ''
+  inventory:
+    description: Require one complete nextest summary per slice and record a digest of passing test IDs.
+    default: 'false'
+  history:
+    description: Absolute timing file outside the checkout. Enables inventory and adaptive ci priorities.
+    default: ''
+  cache:
+    description: 'Persist nextest timings across jobs (off, read-only or read-write).'
+    default: 'off'
+  cache-scope:
+    description: Separate namespace for each suite and partition scheme.
+    default: 'tests'
+outputs:
+  history-hit:
+    description: Whether a timing archive was restored. The runner validates its contents separately.
+    value: ${{ steps.restore.outputs.cache-matched-key != '' }}
 runs:
   using: composite
   steps:
+    - id: timings
+      if: inputs.cache != 'off'
+      shell: bash
+      env:
+        MODE: ${{ inputs.cache }}
+        SCOPE: ${{ inputs.cache-scope }}
+        CUSTOM: ${{ inputs.history }}
+        PRIVATE: ${{ github.event.repository.private }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      run: |
+        set -euo pipefail
+        [[ "$MODE" == read-only || "$MODE" == read-write ]]
+        [[ -z "$CUSTOM" && "$SCOPE" =~ ^[a-z0-9][a-z0-9._-]{0,79}$ ]]
+        [[ "$PRIVATE" == true ]] || exit 0
+        case "$GITHUB_EVENT_NAME" in
+          pull_request) [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]] || exit 0 ;;
+          push|workflow_dispatch) [[ "$GITHUB_REF" == refs/heads/* ]] || exit 0 ;;
+          *) exit 0 ;;
+        esac
+        folder="$RUNNER_TEMP/runski-timings-$SCOPE"
+        mkdir -m 700 "$folder"
+        echo "file=$folder/history.json" >> "$GITHUB_OUTPUT"
+        echo "prefix=runski-nextest-v1-$RUNNER_OS-$RUNNER_ARCH-$SCOPE-" >> "$GITHUB_OUTPUT"
+    - id: restore
+      if: steps.timings.outputs.file != ''
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.timings.outputs.file }}
+        key: ${{ steps.timings.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.timings.outputs.prefix }}
     - shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
         SHARD_PLAN: ${{ inputs.plan }}
         SHARD_OUTPUT: ${{ inputs.output }}
+        SHARD_INVENTORY: ${{ inputs.inventory }}
+        SHARD_HISTORY: ${{ steps.timings.outputs.file || inputs.history }}
       run: |
         set -euo pipefail
         plan=$(mktemp "$RUNNER_TEMP/runski-plan.XXXXXXXX")
@@ -26,4 +74,19 @@ runs:
         unset SHARD_PLAN
         args=(--plan "$plan")
         if [[ -n "$SHARD_OUTPUT" ]]; then args+=(--output "$SHARD_OUTPUT"); fi
+        case "$SHARD_INVENTORY" in
+          true) args+=(--inventory) ;;
+          false) ;;
+          *) echo "inventory must be true or false" >&2; exit 2 ;;
+        esac
+        if [[ -n "$SHARD_HISTORY" ]]; then args+=(--history "$SHARD_HISTORY"); fi
+        unset SHARD_HISTORY SHARD_INVENTORY
         python3 -I -B "$GITHUB_ACTION_PATH/run.py" "${args[@]}"
+    - if: >-
+        success() && inputs.cache == 'read-write' && steps.timings.outputs.file != '' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        startsWith(github.ref, 'refs/heads/') && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.timings.outputs.file }}
+        key: ${{ steps.timings.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}

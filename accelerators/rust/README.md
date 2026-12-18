@@ -58,6 +58,60 @@ RUSTUP_TOOLCHAIN="$version" RUSTC_WRAPPER="$out/rustc-wrapper" \
   against the original traversal, then checks the merge plan against
   rustc's original loop. This slower mode is for validation.
 
+## Persistent dependency cache
+
+This is opt-in for test jobs in private repositories. Use an isolated
+self-hosted ARM64 guest with a fresh checkout at its normal workspace path.
+Replace `REVIEWED_SHA` below with the same full Runski commit for both actions.
+
+```yaml
+- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+  with:
+    persist-credentials: false
+- id: compiler
+  uses: looskis/runski/accelerators/rust@REVIEWED_SHA
+  with:
+    package: sample-lib
+    toolchain: '1.100.0'
+    cache: read-write
+    cache-scope: workspace-tests
+- run: cargo test --workspace --locked
+- uses: looskis/runski/accelerators/rust/save@REVIEWED_SHA
+```
+
+The default `cache: off` keeps the original per-job setup. In `read-only`
+mode, a miss proceeds with a full build. In `read-write` mode the final
+action publishes a cache on a successful branch push or manual branch run
+after a miss. Internal pull requests can restore. Fork and Dependabot runs
+skip this cache. Only enable writing on trusted branches and review your
+repository's [GitHub Actions cache access rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching).
+The setup action exports `cache-key` and `cache-hit` as step outputs.
+
+The save step runs `cargo clean --workspace --frozen` **after** checks and
+artifact exports. It removes workspace output including test binaries.
+Do not put another Cargo build after this step. It saves the remaining
+`target/debug` dependencies and the public crates.io index and compressed
+crate downloads in the private job's Cargo home. Keep secrets out of
+compiled dependencies and build-script output. The action excludes the
+rest of Cargo home, including credentials, Git checkouts, the Rust
+toolchain, the tuned driver and test results.
+
+Each guest installs and verifies its own driver. Deterministic paths let
+Cargo reuse dependency fingerprints. Cache keys include the scope, compiler
+revision, platform tools, workspace and Cargo paths, driver sources,
+selected options, workspace manifests, lockfile and project Cargo config.
+Application source changes reuse dependencies and compile fresh workspace
+targets. The cache requires a committed lockfile, standard Cargo target and
+build directories, and all path dependencies in the workspace. Use a new
+scope when changing build inputs outside this key, including custom native
+SDKs and build-script environment settings. No broad restore keys are used.
+A stable key avoids repeated uploads on successful hits.
+
+To reproduce the offline cache test, run `python3 -I -B test_cache.py`
+from this directory under each supported Rust toolchain. The fixture
+changes the application source and test inventory between builds and
+requires both fresh dependency reuse and execution of the new test.
+
 ## Validation
 
 The builder uses local toolchain files. It checks the native host, release,

@@ -14,6 +14,10 @@ import sys
 import tempfile
 import time
 
+# Isolated execution (-I) excludes the script directory from sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import history
+
 
 def fields(obj, required, optional=()):
     if not isinstance(obj, dict) or not set(required) <= obj.keys() <= set(required) | set(optional):
@@ -49,7 +53,11 @@ def allocate(n, pool):
 
 def validate(plan):
     fields(plan, ("build", "test", "testImage", "shards", "partitionEnv", "workers"),
-           ("postgres", "guestTools"))
+           ("postgres", "guestTools", "nextestArchive"))
+    if "nextestArchive" in plan:
+        name = plan["nextestArchive"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*[.]tar[.]zst", name):
+            raise ValueError("Expected a nextest .tar.zst filename within the archive directory")
     if type(plan.get("guestTools", True)) is not bool:
         raise ValueError("guestTools must be a boolean")
     for key in ("build", "test"):
@@ -79,13 +87,21 @@ def validate(plan):
 
 
 class Runner:
-    def __init__(self, plan, work):
+    def __init__(self, plan, work, history_path=None, inventory=False):
         self.plan = plan
         self.work = work
         self.started = time.monotonic()
         self.prefix = "runski-" + secrets.token_hex(8)
         self.active = set()
         self.cancelled = 0
+        self.history_path = history_path
+        self.previous = history.load(history_path, plan["shards"]) if history_path else None
+        self.samples = {}
+        if history_path or inventory:
+            n = plan["shards"]
+            self.samples = {f"slice:{i}/{n}": history.Slice() for i in range(1, n + 1)}
+        self.hints = 0
+        self.membership = "historical" if self.previous else "unavailable"
 
     def elapsed(self):
         return round(time.monotonic() - self.started, 3)
@@ -114,7 +130,11 @@ class Runner:
                 for raw in proc.stdout:
                     if not quiet:
                         line = raw.decode(errors="replace").rstrip("\r\n")
-                        print(f"[{label}] {line.replace(password, '***') if password else line}", flush=True)
+                        if password:
+                            line = line.replace(password, "***")
+                        if label in self.samples:
+                            self.samples[label].observe(line)
+                        print(f"[{label}] {line}", flush=True)
                 code = proc.wait()
                 return 128 - code if code < 0 else code
             finally:
@@ -133,6 +153,15 @@ class Runner:
         if status == 0 and not any(bundle.iterdir()):
             print("[build] No archive output", file=sys.stderr)
             status = 1
+        if status == 0 and self.previous:
+            selected = self.previous
+            if "nextestArchive" in self.plan:
+                selected, self.membership = history.remap(bundle / self.plan["nextestArchive"], selected)
+            if selected:
+                pool = dict(self.plan["workers"], weights=history.weights(selected))
+                self.counts = allocate(self.plan["shards"], pool)
+                self.hints = history.prioritize(bundle, selected, self.counts)
+            print(f"[build] Timing history: {self.membership}, {self.hints} priority hints", flush=True)
         return {"exit": status, "end_s": self.elapsed()}
 
     @contextmanager
@@ -233,6 +262,10 @@ tar --no-same-owner -xf /runski/sources.tar
                 if build.result()["exit"]:
                     row["skipped"] = "archive failed"
                     return row
+                # The archive build resolves history against the current inventory.
+                threads = self.counts[index - 1]
+                row["workers"] = threads
+                variables["NEXTEST_TEST_THREADS"] = str(threads)
                 print(f"[{slice_id}] starting with {threads} workers", flush=True)
                 with self.container(prefix + "-test"):
                     row["test_start_s"] = self.elapsed()
@@ -246,6 +279,7 @@ tar --no-same-owner -xf /runski/sources.tar
         return row
 
     def execute(self, counts):
+        self.counts = counts
         # Only tracked sources, captured before the build creates a target tree.
         files = subprocess.check_output(["git", "ls-files", "--recurse-submodules", "-z"])
         if not files:
@@ -264,14 +298,32 @@ tar --no-same-owner -xf /runski/sources.tar
                      for i, threads in enumerate(counts, 1)]
             rows = [task.result() for task in tasks]
         status = self.cancelled or build.result()["exit"] or next((r["exit"] for r in rows if r["exit"]), 0)
-        return {"exit": status, "build": build.result(), "shards": rows, "elapsed_s": self.elapsed()}
+        report = {"exit": status, "build": build.result(), "shards": rows, "elapsed_s": self.elapsed()}
+        if self.samples:
+            report["adaptive"] = {"restored": bool(self.previous), "priorities": self.hints,
+                                  "membership": self.membership}
+            if not status:
+                try:
+                    slices = [sample.finish() for sample in self.samples.values()]
+                    report["inventory"] = history.inventory(slices, self.plan["shards"])
+                    if self.history_path:
+                        history.save(self.history_path, slices)
+                except ValueError:
+                    print("Incomplete or duplicate nextest inventory.", file=sys.stderr)
+                    report["exit"] = 1
+        return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", required=True, type=Path)
     parser.add_argument("--output", type=Path, help="new directory for report.json")
+    parser.add_argument("--inventory", action="store_true", help="require complete nextest inventory")
+    parser.add_argument("--history", type=Path, help="learn ci-profile priorities from this timing file")
     args = parser.parse_args()
+    if args.history and (not args.history.is_absolute() or args.history.is_symlink()
+                         or args.history.resolve().is_relative_to(Path.cwd())):
+        raise ValueError("History must be an absolute non-symlink path outside the checkout")
     plan = json.loads(args.plan.read_text())
     counts = validate(plan)
     if os.getuid() == 0:
@@ -279,7 +331,7 @@ def main():
     if args.output:
         args.output.mkdir(mode=0o700, parents=True)
     with tempfile.TemporaryDirectory(prefix="runski-shards-", dir=os.getenv("RUNNER_TEMP")) as tmp:
-        runner = Runner(plan, Path(tmp).resolve())
+        runner = Runner(plan, Path(tmp).resolve(), args.history, args.inventory)
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, runner.cancel)
         report = runner.execute(counts)

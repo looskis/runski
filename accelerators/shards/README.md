@@ -34,6 +34,56 @@ python3 -I -B /path/to/accelerators/shards/run.py --plan plan.json --output "$RU
 - Omit `postgres` for tests without a database. Each service uses an official PostgreSQL-compatible image, a random password, its own 4 GiB tmpfs and a loopback listener inside that slice's network namespace. The service exposes no host port. Read the connection string from the variable named by `urlEnv`. Never use a persistent data directory here. Durability settings are disabled for disposable fixtures. Startup requires a successful authenticated TCP query.
 - Set `output` to a new directory to save `report.json`. The report includes build status, each slice's worker count, status, and timings in seconds from launch. The command returns the build failure or the first failing slice's status in slice order. Infrastructure and cleanup errors also fail the action.
 
+## Adaptive nextest schedules
+
+The default preserves fixed worker weights. To measure or tune a suite, use the standard
+nextest console output with one complete summary per slice. The history path never changes
+the set of tests, partition arguments, retry settings or result checks.
+
+- `inventory: 'true'` verifies the PASS ordinals, totals and full summary for every
+  slice. Each exact `<binary-id> <test-name>` must occur only once across the run.
+  A successful report includes `inventory.count` and `inventory.sha256`, computed over
+  the sorted IDs, each followed by a newline. Compare the digest and count against a
+  known full run when benchmarking the same revision. A valid summary alone cannot
+  detect a test filtered out by the caller.
+- For cross-job history, use `cache: read-write` on trusted private push builds and
+  `cache: read-only` on internal pull requests. Use a different `cache-scope` per
+  suite and partition scheme. The action caches a small timing file containing
+  test identities and durations. Avoid secrets in test names. The cache is optional,
+  and its contents are validated before scheduling. The `history-hit` action output
+  indicates a restore. The `adaptive` field in the report describes what was applied.
+- For manual use, supply `--history /absolute/path/history.json` to the CLI or
+  `history: ${{ runner.temp }}/timings/history.json` to the action with caching off.
+  Keep this private file outside the checkout. Both modes enable inventory verification.
+  The first run uses the supplied worker settings and writes new timings only on success.
+  Missing, malformed or differently partitioned history falls back to the plan.
+- For a nextest archive named `tests.tar.zst`, add `"nextestArchive": "tests.tar.zst"`
+  to the JSON plan. This optional hint enables membership checks for the `ci` profile.
+  Runski reads only the two leading metadata entries using zstd and invokes
+  `cargo-nextest nextest list` against the existing build tree. One listing checks
+  the inventory and first slice. If either differs, Runski asks nextest to remap
+  the remaining slices and joins timings by exact ID. New cases use the mean of the
+  matching timings. Failed listings, inconsistent partitions or less than half
+  overlap retain the original worker allocation. Keep the build tree available
+  until the build step completes. Without this hint, weights follow historical slices.
+- The sum of measured case durations in each slice becomes its weight. The existing
+  worker budget, per-slice minimum and maximum stay in effect. The scheduler also
+  appends exact `test(=name)` priority hints for long-running cases to the end of
+  `$RUNSKI_BUNDLE/priorities.toml`. Existing overrides stay first. The test command
+  must load that file with the `ci` profile to use the hints, for example
+  `--profile ci --tool-config-file "timing:$RUNSKI_BUNDLE/priorities.toml"`.
+  Only simple test identifiers with durations of five seconds or more can contribute
+  to priority hints, up to three per worker and 16 per slice. Other cases retain
+  their normal schedule.
+
+To seed a trusted history from a full, successful Runski job log, use the following command.
+The importer accepts the per-line GitHub timestamps and strips ANSI colors.
+
+```sh
+python3 -I -B accelerators/shards/history.py --log /path/to/job.log \
+  --shards 3 --history /path/to/timings/history.json
+```
+
 ## Runtime
 
 Use a non-root job user with local Docker access, Python 3.10+, Bash, Git and tar. The Rust guest profile supplies the build tools. The default `guestTools: true` expects an Ubuntu guest and a matching merged-/usr test image. It mounts guest `/usr`, CA certificates, alternatives, and installed Rust tools and dependency caches read-only. Set `CARGO_HOME` on the whole action step for a custom cache. Installed toolchains honor `RUSTUP_TOOLCHAIN` from the build step. Use `guestTools: false` with a self-contained test image containing Bash, tar and all runtime dependencies. Arbitrary workflow environment variables are not forwarded to the test container.
@@ -44,5 +94,6 @@ Run the tests from the Runski repository root. The integration test starts local
 
 ```sh
 python3 -I -B accelerators/shards/test_shards.py
+python3 -I -B accelerators/shards/test_history.py
 RUNSKI_SHARD_INTEGRATION=1 python3 -I -B accelerators/shards/test_shards.py
 ```
