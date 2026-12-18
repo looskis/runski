@@ -1,0 +1,26 @@
+import ArgumentParser
+import Foundation
+import RunskiCore
+
+extension Runski {
+    struct Linux: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Provision an isolated Ubuntu ARM64 VM, run one GitHub Actions job and remove it.")
+        @Option(help: "GitHub.com repository URL. Pipe its registration token on stdin.") var url: String
+        @Option(help: "Unique registration name.") var name: String
+        @Option(help: "Comma-separated extra labels.") var labels = ""
+        @Option(help: "Virtual CPUs per guest.") var cpus = 4
+        @Option(help: "RAM per guest in GiB.") var memory = 8
+        @Option(help: "Sparse guest disk limit in GiB.") var disk = 60
+        @Option(help: "Guest toolset, base or rust.") var profile = "base"
+        @Option(help: "Maximum minutes after provisioning, including queue and execution.") var lifetime = 120
+        @Option(help: "Operator-owned cache for verified downloads.") var cache: String?
+
+        func run() throws {
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            try LinuxWorker(url: url, name: name, labels: labels, cpus: cpus, memory: memory, disk: disk,
+                            profile: profile, lifetime: lifetime,
+                            cache: cache ?? home.appendingPathComponent("Library/Caches/dev.runski/linux").path).run()
+        }
+    }
+}

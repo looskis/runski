@@ -22,6 +22,7 @@ public final class JobRunner: @unchecked Sendable {
     let actions: ActionManager
     let localSecrets: [String: String]
     private var localSecretsUnavailable = false
+    private var profile: JobProfile?
 
     // Directories
     let workRoot: String
@@ -169,6 +170,17 @@ public final class JobRunner: @unchecked Sendable {
     // MARK: - Set up job
 
     private func setUpJob(_ rec: StepRecord) async throws {
+        // An empty services map is how the server can express no services.
+        switch message.jobContainer {
+        case nil, .null: break
+        default: throw WorkerError("Container jobs require a Linux runner.")
+        }
+        switch message.jobServiceContainers {
+        case nil, .null: break
+        case .mapping(let items) where items.isEmpty: break
+        case .sequence(let items) where items.isEmpty: break
+        default: throw WorkerError("Service containers require a Linux runner.")
+        }
         guard !localSecretsUnavailable else {
             throw WorkerError("Cannot load local runner secrets. Check vault access on the runner.")
         }
@@ -224,9 +236,8 @@ public final class JobRunner: @unchecked Sendable {
         if !localSecrets.isEmpty {
             logger.write(rec, "Local runski secrets available to steps: \(localSecrets.keys.sorted().joined(separator: ", "))")
         }
-        if message.jobContainer != nil, case .null = message.jobContainer! {} else if message.jobContainer != nil {
-            throw WorkerError("Container jobs are not supported on macOS runners")
-        }
+        profile = try JobProfile.load(paths: paths, message: message)
+        if profile != nil { logger.write(rec, "Using the runner's Rust job profile.") }
 
         // Steps → records + actions.
         let steps = message.steps ?? []
@@ -665,8 +676,15 @@ public final class JobRunner: @unchecked Sendable {
         func input(_ n: String) -> String? { pairs.first { $0.0.caseInsensitiveCompare(n) == .orderedSame }?.1 }
         guard var script = input("script") else { throw WorkerError("run step has no script") }
         let defaults = defaultsRun()
-        let env = processEnvironment(stepEnv: stepEnv + extraEnv, stateKey: stateKey, forNode: false)
-        let shell = try resolveShell(input("shell") ?? (scope == nil ? defaults.shell : nil), searchPath: env["PATH"] ?? "")
+        var env = processEnvironment(stepEnv: stepEnv + extraEnv, stateKey: stateKey, forNode: false)
+        let requested = input("shell") ?? (scope == nil ? defaults.shell : nil)
+        if let profile, scope == nil {
+            env.merge(profile.defaults) { existing, _ in existing }
+            if inputs?["script"]?.stringValue == script {
+                profile.applyHook(to: &env, script: script, shell: requested)
+            }
+        }
+        let shell = try resolveShell(requested, searchPath: env["PATH"] ?? "")
         var cwd = workingDirectoryBase ?? workspace
         if let wd = input("workingDirectory") ?? (scope == nil ? defaults.workingDirectory : nil), !wd.isEmpty {
             cwd = wd.hasPrefix("/") ? wd : cwd + "/" + wd

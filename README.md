@@ -37,7 +37,7 @@ Compared with the official runner it is:
   to reject a software vault;
 * **a proper daemon**: a per-user launchd agent that restarts on crash and starts at login,
   keeps the Mac awake during jobs, optionally goes offline while you are typing;
-* **fleet-friendly** with the `looskis/pick-runner` action that falls back to
+* **fleet-friendly** with the [runner picker](actions/pick-runner) that falls back to
   hosted runners when no Mac is online.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how dispatch, concurrency and
@@ -76,6 +76,29 @@ runski daemon install      # LaunchAgent: starts at login, restarts if it crashe
 runski status
 runski logs
 ```
+
+## Switch providers
+
+Register each worker with the repository or an organization that grants
+that repository access. GitHub matches all requested labels. Register
+native Mac workers with `--labels runski-macos-arm64` on Apple Silicon.
+Add `runski-rust` only when that Mac has the required build tools.
+
+| Target | Example selector |
+| --- | --- |
+| GitHub-hosted Linux | `runs-on: ubuntu-latest` |
+| Runski Ubuntu VM | `runs-on: runski-linux-arm64` |
+| GitHub-hosted macOS | `runs-on: macos-15` |
+| Runski on Apple Silicon | `runs-on: runski-macos-arm64` |
+
+Use the [runner picker](actions/pick-runner/README.md) for a variable-driven
+switch and fallback before dispatch. Hard-coded labels queue when no runner
+matches. [Linux workers](docs/LINUX.md) receive native Docker jobs, including
+services and artifacts. The [fleet coordinator](docs/FLEET.md) provisions
+one-job Linux workers across Macs. For trusted macOS jobs, configure
+[operator-owned Rust profiles](docs/PROFILES.md) to set scoped Cargo caches,
+thread counts and optional compiler hooks. The Mac runner is a user process
+with that account's access. Keep untrusted pull requests on hosted runners.
 
 ## Local pipelines
 
@@ -169,7 +192,7 @@ runski config --idle-seconds 600
 
 The runner drops offline while someone is using the Mac and comes back after ten
 minutes of no keyboard/mouse input. Jobs already running are never interrupted.
-Pair it with `looskis/pick-runner` so queued jobs fall back to hosted runners.
+Pair it with [the runner picker](actions/pick-runner) to select a hosted fallback before a job queues.
 
 ## Ship logs elsewhere
 
@@ -182,8 +205,8 @@ Every job also writes a local file under `~/.runski/logs/jobs/`.
 
 ## Limitations
 
-* Docker container actions, `container:` jobs and `services:` are not supported
-  (GitHub's own macOS runners cannot run them either).
+* Use `runski linux` for Docker container actions, `container:` jobs and
+  `services:`. Native macOS jobs reject these requests.
 * Problem matchers (`::add-matcher`) are accepted but not applied.
 * Self-hosted runners execute untrusted code from workflows: use them for private
   repositories, as GitHub recommends.
