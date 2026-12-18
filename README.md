@@ -91,6 +91,8 @@ Add `runski-rust` only when that Mac has the required build tools.
 | GitHub-hosted macOS | `runs-on: macos-15` |
 | Runski on Apple Silicon | `runs-on: runski-macos-arm64` |
 
+For parallel CI, the [queue router](docs/QUEUE.md) compares estimated
+finish times, waits once when worthwhile and rechecks signed capacity.
 Use the [runner picker](actions/pick-runner/README.md) for a variable-driven
 switch and fallback before dispatch. Hard-coded labels queue when no runner
 matches. [Linux workers](docs/LINUX.md) receive native Docker jobs, including

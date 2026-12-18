@@ -132,7 +132,7 @@ sudo -n -u ciworker -H /usr/local/bin/rustup-init -y --no-modify-path --default-
 RUST
 fi
 # shellcheck disable=SC2016
-worker() { guest sudo -n -u ciworker -H bash -ec 'cd /opt/actions-runner; export PATH="$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/bin:$PATH"; exec "$@"' _ "$@"; }
+worker() { guest sudo -n -u ciworker -H bash -ec 'umask go-w; cd /opt/actions-runner; export PATH="$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/bin:$PATH"; exec "$@"' _ "$@"; }
 # shellcheck disable=SC2016
 printf '%s\n' "$registration" | worker bash -ec '
     IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN
