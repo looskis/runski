@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Stage local fleet and signed discovery LaunchAgents. Does not start services."""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import pwd
+import runpy
+import sys
+
+HERE = Path(__file__).resolve().parent
+fleet = runpy.run_path(str(HERE / "fleet.py"))
+
+
+def definitions(configs, home, user, retire=False):
+    """Emit one local agent per pool and one publisher per repository."""
+    pools, publishers = set(), {}
+    folder = home / ".runski-fleet" / "logs"
+    binary = home / ".local/bin"
+    env = dict(PATH=f"{binary}:/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(home),
+               USER=user, LOGNAME=user, GH_NO_UPDATE_NOTIFIER="1", GH_PROMPT_DISABLED="1")
+
+    def agent(suffix, script, args, extra=None):
+        label = "dev.runski.local." + suffix
+        return dict(Label=label, RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False),
+                    ProcessType="Background", ThrottleInterval=90, ExitTimeOut=150,
+                    ProgramArguments=["/usr/bin/python3", "-I", "-B", "-u", str(HERE / script), *args],
+                    StandardOutPath=str(folder / (label + ".log")),
+                    StandardErrorPath=str(folder / (label + ".err")),
+                    EnvironmentVariables={**env, **(extra or {})},
+                    WorkingDirectory=str(HERE), Umask=0o077)
+
+    for path in configs:
+        cfg = fleet["config"](json.loads(path.read_text()))
+        if len(cfg["hosts"]) != 1 or cfg["hosts"][0]["alias"] != "localhost":
+            raise ValueError("Each pool must have exactly one host named localhost")
+        if cfg["pool"] in pools:
+            raise ValueError("Pool names must be unique")
+        pools.add(cfg["pool"])
+        repo = cfg["repository"]
+        if publishers.setdefault(repo.lower(), repo) != repo:
+            raise ValueError("Inconsistent repository casing")
+        args = [str(path.resolve(strict=True)), "--local", "--serve"]
+        if retire:
+            args.append("--retire-expired")
+        yield agent("pool." + cfg["pool"], "fleet.py", args)
+
+    for key, repo in publishers.items():
+        yield agent("discovery." + key.replace("/", "."), "publish-capacity.py",
+                    [repo, "--serve"], {"RUNSKI_BIN": str(binary / "runski")})
+
+
+def stage(directory, agents):
+    # A new staging folder keeps partial writes away from live service definitions.
+    directory.mkdir(mode=0o700)
+    for agent in agents:
+        path = directory / (agent["Label"] + ".plist")
+        with path.open("xb") as stream:
+            plistlib.dump(agent, stream)
+        print(path.name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("configs", nargs="+", type=Path)
+    parser.add_argument("--output", required=True, type=Path, help="New private staging directory")
+    parser.add_argument("--retire-expired", action="store_true",
+                        help="Allow automatic retirement of verified expired idle registrations")
+    args = parser.parse_args()
+    os.umask(0o077)
+    if os.getuid() == 0:
+        parser.error("Use the non-root operator account")
+    home = Path.home()
+    user = pwd.getpwuid(os.getuid()).pw_name
+    agents = list(definitions(args.configs, home, user, args.retire_expired))
+    logs = home / ".runski-fleet" / "logs"
+    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in [logs.parent, logs]:
+        if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+            parser.error("Use a private operator-owned fleet and logs directory")
+    stage(args.output, agents)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, TypeError) as error:
+        sys.exit(str(error))

@@ -43,6 +43,8 @@ extension Runski {
             static let configuration = CommandConfiguration(
                 abstract: "Provision a new RUNSKI_DISCOVERY_KEY via an authenticated gh CLI on the coordinator.")
             @OptionGroup var scope: Scope
+            @Flag(help: "Replace an existing GitHub discovery secret with this coordinator's sealed key during migration.")
+            var replaceExisting = false
 
             private func gh(_ args: [String], input: Data? = nil) throws -> Data {
                 let p = Process()
@@ -76,8 +78,12 @@ extension Runski {
                 }
                 let names = try gh(["api", "--hostname", "github.com",
                                     "repos/\(repo)/actions/secrets?per_page=100", "--paginate", "--jq", ".secrets[].name"])
-                guard !String(decoding: names, as: UTF8.self).split(separator: "\n").contains("RUNSKI_DISCOVERY_KEY") else {
+                let exists = String(decoding: names, as: UTF8.self).split(separator: "\n").contains("RUNSKI_DISCOVERY_KEY")
+                if exists && !replaceExisting {
                     throw ValidationError("RUNSKI_DISCOVERY_KEY already exists. Refusing to replace it.")
+                }
+                if replaceExisting && !exists {
+                    throw ValidationError("RUNSKI_DISCOVERY_KEY does not exist. Omit --replace-existing for first installation.")
                 }
                 // Never replace a missing hardware key while any sealed keys depend on it.
                 let existing = try Vault.storedBackend(in: scope.home)

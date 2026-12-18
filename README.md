@@ -95,7 +95,9 @@ Use the [runner picker](actions/pick-runner/README.md) for a variable-driven
 switch and fallback before dispatch. Hard-coded labels queue when no runner
 matches. [Linux workers](docs/LINUX.md) receive native Docker jobs, including
 services and artifacts. The [fleet coordinator](docs/FLEET.md) provisions
-one-job Linux and [macOS guests](docs/MACOS-VM.md) across Macs. For trusted host jobs, configure
+one-job Linux and [macOS guests](docs/MACOS-VM.md) across Macs. Use
+[local mode](docs/FLEET.md#run-everything-on-one-mac) to run the coordinator,
+signed discovery and disposable workers together on one Mac. For trusted host jobs, configure
 [operator-owned Rust profiles](docs/PROFILES.md) to set scoped Cargo caches,
 thread counts and optional compiler hooks. The Mac runner is a user process
 with that account's access. Keep untrusted pull requests on hosted runners.

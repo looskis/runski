@@ -1,7 +1,7 @@
-# Disposable workers on multiple Macs
+# Disposable workers on one or more Macs
 
 Run [fleet.py](../tools/fleet.py) on one trusted coordinator with Python 3.9+,
-OpenSSH and an authenticated GitHub CLI. The coordinator needs permission to
+an authenticated GitHub CLI and, for remote workers, OpenSSH. The coordinator needs permission to
 list and register runners on a single GitHub.com repository. Each SSH alias
 must already identify a trusted Apple Silicon Mac with a verified host key,
 batch login, and a compatible Runski binary at `~/.local/bin/runski` under a
@@ -9,6 +9,89 @@ dedicated non-root account for Linux guests. Check the prerequisites of
 `runski linux` on every Linux worker host. For [macOS guests](MACOS-VM.md)
 install the Tart supervisor on each host and use a separate pool with
 `"platform": "macos"` and a digest-pinned image. The default is Linux.
+
+## Run everything on one Mac
+
+Use the [local fleet](../tools/fleet.py) on a trusted Apple Silicon Mac with
+a signed-in operator, Command Line Tools and GitHub CLI access. A second
+computer and an SSH connection to the coordinator are unnecessary. GitHub
+queues the job. The guest runner connects outbound to GitHub. The operator
+starts fresh VMs, publishes signed idle counts and cleans up after each job.
+
+Install the [Linux worker](LINUX.md) at `~/.local/bin/runski`. For
+[macOS jobs](MACOS-VM.md), also install the Tart supervisor and pinned
+image. Keep the coordinator scripts and configuration outside the guests.
+Use only trusted repositories and reviewed job sources. A guest can access
+the network. Never share host directories, host credentials or a login
+keychain with the guest.
+
+Store one JSON file per pool under `~/.runski-fleet/apps` in a private
+directory. Use the configuration below with a single host named `localhost`.
+For example, replace the hosts array with
+`[{"alias":"localhost","slots":2,"cpus":8,"memory":16}]`.
+Make sure the idle target fits the slot count. The command-line flag
+`--local` selects direct execution. Without it, even localhost uses SSH.
+
+```bash
+python3 -I -B tools/fleet.py ~/.runski-fleet/apps/build.json --local --check
+python3 -I -B tools/fleet.py ~/.runski-fleet/apps/build.json --local --serve
+```
+
+The local fleet runs a supervisor with a minimal environment. Only a
+short-lived registration token is passed on stdin. The coordinator checks
+the supervisor's exit status and final cleanup marker and discards the
+rest of its output. The same lease and expiry rules apply in both modes.
+
+### Run at user login
+
+Use the operator's macOS login keychain for GitHub CLI. Check authentication
+and permissions under that account. Install `gh` and `runski` in
+`~/.local/bin` and copy `fleet.py`, `publish-capacity.py` and
+`local-agents.py` from this release into `~/.runski-fleet/apps`. Provision
+[signed discovery](#signed-discovery-for-private-repositories) once per
+repository first. Avoid running a manual fleet alongside these agents.
+
+```bash
+set -eu
+umask 077
+cd ~/.runski-fleet/apps
+/usr/bin/python3 -I -B local-agents.py --output ../staged ./*.json
+mkdir -p "$HOME/Library/LaunchAgents"
+for file in ../staged/*.plist; do
+  plutil -lint "$file"
+  target="$HOME/Library/LaunchAgents/$(basename "$file")"
+  test ! -e "$target"
+  install -m 600 "$file" "$target"
+  launchctl bootstrap "gui/$(id -u)" "$target"
+done
+```
+
+The generator writes one LaunchAgent per pool and one publisher per
+repository, with logs in `~/.runski-fleet/logs`. Add `--retire-expired` to
+the generator to opt into [idle expiration cleanup](#optional-idle-expiration-cleanup).
+Keep the host awake with that user signed in. After a reboot, unlock the
+Mac and log in again. Check for outstanding leases after any abrupt shutdown.
+The agents can operate with a locked screen if the operator's keychain and
+Secure Enclave remain available.
+
+### Move a coordinator
+
+1. Stage the new coordinator, validate the pool files and confirm GitHub
+   access from the new login. Use the same repository and pool names.
+2. Let existing jobs finish. Stop old pool agents when idle and reconcile
+   their [leases](#shutdown-and-recovery). Never start competing coordinators
+   or copy a hardware vault to a different machine.
+3. Stop the old publisher. On the new Mac, run
+   `runski discovery install --repo acme/app --replace-existing`.
+   This updates the existing Actions secret in place. It uses the new
+   coordinator's local sealed key, generating it if needed. To roll back,
+   stop the new services and repeat the command on the original Mac with
+   its original vault before restoring the old agents.
+4. Start the new agents. Verify fresh timestamps, online slots, assignment
+   of a real workflow and replacement workers after completion. During
+   the transition, stale or mismatched snapshots select hosted fallback
+   in workflows configured with the automatic picker. A workflow that
+   has already selected a pool may wait for a matching runner.
 
 ## Configuration
 
@@ -76,7 +159,8 @@ The Linux runner also carries `runski-linux-arm64`. Each guest runs one
 GitHub job, including any declared services, and owns its own Docker daemon.
 A generic `self-hosted` job may still match. Limit this to trusted repositories.
 Keep caches and artifacts scoped to compatible architectures and trust levels.
-The coordinator pipes a short-lived registration token over SSH to each Mac.
+The coordinator pipes a short-lived registration token directly to the local
+supervisor or over SSH to each remote Mac.
 It forwards neither the SSH agent nor GitHub CLI credentials. Private
 supervisor output is suppressed. The Linux supervisor must emit the final
 cleanup acknowledgement `RUNSKI_LINUX_CLEAN=1`.
@@ -110,7 +194,8 @@ Run one coordinator per pool. File locks are local. Different coordinator
 accounts, aliases for the same Mac, or overlapping pools do not share a
 physical capacity limit. Partition slots accordingly.
 
-SIGINT or SIGTERM stops launches and terminates SSH connections. Interrupting
+SIGINT, SIGHUP or SIGTERM stops launches and terminates local supervisors
+or remote SSH connections. Interrupting
 an active job may cancel it. A disconnected VM can still be running.
 The coordinator reserves each slot on disk before launching SSH. Any
 unconfirmed shutdown leaves a private `~/.runski-fleet/<pool>.<id>.active`
@@ -166,14 +251,14 @@ python3 -I -B tools/publish-capacity.py acme/app --serve
 
 Installation provisions a random 256-bit key, seals it in a separate
 Secure Enclave vault under ~/.runski-discovery, and streams it directly
-to gh for the repository secret RUNSKI_DISCOVERY_KEY. It refuses to
+to gh for the repository secret RUNSKI_DISCOVERY_KEY. By default, installation refuses to
 overwrite an existing secret. Each repository uses its own key. These
 keys authenticate snapshots only. They cannot call the GitHub API.
 Run install only from a trusted account with an unlocked hardware vault.
-Never mount that account's home in a job. For rotation, stop the publisher
-and back up the existing sealed state. Re-provision from a fresh coordinator
-home after removing the old repository secret. Removing only the GitHub
-secret and installing from the original home reuses the original key.
+Never mount that account's home in a job. For a [coordinator move](#move-a-coordinator),
+use `--replace-existing` only after stopping the old publisher. This flag
+requires an existing repository secret. Repeating the command on the same
+host reuses its sealed key.
 
 The default command prints unsigned counts for diagnosis. Use --publish
 for one signed report or --serve to check every 15 seconds, refresh every

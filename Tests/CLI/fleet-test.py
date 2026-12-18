@@ -2,11 +2,13 @@
 import contextlib
 import io
 import json
+import os
 import shlex
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +70,7 @@ class Fleet(unittest.TestCase):
 
     def test_validation_and_dry_run(self):
         for change in (dict(repository="a/b/../c"), dict(pool="ci;false"), dict(idle=4), dict(ssh_config="/tmp/untrusted"),
+                       dict(local=True),
                        dict(hosts=[dict(alias="-oProxyCommand", slots=1)]),
                        dict(hosts=[dict(alias="a", slots=True)]), dict(labels=["x64"]),
                        dict(hosts=[dict(alias="A", slots=1), dict(alias="a", slots=1)]),
@@ -81,6 +84,41 @@ class Fleet(unittest.TestCase):
             lock.assert_not_called()
         self.api.assert_not_called()
         self.launch.assert_not_called()
+
+    def test_local_is_explicit_exclusive_and_single_host(self):
+        data = dict(example(), hosts=[dict(alias="localhost", slots=3)])
+        argv = ["fleet.py", "sample.json", "--check", "--local"]
+        with patch.object(sys, "argv", argv), patch.object(Path, "read_text") as source:
+            for invalid in (example(), dict(example(), hosts=[dict(alias="remote", slots=1)]),
+                            dict(example(), hosts=data["hosts"] + example()["hosts"])):
+                source.return_value = json.dumps(invalid)
+                with self.assertRaisesRegex(ValueError, "localhost"):
+                    fleet.main()
+            source.return_value = json.dumps(data)
+            self.assertEqual(fleet.main(), 0)
+            argv.extend(["--ssh-config", "/some/config"])
+            with self.assertRaises(SystemExit):
+                fleet.main()
+        cfg = fleet.config(data)
+        self.assertEqual(fleet.command(cfg, cfg["hosts"][0], "ci.test")[0], "ssh")
+        self.api.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_local_requires_exact_final_platform_marker(self):
+        self.cfg["local"] = True
+        self.cfg["hosts"] = [dict(alias="localhost", cpus=4, memory=8, slots=1)]
+        for code, output in [(0, b""), (0, b"RUNSKI_MACOS_CLEAN=1\n"),
+                             (0, b"prefixRUNSKI_LINUX_CLEAN=1\n"),
+                             (0, b"RUNSKI_LINUX_CLEAN=1\nlog\n"),
+                             (-15, b"RUNSKI_LINUX_CLEAN=1\n")]:
+            with self.subTest(code=code, output=output):
+                self.launch.side_effect = [FakeChild(code, output)]
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    fleet.run(self.cfg, self.root, True, Stop(3))
+        self.assertEqual(len(list(self.root.glob("*.active"))), 5)
+        self.launch.side_effect = [FakeChild(124, b"prior output\nRUNSKI_LINUX_CLEAN=1\n")]
+        self.assertEqual(fleet.run(self.cfg, self.root, True, Stop(3)), 1)
+        self.assertIn("supervisor exited 124", self.stdout.getvalue())
 
     def test_macos_requires_a_pinned_image_and_separate_supervisor(self):
         image = "ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64
@@ -370,6 +408,80 @@ class IdleExpiry(unittest.TestCase):
             self.api.return_value = b"\n".join(json.dumps(x).encode() for x in (self.row, duplicate))
             with self.assertRaises(ValueError):
                 fleet.registrations("example/app", "ci.")
+
+
+class LocalProtocol(unittest.TestCase):
+    def exercise(self, platform, serve):
+        with tempfile.TemporaryDirectory(prefix="host with spaces ") as home:
+            root = Path(home)
+            api = root / "gh"
+            api.write_text("""#!/bin/bash
+set -eu
+case "$*" in
+  *registration-token*) echo sample-registration ;;
+  *per_page*) ;;
+  *) exit 1 ;;
+esac
+""")
+            api.chmod(0o700)
+            cfg = dict(repository="example/app", pool="ci", platform=platform,
+                       hosts=[dict(alias="localhost", slots=2, cpus=4, memory=16)], idle=2)
+            if platform == "macos":
+                cfg["image"] = "ghcr.io/cirruslabs/macos-test@sha256:" + "a" * 64
+                worker = root / ".local/share/runski/macos-worker.sh"
+                args = '[[ $1 == https://github.com/example/app && $4 == 4 && $5 == 16 ]]\nname=$2'
+            else:
+                worker = root / ".local/bin/runski"
+                args = '[[ $1 == linux && $3 == https://github.com/example/app && $7 == 4 && $9 == 16 ]]\nname=$5'
+            marker = "RUNSKI_" + platform.upper() + "_CLEAN=1"
+            worker.parent.mkdir(parents=True)
+            worker.write_text("""#!/bin/bash
+set -euo pipefail
+IFS= read -r token
+[[ "$token" == sample-registration && "$*" != *sample-registration* ]]
+[[ -z ${GH_TOKEN:-} && -z ${SSH_AUTH_SOCK:-} && -z ${GITHUB_TOKEN:-} ]]
+[[ "$PATH" == /usr/bin:/bin:/usr/sbin:/sbin ]]
+""" + args + """
+# Exercise the pipe while the supervisor is still alive.
+printf '%200000s\\n' 'private-output'
+echo private-output >&2
+""" + (f"""trap 'echo {marker}; exit 130' TERM
+touch "$HOME/$name.ready"
+sleep 20
+exit 2
+""" if serve else f"echo {marker}\n"))
+            worker.chmod(0o700)
+            pool = root / "pool.json"
+            pool.write_text(json.dumps(cfg))
+            command = [sys.executable, "-I", "-B", fleet.__file__, str(pool),
+                       "--local", "--serve" if serve else "--once"]
+            env = dict(HOME=home, PATH=home + ":/usr/bin:/bin", GH_TOKEN="host-only",
+                       GITHUB_TOKEN="host-only", SSH_AUTH_SOCK="host-only")
+            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    if serve:
+                        end = time.monotonic() + 6
+                        while (len(list(root.glob("ci.*.ready"))) < 2 and child.poll() is None
+                               and time.monotonic() < end):
+                            time.sleep(.02)
+                        child.terminate()
+                    out, err = child.communicate(timeout=8)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            self.assertEqual(child.returncode, 130 if serve else 0, err)
+            self.assertEqual(out.count(b"supervisor exited"), 2)
+            for private in (b"host-only", b"private-output", b"sample-registration"):
+                self.assertNotIn(private, out + err)
+            state = root / ".runski-fleet"
+            self.assertFalse(list(state.glob("*.active")))
+            self.assertEqual(len(list(state.glob("*.retired"))), 2 if serve else 0)
+
+    def test_local_supervisors(self):
+        for platform in ("linux", "macos"):
+            for serve in (False, True):
+                with self.subTest(platform=platform, serve=serve):
+                    self.exercise(platform, serve)
 
 
 class RemoteProtocol(unittest.TestCase):
