@@ -16,17 +16,19 @@ public struct LinuxWorker: Sendable {
             throw WorkerError("Use a unique runner name of 1–63 characters.")
         }
         var tags = ["runski-linux", "runski-linux-arm64"]
-        if profile == "rust" { tags.append("runski-rust") }
+        // Web guests have the Rust tools, but belong to a separate scheduling pool.
+        if profile == "rust" || profile == "web" { tags.append("runski-\(profile)") }
         for label in labels.split(separator: ",") {
             let tag = String(label)
             guard tag.range(of: #"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\z"#, options: .regularExpression) != nil,
-                  !["macos", "windows", "x64", "x86", "arm", "runski-macos-arm64", "runski-rust", "self-hosted", "linux", "arm64"].contains(tag.lowercased()) else {
+                  !["macos", "windows", "x64", "x86", "arm", "runski-macos-arm64", "runski-rust",
+                    "runski-web", "self-hosted", "linux", "arm64"].contains(tag.lowercased()) else {
                 throw WorkerError("Invalid or reserved Linux runner label.")
             }
             if !tags.contains(where: { $0.lowercased() == tag.lowercased() }) { tags.append(tag) }
         }
         guard (2...128).contains(cpus), (4...1024).contains(memory), (20...2048).contains(disk),
-              (10...1440).contains(lifetime), ["base", "rust"].contains(profile),
+              (10...1440).contains(lifetime), ["base", "rust", "web"].contains(profile),
               cache.hasPrefix("/"), !cache.contains("\n") else {
             throw WorkerError("Invalid resource limit, lifetime, profile or cache directory.")
         }

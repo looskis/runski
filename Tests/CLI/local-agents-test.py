@@ -49,6 +49,37 @@ class LocalAgents(unittest.TestCase):
             self.assertIn(option, pool)
         self.assertNotIn("--recover-after-reboot", publisher)
 
+    def test_forecasts_are_opt_in_and_leave_all_existing_agents_unchanged(self):
+        paths = [self.pool("one"), self.pool("two"), self.pool("three", "Example/Other")]
+        plain = self.generate(*paths)
+        durations = self.home / "expected times.json"
+        for optional in (None, durations):
+            agents = list(AGENTS["definitions"](paths, self.home, "test", forecast=True, durations=optional))
+            prefix = "dev.runski.local.forecast."
+            self.assertEqual([a for a in agents if not a["Label"].startswith(prefix)], plain)
+            forecasts = [a for a in agents if a["Label"].startswith(prefix)]
+            self.assertEqual(2, len(forecasts))
+            for agent, repo in zip(forecasts, ["example/repo", "Example/Other"]):
+                self.assertEqual(agent["Label"], prefix + repo.lower().replace("/", "."))
+                args = agent["ProgramArguments"]
+                self.assertEqual(Path(args[4]).name, "publish-forecast.py")
+                self.assertEqual(args[5:], [repo, "--configs", str(self.home.resolve()), "--state",
+                                            str(self.home / ".runski-fleet"), "--serve"]
+                                 + (["--durations", str(optional)] if optional else []))
+                self.assertEqual(agent["EnvironmentVariables"]["RUNSKI_BIN"], str(self.home / ".local/bin/runski"))
+
+    def test_forecast_requires_single_config_folder_and_absolute_durations(self):
+        first = self.pool("one")
+        folder = self.home / "other"
+        folder.mkdir()
+        second = self.pool("two").rename(folder / "two.json")
+        self.assertEqual(len(self.generate(first, second)), 3)
+        for paths, options in (([first, second], dict(forecast=True)),
+                               ([first], dict(forecast=True, durations=Path("relative.json"))),
+                               ([first], dict(durations=self.home / "times.json"))):
+            with self.assertRaises(ValueError):
+                list(AGENTS["definitions"](paths, self.home, "test", **options))
+
     def test_rejects_bad_inputs(self):
         first = self.pool("a")
         for bad in (first, self.pool("b", alias="other"), self.pool("c", "Example/Repo")):

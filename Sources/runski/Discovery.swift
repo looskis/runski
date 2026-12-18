@@ -8,7 +8,7 @@ extension Runski {
     struct Discovery: ParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Authenticate repository-scoped runner capacity reports.",
-            subcommands: [Install.self, Sign.self])
+            subcommands: [Install.self, Sign.self, SignForecast.self])
 
         struct Scope: ParsableArguments {
             @Option(help: "Private GitHub.com repository (owner/name).") var repo: String
@@ -36,6 +36,12 @@ extension Runski {
                 let data = try vault.open(Data(contentsOf: keyFile))
                 guard data.count == 32 else { throw ValidationError("Invalid discovery key.") }
                 return data
+            }
+
+            func tag(_ payload: String) throws -> String {
+                let signingKey = SymmetricKey(data: try key())
+                let tag = HMAC<SHA256>.authenticationCode(for: Data(payload.utf8), using: signingKey)
+                return tag.map { String(format: "%02x", $0) }.joined()
             }
         }
 
@@ -123,9 +129,29 @@ extension Runski {
                 }
                 let payload = ["runski-capacity-v1", scope.repo, String(timestamp),
                                String(linux), String(macos)].joined(separator: "\n")
-                let key = SymmetricKey(data: try scope.key())
-                let tag = HMAC<SHA256>.authenticationCode(for: Data(payload.utf8), using: key)
-                print(tag.map { String(format: "%02x", $0) }.joined())
+                print(try scope.tag(payload))
+            }
+        }
+
+        struct SignForecast: ParsableCommand {
+            static let configuration = CommandConfiguration(
+                commandName: "sign-forecast",
+                abstract: "Emit only the authentication tag for a fresh worker availability forecast.")
+            @OptionGroup var scope: Scope
+            @Option var timestamp: Int
+            @Option(help: "Lowercase SHA-256 hex digest of the canonical pools JSON.")
+            var digest: String
+
+            func run() throws {
+                let now = Int(Date().timeIntervalSince1970)
+                guard (now-90...now+15).contains(timestamp) else {
+                    throw ValidationError("Invalid or stale forecast timestamp.")
+                }
+                guard digest.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil else {
+                    throw ValidationError("Expected a lowercase SHA-256 hex digest.")
+                }
+                let payload = ["runski-forecast-v1", scope.repo, String(timestamp), digest].joined(separator: "\n")
+                print(try scope.tag(payload))
             }
         }
     }

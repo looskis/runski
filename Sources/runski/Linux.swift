@@ -12,7 +12,7 @@ extension Runski {
         @Option(help: "Virtual CPUs per guest.") var cpus = 4
         @Option(help: "RAM per guest in GiB.") var memory = 8
         @Option(help: "Sparse guest disk limit in GiB.") var disk = 60
-        @Option(help: "Guest toolset, base or rust.") var profile = "base"
+        @Option(help: "Guest toolset, base, rust or web.") var profile = "base"
         @Option(help: "Maximum minutes after provisioning, including queue and execution.") var lifetime = 120
         @Option(help: "Operator-owned cache for verified downloads.") var cache: String?
 

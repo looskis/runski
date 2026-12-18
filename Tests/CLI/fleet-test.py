@@ -120,6 +120,19 @@ class Fleet(unittest.TestCase):
         self.assertEqual(fleet.run(self.cfg, self.root, True, Stop(3)), 1)
         self.assertIn("supervisor exited 124", self.stdout.getvalue())
 
+    def test_web_profile_linux_only_and_labels_are_reserved(self):
+        cfg = fleet.config(dict(example(), profile="web"))
+        self.assertEqual(fleet.run(cfg, self.root, True, Stop(3)), 0)
+        for call in self.launch.call_args_list:
+            shell = shlex.split(call.args[0][-1])[-1]
+            self.assertIn("--profile web", shell)
+            self.assertNotIn("runski-rust", shell)
+        for changes in (dict(profile="web", platform="macos",
+                             image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64),
+                        dict(labels=["RUNSKI-WEB"]), dict(profile="web", labels=["runski-rust"])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                fleet.config(dict(example(), **changes))
+
     def test_macos_requires_a_pinned_image_and_separate_supervisor(self):
         image = "ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64
         for setting in (dict(platform="other"), dict(platform="macos"), dict(image=image),

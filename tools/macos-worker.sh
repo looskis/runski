@@ -34,7 +34,7 @@ if profile == "rust":
 for label in extra.split(",") if extra else []:
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", label)
             and label.lower() not in {"self-hosted", "linux", "macos", "windows", "arm64", "arm",
-                                      "x86", "x64", "runski-linux", "runski-linux-arm64", "runski-rust"})
+                                      "x86", "x64", "runski-linux", "runski-linux-arm64", "runski-rust", "runski-web"})
     labels.append(label)
 
 home = Path.home()

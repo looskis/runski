@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 ALIAS = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"
 RESERVED = {"self-hosted", "linux", "macos", "windows", "arm64", "arm", "x86",
-            "x64", "runski-macos", "runski-macos-arm64", "runski-linux", "runski-linux-arm64", "runski-rust"}
+            "x64", "runski-macos", "runski-macos-arm64", "runski-linux", "runski-linux-arm64", "runski-rust", "runski-web"}
 
 
 def require(ok, message):
@@ -42,9 +42,10 @@ def config(data):
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo)
             and repo.split("/")[1] not in {".", ".."}, "expected a GitHub owner/repo")
     require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", data["pool"]), "invalid pool name")
-    require(data.setdefault("profile", "rust") in ("base", "rust"), "invalid profile")
+    require(data.setdefault("profile", "rust") in ("base", "rust", "web"), "invalid profile")
     require(data.setdefault("platform", "linux") in ("linux", "macos"), "invalid platform")
     if data["platform"] == "macos":
+        require(data["profile"] != "web", "web profile requires Linux")
         require(re.fullmatch(r"ghcr\.io/cirruslabs/macos-[a-z0-9._-]+@sha256:[0-9a-f]{64}",
                              data.get("image", "")), "expected a digest-pinned macOS Tart image")
     else:
