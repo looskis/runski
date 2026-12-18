@@ -86,7 +86,7 @@ public final class HTTPClient: @unchecked Sendable {
 }
 
 public enum RunskiVersion {
-    public static let current = "0.2.0"
+    public static let current = "0.3.0"
 }
 
 public enum Platform {

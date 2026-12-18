@@ -111,13 +111,23 @@ guest and can be pinned to a reviewed commit of this repository. The runner
 label alone does not change a build command.
 
 * [Rust tests](accelerators/rust/README.md) build a verified ARM64 compiler
-  driver for a selected package, with optional LLD and test dependency tuning.
+  driver for a selected package. Reuse compiled dependencies across guests
+  while rebuilding workspace code and test binaries.
 * [Test shards](accelerators/shards/README.md) overlap a single archive build
-  with isolated PostgreSQL services and distribute a worker budget across slices.
+  with isolated PostgreSQL services. Optional nextest history redistributes
+  the worker budget and prioritizes slow tests across all slices.
 * [Parallel lint](accelerators/lint/README.md) overlaps debug and release
   Clippy with documentation work and preserves the reviewed checks.
 * [Container images](accelerators/image/README.md) cross-compile a reviewed
-  Rust build on ARM64 and load its amd64 runtime image for testing.
+  Rust build on ARM64, restore optional BuildKit layers and load the amd64
+  runtime image for testing.
+
+All three persistent caches are opt-in. Use a separate scope per workload.
+Enable writes on a trusted default branch and read-only restores on internal
+PRs. Each job still starts on a fresh guest. Measure the first cache fill
+and subsequent builds separately. Check the passing inventory digest and
+run the image smoke checks even on exact hits. Budget for both dependency
+archives and intermediate image layers in the repository cache quota.
 
 Keep private package names, check commands and test weights in the consuming
 workflow. The [selector](actions/pick-runner/README.md) runs on a hosted

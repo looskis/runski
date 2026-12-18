@@ -47,6 +47,36 @@ native artifacts, use the same architecture and working directory for
 every consumer, including partial reruns. Leave an x64-only job on a
 compatible hosted runner. A Mac runner cannot claim a Linux job on its behalf.
 
+## Prewarm a Rust pool
+
+To install the compiler and its development libraries before registration,
+create a pin on the operator Mac. Replace `build` with the fleet pool name.
+Use the same full stable version as the workflow.
+
+```bash
+set -eu
+umask 077
+dir="$HOME/.local/share/runski/prewarm"
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.pin.XXXXXXXX")
+printf '%s\n' '1.100.0' > "$tmp"
+mv "$tmp" "$dir/build.rust-toolchain"
+```
+
+Runski reads the file for Linux `rust` workers named
+`<pool>.<20 lowercase hexadecimal digits>`. Other profiles and names
+ignore it. A missing pin uses stable Rust with Clippy and rustfmt as usual.
+A valid pin selects that exact version and adds `rustc-dev`. Keep the
+workflow's own toolchain check so existing guests and fallback hosts
+still install what they need. Prewarming moves the download into VM
+preparation and can increase the time needed to replace a worker.
+
+The account must own every directory from its home through `prewarm`.
+Keep them free of group and other write access. Set `prewarm` to 0700
+and the regular file to 0600. Links, malformed versions and insecure
+permissions stop provisioning. Remove the pin to restore the default for
+new workers. No running guest or runner label is changed.
+
 ## Browser and Redis jobs
 
 Use `--profile web` (or `"profile": "web"` in a Linux fleet pool) to add

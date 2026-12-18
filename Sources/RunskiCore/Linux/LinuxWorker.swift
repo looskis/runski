@@ -6,7 +6,7 @@ public struct LinuxWorker: Sendable {
     let arguments: [String]
 
     public init(url: String, name: String, labels: String, cpus: Int, memory: Int, disk: Int,
-                profile: String, lifetime: Int, cache: String) throws {
+                profile: String, lifetime: Int, cache: String, operatorHome: URL? = nil) throws {
         guard url.range(of: #"\Ahttps://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+\z"#,
                         options: .regularExpression) != nil,
               ![".", ".."].contains(String(url.split(separator: "/").last ?? "")) else {
@@ -32,8 +32,53 @@ public struct LinuxWorker: Sendable {
               cache.hasPrefix("/"), !cache.contains("\n") else {
             throw WorkerError("Invalid resource limit, lifetime, profile or cache directory.")
         }
-        arguments = [url, name, tags.joined(separator: ","), String(cpus), String(memory),
-                     String(disk), profile, String(lifetime), cache]
+        var args = [url, name, tags.joined(separator: ","), String(cpus), String(memory),
+                    String(disk), profile, String(lifetime), cache]
+        if profile == "rust", let home = operatorHome,
+           name.range(of: #"\A[a-z0-9][a-z0-9-]{0,23}\.[a-f0-9]{20}\z"#, options: .regularExpression) != nil,
+           let pin = try Self.toolchain(in: home, pool: String(name.prefix { $0 != "." })) {
+            args.append(pin)
+        }
+        arguments = args
+    }
+
+    /// Read an optional operator pin outside the checkout. Resolve every path
+    /// component against its open parent, refusing links and shared writers.
+    private static func toolchain(in home: URL, pool: String) throws -> String? {
+        let unsafe = WorkerError("Use a private operator-owned prewarm directory and toolchain file.")
+        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+        var parent = open(home.path, flags | O_DIRECTORY)
+        guard parent >= 0 else { throw unsafe }
+        defer { close(parent) }
+        var info = stat()
+        guard fstat(parent, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o022 == 0 else {
+            throw unsafe
+        }
+        for part in [".local", "share", "runski", "prewarm", pool + ".rust-toolchain"] {
+            let file = part.hasSuffix(".rust-toolchain")
+            let next = openat(parent, part, flags | (file ? O_NONBLOCK : O_DIRECTORY))
+            if next < 0 {
+                if errno == ENOENT { return nil }
+                throw unsafe
+            }
+            close(parent)
+            parent = next
+            guard fstat(parent, &info) == 0, info.st_uid == getuid(),
+                  info.st_mode & ((file || part == "prewarm") ? 0o077 : 0o022) == 0 else {
+                throw unsafe
+            }
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              (1...32).contains(info.st_size) else { throw unsafe }
+        var bytes = [UInt8](repeating: 0, count: 33)
+        let count = bytes.withUnsafeMutableBytes { read(parent, $0.baseAddress, $0.count) }
+        guard count == info.st_size else { throw unsafe }
+        let version = String(decoding: bytes.prefix(count), as: UTF8.self)
+        guard version.range(of: #"\A[1-9][0-9]{0,3}(?:\.(?:0|[1-9][0-9]{0,3})){2}\n?\z"#,
+                            options: .regularExpression) != nil else {
+            throw WorkerError("Expected a single stable Rust version such as 1.100.0.")
+        }
+        return String(version.prefix { $0 != "\n" })
     }
 
     public func run() throws -> Never {

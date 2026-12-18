@@ -23,6 +23,57 @@ final class LinuxWorkerTests: XCTestCase {
         XCTAssertThrowsError(try worker(profile: "rust", labels: "RUNSKI-WEB"))
     }
 
+    func testOperatorPrewarmOnlyAppliesToExactRustPool() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = home.appendingPathComponent(".local/share/runski/prewarm")
+        let file = folder.appendingPathComponent("pool-1.rust-toolchain")
+        let suffix = String(repeating: "a", count: 20)
+        func args(_ name: String, _ profile: String = "rust") throws -> [String] {
+            try LinuxWorker(url: "https://github.com/example/demo", name: name, labels: "",
+                            cpus: 4, memory: 8, disk: 60, profile: profile, lifetime: 120,
+                            cache: "/tmp/fixture", operatorHome: home).arguments
+        }
+        try fm.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: home) }
+        let name = "pool-1." + suffix
+        let original = try args(name)
+        XCTAssertEqual(original.count, 9)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(try args(name), original)
+        try Data("1.100.0\n".utf8).write(to: file)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        XCTAssertEqual(try args(name), original + ["1.100.0"])
+        try Data("1.95.0".utf8).write(to: file)
+        XCTAssertEqual(try args(name), original + ["1.95.0"])
+        for other in ["pool-1", "pool-1." + suffix.uppercased(), name + "0", "pool-2." + suffix] {
+            XCTAssertEqual(try args(other).count, 9)
+        }
+        for invalid in ["", "stable", "1", "01.99.0", "1.100.0-rc", "1.100.0\n\n",
+                        "1.2.0;true", "1.2.3\u{0}", String(repeating: "1", count: 34)] {
+            try Data(invalid.utf8).write(to: file)
+            XCTAssertThrowsError(try args(name))
+        }
+        XCTAssertEqual(try args(name, "base").count, 9)
+        XCTAssertEqual(try args(name, "web").count, 9)
+        try Data("1.100.0\n".utf8).write(to: file)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try args(name))
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        XCTAssertThrowsError(try args(name))
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let other = home.appendingPathComponent("other")
+        try fm.linkItem(at: file, to: other)
+        XCTAssertThrowsError(try args(name))
+        try fm.removeItem(at: file)
+        try fm.createSymbolicLink(at: file, withDestinationURL: other)
+        XCTAssertThrowsError(try args(name))
+        try fm.removeItem(at: folder)
+        try fm.createSymbolicLink(at: folder, withDestinationURL: home)
+        XCTAssertThrowsError(try args(name))
+    }
+
     func testInvalidArguments() {
         for url in ["http://github.com/a/b", "https://github.com/o", "https://github.com/a/b/c",
                     "https://github.com/o/..", "https://bad.example/o/r", "https://github.com/a/b?query"] {
