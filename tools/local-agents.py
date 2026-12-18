@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 fleet = runpy.run_path(str(HERE / "fleet.py"))
 
 
-def definitions(configs, home, user, retire=False):
+def definitions(configs, home, user, retire=False, recover=False):
     """Emit one local agent per pool and one publisher per repository."""
     pools, publishers = set(), {}
     folder = home / ".runski-fleet" / "logs"
@@ -42,6 +42,8 @@ def definitions(configs, home, user, retire=False):
         if publishers.setdefault(repo.lower(), repo) != repo:
             raise ValueError("Inconsistent repository casing")
         args = [str(path.resolve(strict=True)), "--local", "--serve"]
+        if recover:
+            args.append("--recover-after-reboot")
         if retire:
             args.append("--retire-expired")
         yield agent("pool." + cfg["pool"], "fleet.py", args)
@@ -67,13 +69,15 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="New private staging directory")
     parser.add_argument("--retire-expired", action="store_true",
                         help="Allow automatic retirement of verified expired idle registrations")
+    parser.add_argument("--recover-after-reboot", action="store_true",
+                        help="Recover local pools after a verified host reboot")
     args = parser.parse_args()
     os.umask(0o077)
     if os.getuid() == 0:
         parser.error("Use the non-root operator account")
     home = Path.home()
     user = pwd.getpwuid(os.getuid()).pw_name
-    agents = list(definitions(args.configs, home, user, args.retire_expired))
+    agents = list(definitions(args.configs, home, user, args.retire_expired, args.recover_after_reboot))
     logs = home / ".runski-fleet" / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in [logs.parent, logs]:

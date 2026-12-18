@@ -39,6 +39,16 @@ class LocalAgents(unittest.TestCase):
             self.assertEqual(agent["Umask"], 0o077)
         self.assertNotIn("--retire-expired", self.generate(self.pool("p4"))[0]["ProgramArguments"])
 
+    def test_reboot_recovery_is_opt_in_and_only_for_local_pools(self):
+        path = self.pool("build")
+        for agent in self.generate(path):
+            self.assertNotIn("--recover-after-reboot", agent["ProgramArguments"])
+        agents = list(AGENTS["definitions"]([path], self.home, "test", retire=True, recover=True))
+        pool, publisher = [a["ProgramArguments"] for a in agents]
+        for option in ("--local", "--serve", "--recover-after-reboot", "--retire-expired"):
+            self.assertIn(option, pool)
+        self.assertNotIn("--recover-after-reboot", publisher)
+
     def test_rejects_bad_inputs(self):
         first = self.pool("a")
         for bad in (first, self.pool("b", alias="other"), self.pool("c", "Example/Repo")):

@@ -69,10 +69,34 @@ done
 The generator writes one LaunchAgent per pool and one publisher per
 repository, with logs in `~/.runski-fleet/logs`. Add `--retire-expired` to
 the generator to opt into [idle expiration cleanup](#optional-idle-expiration-cleanup).
-Keep the host awake with that user signed in. After a reboot, unlock the
-Mac and log in again. Check for outstanding leases after any abrupt shutdown.
-The agents can operate with a locked screen if the operator's keychain and
-Secure Enclave remain available.
+Keep the host awake with the operator signed in. The agents can operate
+with a locked screen if the login keychain and Secure Enclave remain available.
+
+### Restart after a reboot
+
+Add `--recover-after-reboot` to the generator for local pools on macOS.
+For foreground operation, use
+`python3 tools/fleet.py pool.json --local --serve --recover-after-reboot`.
+The flag applies only to local serving pools.
+The operator still needs to unlock FileVault and sign in after a restart.
+The LaunchAgents start at login. They never store a login password or
+change the Mac's security settings.
+
+Enable this on a clean pool before its first start. The supervisor writes
+a private boot marker that binds the pool to this Mac, repository and OS.
+After a different boot on the same Mac it validates the old reservations
+and renames them to `.prior`. Only an exact archived registration that
+GitHub reports as offline, idle and on the expected platform is ignored
+when starting replacements. The coordinator checks this on each inventory
+refresh. Old records never authorize deleting a runner or a disk image.
+
+An interrupted process on the same boot still needs [operator review](#shutdown-and-recovery).
+The same applies to missing boot markers with outstanding leases, copied
+state, uncertain timestamps and malformed records. When upgrading an
+existing pool, drain its workers and reconcile old leases before first
+enabling recovery. Preserve the boot marker and prior records across
+reboots. A power loss can leave guest storage behind. Inspect each
+abandoned VM separately before removing any files.
 
 ### Move a coordinator
 

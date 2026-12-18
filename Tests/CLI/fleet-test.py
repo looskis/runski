@@ -70,7 +70,7 @@ class Fleet(unittest.TestCase):
 
     def test_validation_and_dry_run(self):
         for change in (dict(repository="a/b/../c"), dict(pool="ci;false"), dict(idle=4), dict(ssh_config="/tmp/untrusted"),
-                       dict(local=True),
+                       dict(local=True), dict(recover_after_reboot=True),
                        dict(hosts=[dict(alias="-oProxyCommand", slots=1)]),
                        dict(hosts=[dict(alias="a", slots=True)]), dict(labels=["x64"]),
                        dict(hosts=[dict(alias="A", slots=1), dict(alias="a", slots=1)]),
@@ -273,6 +273,153 @@ class Fleet(unittest.TestCase):
         self.launch.assert_not_called()
 
 
+class RebootRecovery(unittest.TestCase):
+    first = "ci." + "a" * 20
+    second = "ci." + "b" * 20
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = fleet.config(dict(example(), hosts=[dict(alias="localhost", slots=2)]))
+        self.cfg.update(local=True, recover_after_reboot=True)
+        self.now = int(time.time())
+        self.identity = patch.object(fleet, "boot_identity").start()
+        self.clock = patch.object(fleet.time, "time").start()
+        self.api = patch.object(fleet, "api", side_effect=AssertionError("unexpected GitHub call")).start()
+        self.addCleanup(patch.stopall)
+        self.boot(0)
+
+    def tearDown(self):
+        self.api.assert_not_called()
+
+    def boot(self, n, host="a" * 64):
+        session = f"bc4e1a07-cdd2-4564-87a1-{n:012x}"
+        self.identity.return_value = (host, session, self.now - 100 + 200 * n)
+        self.clock.return_value = self.now + 200 * n
+
+    def recover(self, **changes):
+        with fleet.locked(self.root, "ci", dict(self.cfg, **changes)) as prior:
+            return prior
+
+    def lease(self, name, suffix="active", owner="example/app localhost\n"):
+        path = self.root / f"{name}.{suffix}"
+        path.write_text(owner)
+        path.chmod(0o600)
+        return path
+
+    def test_archives_only_the_previous_local_boot_and_keeps_proof(self):
+        self.assertEqual(self.recover(), set())
+        active = self.lease(self.first)
+        retired = self.lease(self.second, "retired")
+        other = self.lease("ci-other." + "a" * 20)
+        self.boot(1)
+        prior = {self.first, self.second}
+        self.assertEqual(self.recover(), prior)
+        for path in (active, retired):
+            self.assertFalse(path.exists())
+            self.assertTrue(path.with_suffix(".prior").is_file())
+        self.assertTrue(other.is_file())
+        self.assertEqual(self.recover(), prior)
+        self.boot(2)
+        self.assertEqual(self.recover(), prior)
+
+    def test_same_boot_active_and_unproven_restarts_fail_closed(self):
+        active = self.lease(self.first)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.recover()
+        self.assertTrue(active.is_file())
+        active.unlink()
+        self.recover()
+        self.lease(self.first)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.recover()
+        self.boot(1, host="b" * 64)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.recover()
+        self.boot(1)
+        for change in (dict(local=False), dict(recover_after_reboot=False),
+                       dict(repository="other/app"), dict(hosts=[dict(alias="remote", slots=2)])):
+            with self.subTest(change=change), self.assertRaises((ValueError, RuntimeError)):
+                self.recover(**change)
+            self.assertTrue(active.is_file())
+        self.assertFalse(active.with_suffix(".prior").exists())
+
+    def test_newer_reservation_blocks_the_entire_archive(self):
+        self.recover()
+        active = self.lease(self.first)
+        retired = self.lease(self.second, "retired")
+        self.boot(1)
+        started = self.identity.return_value[2]
+        for modified in (started, started + 1):
+            os.utime(retired, (modified, modified))
+            with self.subTest(modified=modified), self.assertRaises(ValueError):
+                self.recover()
+            self.assertTrue(active.is_file())
+            self.assertTrue(retired.is_file())
+            self.assertFalse(list(self.root.glob("*.prior")))
+
+    def test_run_rechecks_prior_registrations_before_replacing_workers(self):
+        self.recover()
+        self.lease(self.first)
+        self.boot(1)
+        row = dict(id=43, name=self.first, status="offline", busy=False, os="Linux",
+                   labels=[dict(name=t) for t in ("self-hosted", "ARM64", "runski-linux-arm64")])
+        # Allow a launch only on tick 3. A returning runner must block the next tick.
+        snapshots = [{self.first: dict(row, status="online")},
+                     {self.first: dict(row, busy=True)},
+                     {self.first: row, self.second: dict(row, name=self.second, id=44)},
+                     {self.first: row},
+                     {self.first: dict(row, status="online")}]
+        stop, starts = Stop(len(snapshots)), []
+        with fleet.locked(self.root, "ci", self.cfg) as prior, \
+             patch.object(fleet, "registrations", side_effect=snapshots), \
+             patch.object(fleet.Slot, "start", side_effect=lambda *_: starts.append(stop.tick)), \
+             contextlib.redirect_stderr(io.StringIO()):
+            fleet.run(self.cfg, self.root, False, stop, prior)
+        self.assertEqual(starts, [3])
+        self.assertTrue((self.root / (self.first + ".prior")).is_file())
+
+    def test_wrong_owner_alias_or_malformed_lease_stops_recovery(self):
+        self.recover()
+        self.boot(1)
+        for name, owner in ((self.first, "other/app localhost\n"),
+                            (self.first, "example/app remote\n"),
+                            (self.first, "example/app localhost extra\n"),
+                            ("ci.invalid", "example/app localhost\n")):
+            path = self.lease(name, owner=owner)
+            with self.subTest(name=name, owner=owner), self.assertRaises((ValueError, RuntimeError)):
+                self.recover()
+            self.assertEqual(path.read_text(), owner)
+            path.unlink()
+        path = self.lease(self.first)
+        path.chmod(0o644)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.recover()
+        self.assertTrue(path.is_file())
+        path.unlink()
+        target = self.lease("other." + "a" * 20)
+        path.symlink_to(target)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.recover()
+        self.assertTrue(path.is_symlink())
+        self.assertTrue(target.is_file())
+
+    def test_only_exact_idle_offline_platform_registrations_can_be_ignored(self):
+        for platform in ("linux", "macos"):
+            cfg = dict(self.cfg, platform=platform)
+            labels = [dict(name=x) for x in ("self-hosted", "ARM64", f"runski-{platform}-arm64")]
+            row = dict(name=self.first, id=43, status="offline", busy=False, labels=labels,
+                       os="Linux" if platform == "linux" else "macOS")
+            other = dict(row, name=self.second, id=44)
+            records = {self.first: row, self.second: other}
+            self.assertEqual(fleet.prior_offline(cfg, {self.first}, records), {self.first})
+            self.assertEqual(fleet.prior_offline(cfg, {self.first}, {}), set())
+            for change in (dict(busy=True), dict(status="online"), dict(os="Windows"),
+                           dict(labels=labels[1:]), dict(labels=labels[::2]), dict(labels=labels[:2])):
+                with self.subTest(platform=platform, change=change):
+                    records[self.first] = dict(row, **change)
+                    self.assertEqual(fleet.prior_offline(cfg, {self.first}, records), set())
 
 
 class IdleExpiry(unittest.TestCase):

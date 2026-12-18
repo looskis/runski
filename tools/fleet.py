@@ -2,17 +2,22 @@
 """Coordinate a bounded pool of one-job Runski Linux or macOS VMs from one operator Mac."""
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import secrets
 import shlex
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -62,8 +67,102 @@ def config(data):
     return data
 
 
+def boot_identity():
+    """Keep the hardware fingerprint and boot session on the operator Mac."""
+    def read(*args):
+        return subprocess.check_output(args, stdin=subprocess.DEVNULL, timeout=10)
+
+    info = plistlib.loads(read("/usr/sbin/ioreg", "-ard1", "-c", "IOPlatformExpertDevice"))
+    machine = uuid.UUID(info[0]["IOPlatformUUID"])
+    boot = uuid.UUID(read("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").decode().strip())
+    start = re.match(rb"\{\s*sec\s*=\s*(\d+),", read("/usr/sbin/sysctl", "-n", "kern.boottime"))
+    require(machine.int and boot.int and start and 0 < int(start[1]) <= time.time(), "cannot verify local boot identity")
+    return hashlib.sha256(machine.bytes).hexdigest(), str(boot), int(start[1])
+
+
+def private_file(path):
+    meta = path.lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+            and meta.st_nlink == 1 and not meta.st_mode & 0o077 and meta.st_size < 2048,
+            f"inspect unsafe fleet record {path}")
+    return meta
+
+
+def record_boot(root, cfg, host, boot):
+    marker = root / (cfg["pool"] + ".boot.json")
+    record = dict(host=host, boot=boot, pool=cfg["pool"], repository=cfg["repository"],
+                  platform=cfg["platform"])
+    with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as stream:
+        json.dump(record, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stream.name, marker)
+
+
+def recover_local(root, cfg):
+    """Archive proven previous-boot leases while holding the pool lock."""
+    require(cfg.get("local") and len(cfg["hosts"]) == 1 and cfg["hosts"][0]["alias"] == "localhost",
+            "reboot recovery requires one local host")
+    host, boot, started = boot_identity()
+    prefix = cfg["pool"] + "."
+    marker = root / (prefix + "boot.json")
+    previous = None
+    if os.path.lexists(marker):
+        private_file(marker)
+        previous = json.loads(marker.read_text())
+        require(isinstance(previous, dict) and previous.get("host") == host
+                and previous.get("repository") == cfg["repository"]
+                and previous.get("pool") == cfg["pool"] and previous.get("platform") == cfg["platform"]
+                and isinstance(previous.get("boot"), str), f"inspect boot marker {marker}")
+        old_id = uuid.UUID(previous["boot"])
+        require(old_id.int and str(old_id) == previous["boot"], f"invalid boot identifier in {marker}")
+    changed = previous is not None and previous["boot"] != boot
+    prior = set()
+    moved = []
+    for suffix in ("prior", "active", "retired"):
+        for path in root.glob(prefix + "*." + suffix):
+            info = private_file(path)
+            require(previous and re.fullmatch(re.escape(prefix) + r"[a-f0-9]{20}", path.stem)
+                    and path.read_text() == cfg["repository"] + " localhost\n" and path.stem not in prior,
+                    f"inspect local reservation {path}")
+            if suffix != "prior" and not changed:
+                continue
+            # Also reject any newer lease from an older script run during this boot.
+            require(info.st_mtime < started and getattr(info, "st_birthtime", 0) < started,
+                    f"inspect current-boot reservation {path}")
+            prior.add(path.stem)
+            if suffix != "prior":
+                moved.append(path)
+    # Validate the complete set before renaming anything. After an interruption,
+    # .prior files survive and the old marker remains until the last rename.
+    for path in moved:
+        path.rename(path.with_suffix(".prior"))
+    if changed or previous is None:
+        record_boot(root, cfg, host, boot)
+    if moved:
+        print(f"Archived {len(moved)} local reservations from a previous boot.", flush=True)
+    return prior
+
+
+def prior_offline(cfg, prior, records):
+    """Archived leases grant no authority to delete registrations or operate on guests."""
+    ignored = set()
+    expected = {"self-hosted", "arm64", "runski-" + cfg["platform"] + "-arm64"}
+    for name in prior:
+        row = records.get(name)
+        if (not isinstance(row, dict) or row.get("name") != name or row.get("busy") is not False
+                or row.get("status") != "offline" or not isinstance(row.get("os"), str)
+                or row["os"].lower() != cfg["platform"] or not isinstance(row.get("labels"), list)):
+            continue
+        labels = row["labels"]
+        if (all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in labels)
+                and expected <= {label["name"].lower() for label in labels}):
+            ignored.add(name)
+    return ignored
+
+
 @contextmanager
-def locked(root, pool):
+def locked(root, pool, cfg=None):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not root.is_symlink() and root.stat().st_uid == os.getuid()
             and not root.stat().st_mode & 0o077, "use a private fleet state directory")
@@ -72,8 +171,12 @@ def locked(root, pool):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("pool is already running on this coordinator") from None
+        prior = set()
+        if cfg and cfg.get("recover_after_reboot"):
+            require(cfg["pool"] == pool, "recovery pool mismatch")
+            prior = recover_local(root, cfg)
         require(not any(root.glob(pool + ".*.active")), f"inspect unfinished reservations under {root}")
-        yield
+        yield prior
 
 
 def api(repo, path, method, query):
@@ -342,7 +445,7 @@ def stop_local(slots, once):
             print(f"{s.name}: verify teardown before clearing {s.lease}", file=sys.stderr)
 
 
-def run(cfg, root, once, stop):
+def run(cfg, root, once, stop, prior=frozenset()):
     prefix = cfg["pool"] + "."
     slots = [Slot(h) for i in range(max(h["slots"] for h in cfg["hosts"]))
              for h in cfg["hosts"] if i < h["slots"]]
@@ -378,7 +481,7 @@ def run(cfg, root, once, stop):
                 continue
             try:
                 records = None
-                if cfg.get("retire_expired"):
+                if cfg.get("retire_expired") or prior:
                     records = registrations(cfg["repository"], prefix)
                     runners = {name: row["busy"] for name, row in records.items()}
                 else:
@@ -397,6 +500,8 @@ def run(cfg, root, once, stop):
             if once and retired:
                 raise RuntimeError("Not all slots are ready. Check the named registrations above.")
             unknown = set(runners) - active - retired
+            if prior:
+                unknown -= prior_offline(cfg, prior, records)
             if unknown:
                 # GitHub may briefly list a completed runner. Never remove a registration by prefix.
                 if once:
@@ -450,7 +555,11 @@ def main():
         mode.add_argument("--" + name, action="store_true")
     parser.add_argument("--retire-expired", action="store_true",
                         help="In serve mode, remove verified offline registrations of this process's expired idle VMs")
+    parser.add_argument("--recover-after-reboot", action="store_true",
+                        help="Resume local pools after a verified host reboot without removing old runners")
     args = parser.parse_args()
+    if args.recover_after_reboot and not (args.local and args.serve):
+        parser.error("--recover-after-reboot requires --local --serve")
     if args.retire_expired and not args.serve:
         parser.error("--retire-expired requires --serve")
     cfg = config(json.loads(args.config.read_text()))
@@ -458,6 +567,8 @@ def main():
         require(len(cfg["hosts"]) == 1 and cfg["hosts"][0]["alias"] == "localhost",
                 "--local requires exactly one host with alias localhost")
         cfg["local"] = True
+    if args.recover_after_reboot:
+        cfg["recover_after_reboot"] = True
     if args.retire_expired:
         cfg["retire_expired"] = True
     if args.ssh_config is not None:
@@ -473,8 +584,8 @@ def main():
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: stop.set())
-    with locked(root, cfg["pool"]):
-        return run(cfg, root, args.once, stop)
+    with locked(root, cfg["pool"], cfg) as prior:
+        return run(cfg, root, args.once, stop, prior)
 
 
 if __name__ == "__main__":
