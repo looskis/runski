@@ -25,6 +25,14 @@ inputs:
     description: 'Minimum number of matching idle runner registrations for the entire group of jobs.'
     required: false
     default: '0'
+  capacity:
+    description: 'Signed per-repository snapshot from the operator. Requires discovery-key.'
+    required: false
+    default: ''
+  discovery-key:
+    description: 'Repository-specific signing secret, supplied only to trusted selectors.'
+    required: false
+    default: ''
   token:
     description: 'Token with repository Administration read or organization Self-hosted runners read access.'
     required: false
@@ -41,7 +49,7 @@ outputs:
     description: 'true if the selected provider is runski.'
     value: ${{ steps.pick.outputs.self-hosted }}
   runner:
-    description: 'Representative matching runner name. GitHub assigns the actual runner.'
+    description: 'Representative matching runner name, empty in snapshot mode. GitHub assigns the actual runner.'
     value: ${{ steps.pick.outputs.runner }}
   provider:
     description: 'Selected provider, runski or github.'
@@ -50,7 +58,7 @@ outputs:
     description: 'Decision or discovery status, including permission-denied, offline, busy and insufficient-capacity.'
     value: ${{ steps.pick.outputs.reason }}
   online:
-    description: 'Matching registrations online, including busy slots. Zero if discovery was skipped or failed.'
+    description: 'Matching registrations online, including busy slots. Snapshot mode reports the idle count as a lower bound. Zero if discovery was skipped or failed.'
     value: ${{ steps.pick.outputs.online }}
   idle:
     description: 'Matching registrations online and idle. Zero if discovery was skipped or failed.'
@@ -67,5 +75,7 @@ runs:
         PICK_REQUIRE_IDLE: ${{ inputs.require-idle }}
         PICK_MIN_IDLE: ${{ inputs.min-idle }}
         PICK_SCOPE: ${{ inputs.scope }}
-        PICK_TOKEN: ${{ inputs.provider != 'github' && inputs.token || '' }}
+        PICK_CAPACITY: ${{ inputs.provider != 'github' && inputs.capacity || '' }}
+        PICK_DISCOVERY_KEY: ${{ inputs.provider != 'github' && inputs.discovery-key || '' }}
+        PICK_TOKEN: ${{ inputs.provider != 'github' && !inputs.capacity && !inputs.discovery-key && inputs.token || '' }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/pick.py"

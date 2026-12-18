@@ -3,7 +3,7 @@
 Run this composite action in a small GitHub-hosted selector job. It emits a
 JSON array of labels for downstream `runs-on` expressions. One decision can
 place an entire build and its test matrix on a compatible pool. It requires
-Bash, Python 3.9+ and HTTPS access to the GitHub API. It uses the Python
+Bash and Python 3.9+. Direct discovery also needs HTTPS access to the GitHub API. It uses the Python
 standard library and does not check out project code.
 
 ## Switch providers
@@ -84,6 +84,45 @@ to every job and choose a hosted label per job. Keep build and test ABI and
 artifact formats compatible. Labeling a Mac does not convert its shell to
 Linux or provide service containers.
 
+## Signed capacity for private repositories
+
+A trusted coordinator can publish signed idle counts using
+[the capacity publisher](../../tools/publish-capacity.py). The selector
+checks them locally. Its workflow needs no runner-list token.
+Use these inputs inside a trusted selector job with `permissions: {}`.
+
+```yaml
+- id: pick
+  uses: looskis/runski/actions/pick-runner@REVIEWED_COMMIT_SHA
+  with:
+    provider: auto
+    labels: Linux,ARM64,runski-linux-arm64,runski-rust
+    min-idle: '1'
+    fallback: ubuntu-latest
+    capacity: ${{ vars.RUNSKI_CAPACITY || '{}' }}
+    discovery-key: ${{ secrets.RUNSKI_DISCOVERY_KEY }}
+```
+
+Supplying either nonempty input selects signed discovery exclusively.
+The `'{}'` default above keeps that behavior if the variable and secret
+are both missing. With both inputs empty the original direct API path
+remains available. Forced `github` skips both paths.
+
+Signed discovery accepts only repository scope and exactly the label
+set above or `macOS,ARM64,runski-macos-arm64,runski-rust`. The action
+adds `self-hosted` automatically. The coordinator signs the exact
+repository name, Unix timestamp and both idle counts. Snapshots more than
+180 seconds old or over 15 seconds in the future are rejected. Invalid,
+incomplete or stale data triggers hosted fallback in `auto` and fails in
+strict mode. Even with a zero minimum, a positive idle count is necessary.
+These counts can change before dispatch.
+
+The 32-byte signing key must be unique per repository. Restrict it to
+the trusted coordinator and trusted workflow steps. Anyone with it can
+sign an availability report for that repository. It grants no direct
+GitHub API or worker access. Keep the key out of untrusted workflows and
+never store it in an Actions variable.
+
 ## Access and trust
 
 The default `github.token` often lacks runner-list permissions. Use a narrowly
@@ -112,7 +151,9 @@ deployment. Set an explicit provider for jobs with mandatory isolation.
 | `require-idle` | `false` | `true` requires at least one idle slot. Default allows a busy online pool to queue work. |
 | `min-idle` | `0` | Minimum number of idle matching registrations. A positive value implies `require-idle`. |
 | `scope` | `repo` | `repo` or `org` inventory, using GitHub's repository or owner context. |
-| `token` | `github.token` | Runner-list read token. Only the selector job needs it. |
+| `token` | `github.token` | Runner-list read token for direct API discovery. |
+| `capacity` | Empty | JSON snapshot from the coordinator. |
+| `discovery-key` | Empty | Shared 64-character lowercase hex signing key for the snapshot. |
 
 A slot is a registration, not a physical Mac. Counts combine compatible slots
 across machines. Labels are cumulative. You cannot satisfy them by combining
@@ -133,9 +174,9 @@ for competing runs that share a pool.
 | --- | --- |
 | `runs-on` | JSON label array for `fromJSON()`. |
 | `self-hosted` | `true` for Runski, `false` for hosted. |
-| `runner` | Representative matching runner name, preferring idle, or empty. GitHub makes the actual assignment. Treat the name as data. |
+| `runner` | Representative matching runner name, preferring idle, or empty. Always empty in signed mode. GitHub makes the actual assignment. Treat the name as data. |
 | `provider` | Selected provider, `github` or `runski`. |
-| `online`, `idle` | Matching online and idle slot counts. Both are zero if discovery was skipped or failed. |
+| `online`, `idle` | Matching online and idle slot counts. Signed mode reports idle for both as a lower bound on online capacity. Both are zero if discovery was skipped or failed. |
 | `reason` | Decision or discovery status below. |
 
 * `forced-github`, `selected`, `offline`, `busy` and `insufficient-capacity` are
@@ -144,6 +185,8 @@ for competing runs that share a pool.
   checking credentials and inventory scope. A 404 can mask denied access.
 * `rate-limited`, `api-error`, `invalid-response` and `inventory-changed`
   indicate incomplete discovery. The action discards partial listings.
+* `invalid-snapshot`, `incomplete-snapshot`, `stale-snapshot` and
+  `unsupported-pool` indicate that signed capacity cannot be used.
 * Discovery failures emit warnings. Strict selection and invalid input fail
   without emitting a target. Logs omit API bodies, tokens and runner names.
 
