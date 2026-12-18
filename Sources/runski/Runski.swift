@@ -53,6 +53,8 @@ extension Runski {
         var url: String
         @Option(name: .long, help: "Registration token from Settings → Actions → Runners → New self-hosted runner.")
         var token: String?
+        @Flag(name: .long, help: "Read a registration token from a pipe instead of a command-line argument.")
+        var tokenStdin = false
         @Option(name: .long, help: "Personal access token used to mint a registration token (needs repo admin / org manage_runners).")
         var pat: String?
         @Option(name: .long, help: "Runner name (default: hostname).")
@@ -71,15 +73,25 @@ extension Runski {
         var ephemeral = false
 
         func run() async throws {
+            _ = try GitHubAPI.scope(for: url)
+            guard [tokenStdin, token != nil, pat != nil].filter({ $0 }).count == 1 else {
+                throw ValidationError("Choose exactly one of --token-stdin, --token or --pat.")
+            }
+            var regToken = token
+            if tokenStdin {
+                guard isatty(STDIN_FILENO) == 0, let line = readLine(),
+                      !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ValidationError("Pipe a registration token on stdin.")
+                }
+                regToken = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             let (paths, cfg, _, store, _, log) = try global.environment(create: true, requireHardware: requireSecureEnclave)
-            _ = try GitHubAPI.scope(for: url)   // validate before touching the network
             let http = HTTPClient()
             if cfg.trace { http.trace = { log.debug($0) } }
-            var regToken = token
             if regToken == nil, let pat {
                 regToken = try await GitHubAPI.runnerToken(kind: "registration", githubUrl: url, pat: pat, http: http)
             }
-            guard let regToken else { throw ValidationError("pass --token (registration token) or --pat") }
+            guard let regToken, !regToken.isEmpty else { throw ValidationError("Registration token is empty.") }
             let base = name ?? Platform.hostName.replacingOccurrences(of: " ", with: "-").lowercased()
             let registrar = Registrar(http: http) { log.info($0) }
             let extra = labels.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }

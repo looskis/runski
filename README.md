@@ -6,7 +6,8 @@ workflows beyond `runs-on`, no GitHub-hosted macOS minutes on the bill.
 ```
 brew install ... (coming)        # or: swift build -c release
 runski vault init
-runski register --require-secure-enclave --url https://github.com/acme/app --token AXXXXXXXXXXXX
+gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token |
+  runski register --require-secure-enclave --url https://github.com/acme/app --token-stdin
 runski daemon install            # starts at login, restarts on crash
 ```
 
@@ -54,13 +55,15 @@ sudo cp .build/release/runski /usr/local/bin/
 
 ## Register
 
-Get a registration token from **Settings → Actions → Runners → New self-hosted
-runner** (repository, organization or enterprise), or let runski mint one from a
-PAT with `--pat`.
+For a persistent registration, pipe a short-lived GitHub registration
+token directly to Runski so the token stays out of process arguments.
+Choose exactly one of `--token-stdin`, `--token`, or `--pat`. The example
+uses an authenticated GitHub CLI with permission to register a runner.
 
 ```bash
-runski register --url https://github.com/acme/app --token AXXXX \
-  --labels xcode16,arm64 --slots 2
+gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token |
+  runski register --url https://github.com/acme/app --token-stdin --name my-mac \
+    --labels xcode16,arm64 --slots 2
 ```
 
 `--slots 2` registers `my-mac` and `my-mac-2` so two jobs can run at once.
