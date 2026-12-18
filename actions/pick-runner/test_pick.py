@@ -1,5 +1,7 @@
 """Exercise selection and error handling without network access."""
 import contextlib
+import hmac
+import time
 from email.message import Message
 import io
 import json
@@ -93,6 +95,63 @@ class Picker(unittest.TestCase):
         self.assertEqual(result["reason"], "insufficient-capacity")
         self.assertEqual(result["idle"], "11")
         self.assertEqual(result["provider"], "github")
+
+    def signed(self, **changes):
+        key = "ab" * 32
+        data = dict(v=1, repo="test/repo", linux=2, macos=1, ts=int(time.time()))
+        data.update(changes)
+        raw = f"runski-capacity-v1\n{data['repo']}\n{data['ts']}\n{data['linux']}\n{data['macos']}"
+        data["sig"] = hmac.digest(bytes.fromhex(key), raw.encode(), "sha256").hex()
+        return dict(PICK_CAPACITY=json.dumps(data), PICK_DISCOVERY_KEY=key,
+                    PICK_LABELS="Linux,ARM64,runski-linux-arm64,runski-rust")
+
+    def test_signed_selects_no_network(self):
+        options = self.signed()
+        result = self.run_picker(**options, PICK_MIN_IDLE="2", PICK_TOKEN="")
+        self.assertEqual(self.calls, [])
+        self.assertEqual((result["provider"], result["idle"], result["online"], result["runner"]),
+                         ("runski", "2", "2", ""))
+        self.assertNotIn(options["PICK_DISCOVERY_KEY"], self.logs + str(result))
+        result = self.run_picker(**options, PICK_MIN_IDLE="3")
+        self.assertEqual((result["provider"], result["reason"]), ("github", "insufficient-capacity"))
+        options["PICK_LABELS"] = "RunSki-Rust,arm64,macOS,RunSki-macOS-Arm64"
+        self.assertEqual(self.run_picker(**options)["idle"], "1")
+        self.assertEqual(self.run_picker(**self.signed(linux=0))["provider"], "github")
+        self.assertEqual(self.calls, [])
+
+    def test_signed_boundary(self):
+        with patch.object(pick.time, "time", return_value=1_800_000_000):
+            for offset in (-180, 15):
+                self.assertEqual(self.run_picker(**self.signed(ts=int(time.time())+offset))["provider"], "runski")
+            for offset in (-181, 16):
+                result = self.run_picker(**self.signed(ts=int(time.time())+offset))
+                self.assertEqual((result["provider"], result["reason"]), ("github", "stale-snapshot"))
+
+    def test_signed_failure_never_uses_api(self):
+        valid = self.signed()
+        tampered = json.loads(valid["PICK_CAPACITY"])
+        tampered["linux"] += 1
+        for invalid in [
+            self.signed(v=True), self.signed(ts=False), self.signed(repo="Test/Repo"),
+            self.signed(linux=10001), self.signed(macos=-1), self.signed(linux=True),
+            self.signed(macos=3.0), self.signed(extra="value"),
+            dict(valid, PICK_SCOPE="org"), dict(valid, PICK_LABELS=valid["PICK_LABELS"] + ",extra"),
+            dict(valid, PICK_LABELS="linux,arm64,runski-linux-arm64"),
+            dict(valid, PICK_DISCOVERY_KEY=""), dict(valid, PICK_DISCOVERY_KEY="ff"*32),
+            dict(valid, PICK_DISCOVERY_KEY="0"),
+            dict(valid, PICK_DISCOVERY_KEY="AB"*32), dict(valid, PICK_CAPACITY=json.dumps(tampered)),
+            dict(valid, PICK_CAPACITY='{"v":1,' + valid["PICK_CAPACITY"][1:]),
+            dict(valid, PICK_CAPACITY=""), dict(valid, PICK_CAPACITY="not-json"),
+            dict(valid, PICK_CAPACITY="null"), dict(valid, PICK_CAPACITY="x"*513)
+        ]:
+            self.assertEqual(self.run_picker(**invalid)["provider"], "github")
+            self.assertEqual(self.calls, [])
+            self.run_picker(**invalid, PICK_PROVIDER="runski", fail=True)
+            self.assertEqual(self.calls, [])
+            self.assertNotIn(valid["PICK_DISCOVERY_KEY"], self.logs)
+        forced = self.run_picker(**dict(valid, PICK_CAPACITY="invalid"), PICK_PROVIDER="github")
+        self.assertEqual(forced["reason"], "forced-github")
+        self.assertEqual(self.calls, [])
 
     def test_forced_provider(self):
         self.assertEqual(self.run_picker(PICK_PROVIDER="github")["reason"], "forced-github")

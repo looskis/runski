@@ -13,7 +13,7 @@ struct Runski: AsyncParsableCommand {
         Credentials and local secrets are sealed with the Secure Enclave.
         """,
         version: RunskiVersion.current,
-        subcommands: [Register.self, Remove.self, Run.self, RunOnce.self, Linux.self, Pipeline.self, Daemon.self, VaultCommand.self, Secrets.self, Status.self, Config.self, Logs.self],
+        subcommands: [Register.self, Remove.self, Run.self, RunOnce.self, Discovery.self, Linux.self, Pipeline.self, Daemon.self, VaultCommand.self, Secrets.self, Status.self, Config.self, Logs.self],
         defaultSubcommand: Status.self)
 }
 

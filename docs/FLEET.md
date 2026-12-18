@@ -147,3 +147,41 @@ For an unconfirmed shutdown:
 
 Run `python3 -B Tests/CLI/fleet-test.py` for offline tests with mocked SSH and
 GitHub calls.
+
+## Signed discovery for private repositories
+
+To keep GitHub administration tokens out of workflows, run a publisher on
+a trusted Mac coordinator alongside the fleet. Use an authenticated GitHub
+CLI with access to that private repository's runners, Actions secrets and
+repository variables. Build the current Runski CLI and put it on the
+coordinator PATH. Use the canonical repository spelling, including case.
+
+```bash
+runski discovery install --repo acme/app
+python3 -I -B tools/publish-capacity.py acme/app
+python3 -I -B tools/publish-capacity.py acme/app --serve
+```
+
+Installation provisions a random 256-bit key, seals it in a separate
+Secure Enclave vault under ~/.runski-discovery, and streams it directly
+to gh for the repository secret RUNSKI_DISCOVERY_KEY. It refuses to
+overwrite an existing secret. Each repository uses its own key. These
+keys authenticate snapshots only. They cannot call the GitHub API.
+Run install only from a trusted account with an unlocked hardware vault.
+Never mount that account's home in a job. For rotation, stop the publisher
+and back up the existing sealed state. Re-provision from a fresh coordinator
+home after removing the old repository secret. Removing only the GitHub
+secret and installing from the original home reuses the original key.
+
+The default command prints unsigned counts for diagnosis. Use --publish
+for one signed report or --serve to check every 15 seconds, refresh every
+90 seconds and back off after failures. The publisher updates only the
+RUNSKI_CAPACITY repository variable. It contains the private repository
+name, a timestamp, aggregate idle Linux/macOS ARM64 Rust slot counts and
+an HMAC. The [picker](../actions/pick-runner/README.md) validates all
+fields, including the repository binding, label set and time. In auto
+mode, absent, stale, invalid or insufficient capacity selects the configured
+hosted fallback. A snapshot can be up to 180 seconds old and cannot reserve
+a worker. If the coordinator is offline the last snapshot expires. Only use
+the discovery key in a trusted selector job with no checkout. Anyone who
+can change a trusted workflow or obtain the key could misstate capacity.
