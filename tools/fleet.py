@@ -48,12 +48,12 @@ def config(data):
     labels = data.setdefault("labels", [])
     require(isinstance(labels, list) and all(re.fullmatch(ALIAS, s) and s.lower() not in RESERVED
                                             for s in labels), "invalid or reserved extra label")
-    require(isinstance(data["hosts"], list) and data["hosts"], "expected an SSH host allowlist")
+    require(isinstance(data["hosts"], list) and data["hosts"], "expected a host allowlist")
     seen = set()
     for h in data["hosts"]:
         require(isinstance(h, dict) and set(h) <= {"alias", "slots", "cpus", "memory"}, "invalid host")
         alias = h["alias"]
-        require(re.fullmatch(ALIAS, alias) and alias.lower() not in seen, "invalid or repeated SSH alias")
+        require(re.fullmatch(ALIAS, alias) and alias.lower() not in seen, "invalid or repeated host alias")
         seen.add(alias.lower())
         number(h["slots"], 1, 64)
         number(h.setdefault("cpus", 4), 2, 128)
@@ -160,24 +160,29 @@ class Expiry:
         return False
 
 
+def cleanup_marker(cfg):
+    return "RUNSKI_" + cfg["platform"].upper() + "_CLEAN=1"
+
+
 def command(cfg, host, name):
     url = "https://github.com/" + cfg["repository"]
     labels = ",".join(cfg["labels"])
     if cfg["platform"] == "macos":
-        executable = '"$HOME/.local/share/runski/macos-worker.sh"'
+        executable = ".local/share/runski/macos-worker.sh"
         args = [url, name, labels, str(host["cpus"]), str(host["memory"]), cfg["profile"],
                 str(cfg["lifetime"]), cfg["image"]]
     else:
-        executable = '"$HOME/.local/bin/runski"'
+        executable = ".local/bin/runski"
         args = ["linux", "--url", url, "--name", name,
                 "--cpus", str(host["cpus"]), "--memory", str(host["memory"]),
                 "--profile", cfg["profile"], "--lifetime", str(cfg["lifetime"])]
         if labels:
             args += ["--labels", labels]
+    if cfg.get("local"):
+        return [str(Path.home() / executable), *args]
     # Never relay guest output. Require the supervisor's final cleanup marker.
-    marker = "RUNSKI_" + cfg["platform"].upper() + "_CLEAN=1"
-    check = (f'last=$({executable} ' + shlex.join(args) +
-             f' | /usr/bin/tail -n 1); rc=$?; [[ "$last" == {marker} ]] || exit 125; '
+    check = (f'last=$("$HOME/{executable}" ' + shlex.join(args) +
+             f' | /usr/bin/tail -n 1); rc=$?; [[ "$last" == {cleanup_marker(cfg)} ]] || exit 125; '
              'echo "RUNSKI_CLEAN_$rc"')
     return ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no",
             "-oClearAllForwardings=yes", "-oConnectTimeout=12", "-oServerAliveInterval=15",
@@ -185,6 +190,25 @@ def command(cfg, host, name):
             *(["-F", str(cfg["ssh_config"])] if cfg.get("ssh_config") else []),
             "--", host["alias"],
             "/bin/bash -o pipefail -c " + shlex.quote(check)]
+
+
+class LocalOutput(threading.Thread):
+    """Drain a supervisor pipe as it runs, retaining only the final marker."""
+    def __init__(self, stream, cfg):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.marker = b"\n" + cleanup_marker(cfg).encode() + b"\n"
+        self.clean = False
+
+    def run(self):
+        tail = b"\n"
+        try:
+            with self.stream:
+                while chunk := self.stream.read(65536):
+                    tail = (tail + chunk)[-len(self.marker):]
+        except OSError:
+            return
+        self.clean = tail == self.marker
 
 
 @dataclass
@@ -197,6 +221,7 @@ class Slot:
     retired: Path = None
     notified: bool = False
     expiry: Expiry = None
+    output: LocalOutput = None
 
     def reconcile(self, runners, records=None):
         if self.expiry:
@@ -242,8 +267,11 @@ class Slot:
         # Write before spawning. On a crash a subsequent invocation must stop for reconciliation.
         with self.lease.open("x") as f:
             f.write(cfg["repository"] + " " + self.host["alias"] + "\n")
-        clean_env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK")
-                     if k in os.environ}
+        clean_env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
+        if cfg.get("local"):
+            clean_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        else:
+            clean_env.update({k: os.environ[k] for k in ("PATH", "SSH_AUTH_SOCK") if k in os.environ})
         try:
             self.proc = subprocess.Popen(command(cfg, self.host, self.name), env=clean_env,
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -252,12 +280,66 @@ class Slot:
             self.expiry = None
             self.lease.unlink()
             raise
+        if cfg.get("local"):
+            self.output = LocalOutput(self.proc.stdout, cfg)
+            self.output.start()
         try:
             with self.proc.stdin as stream:
                 stream.write(token + b"\n")
         except BrokenPipeError:
-            pass  # Inspect SSH's exit on the next pass.
+            pass  # Inspect the child exit on the next pass.
         print(f"{self.host['alias']}: started {self.name}", flush=True)
+
+    def finish(self, code, once):
+        if self.output:
+            self.output.join(timeout=5)
+            clean = code >= 0 and self.output.clean
+            self.output = None
+        else:
+            with self.proc.stdout as output:
+                ack = re.fullmatch(rb"RUNSKI_CLEAN_([0-9]{1,3})\n?", output.read(128))
+            clean = code == 0 and ack and int(ack[1]) <= 255
+            if clean:
+                code = int(ack[1])
+        self.proc = None
+        if not clean:
+            raise RuntimeError(f"{self.name}: unconfirmed VM cleanup. Inspect {self.lease}")
+        if code != 124 or (self.expiry and time.monotonic() < self.expiry.earliest):
+            self.expiry = None
+        if once:
+            self.lease.unlink()
+        else:
+            # Keep the reservation across outages and coordinator restarts.
+            self.retired = self.lease.rename(self.lease.with_suffix(".retired"))
+        print(f"{self.name}: supervisor exited {code}", flush=True)
+        return code
+
+
+def stop_local(slots, once):
+    # Linux uses a shell with foreground helpers. Signal its whole session's
+    # process group so the shell can run its cleanup trap without waiting on
+    # provisioning. Give all supervisors the same window to remove their VMs.
+    active = [s for s in slots if s.proc]
+    for s in active:
+        if s.proc.poll() is None:
+            try:
+                os.killpg(s.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 90
+    for s in active:
+        try:
+            code = s.proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(s.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            code = s.proc.wait()
+        try:
+            s.finish(code, once)
+        except (OSError, RuntimeError):
+            print(f"{s.name}: verify teardown before clearing {s.lease}", file=sys.stderr)
 
 
 def run(cfg, root, once, stop):
@@ -282,20 +364,7 @@ def run(cfg, root, once, stop):
                 code = s.proc.poll() if s.proc else None
                 if code is None:
                     continue
-                with s.proc.stdout as output:
-                    ack = re.fullmatch(rb"RUNSKI_CLEAN_([0-9]{1,3})", output.read(128).strip())
-                s.proc = None
-                if code or not ack:
-                    raise RuntimeError(f"{s.name}: unconfirmed SSH or VM cleanup. Inspect {s.lease}")
-                code = int(ack[1])
-                if code != 124 or (s.expiry and time.monotonic() < s.expiry.earliest):
-                    s.expiry = None
-                if once:
-                    s.lease.unlink()
-                else:
-                    # Keep the reservation across outages and coordinator restarts.
-                    s.retired = s.lease.rename(s.lease.with_suffix(".retired"))
-                print(f"{s.name}: supervisor exited {code}", flush=True)
+                code = s.finish(code, once)
                 if code:
                     failed = True
                     s.backoff()
@@ -335,7 +404,7 @@ def run(cfg, root, once, stop):
                 print("Waiting for prior pool registrations to clear.", file=sys.stderr)
                 stop.wait(30)
                 continue
-            # Booting or offline SSH children consume a slot and an idle reservation.
+            # Booting or offline children consume a slot and an idle reservation.
             needed = target - sum(not runners.get(name, False) for name in active)
             for s in slots:
                 if stop.is_set() or needed <= 0:
@@ -353,6 +422,8 @@ def run(cfg, root, once, stop):
                 needed -= 1
             stop.wait(2 if once else 15)
     finally:
+        if cfg.get("local"):
+            stop_local(slots, once)
         for s in slots:
             if s.proc and s.proc.poll() is None:
                 s.proc.terminate()
@@ -370,7 +441,10 @@ def run(cfg, root, once, stop):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
-    parser.add_argument("--ssh-config", type=Path, help="Absolute path to the operator's trusted SSH config")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument("--ssh-config", type=Path, help="Absolute path to the operator's trusted SSH config")
+    transport.add_argument("--local", action="store_true",
+                           help="Run VM supervisors on this Mac. Requires a single host named localhost.")
     mode = parser.add_mutually_exclusive_group(required=True)
     for name in ("check", "once", "serve"):
         mode.add_argument("--" + name, action="store_true")
@@ -380,6 +454,10 @@ def main():
     if args.retire_expired and not args.serve:
         parser.error("--retire-expired requires --serve")
     cfg = config(json.loads(args.config.read_text()))
+    if args.local:
+        require(len(cfg["hosts"]) == 1 and cfg["hosts"][0]["alias"] == "localhost",
+                "--local requires exactly one host with alias localhost")
+        cfg["local"] = True
     if args.retire_expired:
         cfg["retire_expired"] = True
     if args.ssh_config is not None:
@@ -393,7 +471,7 @@ def main():
     os.umask(0o077)
     root = Path.home() / ".runski-fleet"
     stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: stop.set())
     with locked(root, cfg["pool"]):
         return run(cfg, root, args.once, stop)
