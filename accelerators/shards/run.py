@@ -69,7 +69,8 @@ def validate(plan):
         if not isinstance(image, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]+", image):
             raise ValueError("Expected Docker image reference")
     reserved = {"HOME", "PATH", "USER", "SHELL", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME",
-                "NEXTEST_TEST_THREADS", "RUNSKI_BUNDLE", "BASH_ENV", "ENV", "LD_PRELOAD"}
+                "NEXTEST_TEST_THREADS", "RUNSKI_BUNDLE", "BASH_ENV", "ENV", "LD_PRELOAD",
+                "RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "CARGO_NET_OFFLINE"}
     for name in names:
         if not isinstance(name, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or name in reserved:
             raise ValueError("Expected distinct, uppercase custom environment variable names")
@@ -172,7 +173,9 @@ exit 1"""
 
     def test_args(self, name, variables, service):
         uid, gid, root = os.getuid(), os.getgid(), Path.cwd()
-        args = ["docker", "run", "--name", name, "--init", "--read-only", "--cap-drop", "ALL",
+        # Docker's --init lives under /sbin, which the guest /usr overlay
+        # would hide on merged-/usr distributions.
+        args = ["docker", "run", "--name", name, "--read-only", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--user", f"{uid}:{gid}",
                 "--tmpfs", f"{root}:rw,exec,nosuid,nodev,size=8g,uid={uid},gid={gid},mode=0700",
                 "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=2g,mode=1777", "--workdir", str(root)]
@@ -189,6 +192,9 @@ exit 1"""
             if rustup.is_dir():
                 mounts.append((rustup, "/runski/rustup"))
                 variables["RUSTUP_HOME"] = "/runski/rustup"
+                variables["RUSTUP_AUTO_INSTALL"] = "0"
+                if os.getenv("RUSTUP_TOOLCHAIN"):
+                    variables["RUSTUP_TOOLCHAIN"] = os.environ["RUSTUP_TOOLCHAIN"]
             for source, dest in ((Path.home() / ".cargo/bin", "bin"),
                                  (cargo / "registry", "registry"), (cargo / "git", "git")):
                 if source.is_dir():
