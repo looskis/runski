@@ -219,6 +219,133 @@ class Fleet(unittest.TestCase):
 
 
 
+class IdleExpiry(unittest.TestCase):
+    name = "ci." + "a" * 20
+    label = "runski-lease-" + "b" * 24
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.row = dict(id=75, name=self.name, status="offline", busy=False, os="Linux",
+                        labels=[{"name": self.label}, {"name": "runski-linux-arm64"}])
+        self.api = patch.object(fleet, "api", return_value=json.dumps(self.row).encode()).start()
+        self.now = patch.object(fleet.time, "monotonic", return_value=595).start()
+        self.addCleanup(patch.stopall)
+        patch.object(sys, "stdout", io.StringIO()).start()
+        patch.object(sys, "stderr", io.StringIO()).start()
+
+    def simulate(self, code=124, end=600, active=None, after=None, ack=True):
+        cfg = fleet.config(dict(example(), lifetime=10, hosts=[dict(alias="studio-a", slots=1)]))
+        cfg["retire_expired"] = True
+        clock = self.now
+        clock.return_value = 0
+        class Ticks(Stop):
+            def wait(self, seconds):
+                clock.return_value += 15
+                return super().wait(seconds)
+        child = FakeChild(output=f"RUNSKI_CLEAN_{code}".encode() if ack else b"")
+        child.poll = lambda: 0 if clock.return_value >= end else None
+
+        def inventory(repo, prefix):
+            t = clock.return_value
+            if t == 0:
+                return {}
+            if t < end:
+                row = dict(self.row, status="online")
+                if active and t == 585:
+                    row.update(active)
+            else:
+                row = dict(self.row, **(after or {}))
+            return {self.name: row}
+
+        self.api.side_effect = lambda repo, path, method, query: (
+            b"short-lived" if method == "POST" else json.dumps(self.row).encode())
+        with patch.object(fleet.secrets, "token_hex", side_effect=lambda n: ("a" if n == 10 else "b") * (n*2)), \
+             patch.object(fleet, "registrations", side_effect=inventory), \
+             patch.object(fleet.subprocess, "Popen", return_value=child) as launch:
+            fleet.run(cfg, self.root, False, Ticks(44))
+            self.assertIn(self.label, launch.call_args.args[0][-1])
+
+    def test_only_exact_observed_lease_deleted(self):
+        self.simulate()
+        self.assertEqual([c.args for c in self.api.call_args_list], [
+            ("example/app", "/registration-token", "POST", ".token"),
+            ("example/app", "/75", "GET", None),
+            ("example/app", "/75", "DELETE", None)])
+        self.assertTrue((self.root / (self.name + ".retired")).exists())
+
+    def test_no_authority_on_early_exit_non_timeout_or_ssh_loss(self):
+        for args in [dict(code=1), dict(code=0), dict(end=585), dict(end=15), dict(ack=False)]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp)
+                self.api.reset_mock()
+                if not args.get("ack", True):
+                    with self.assertRaises(RuntimeError):
+                        self.simulate(**args)
+                else:
+                    self.simulate(**args)
+                self.assertEqual([c.args[2] for c in self.api.call_args_list], ["POST"])
+
+    def test_mismatch_and_busy_disarm_cleanup(self):
+        for when in ("active", "after"):
+            for change in (dict(id=77), dict(name="other"), dict(labels=[]), dict(os="macOS"),
+                           dict(busy=True), dict(status="unknown")):
+                with self.subTest(when=when, change=change), tempfile.TemporaryDirectory() as tmp:
+                    self.root = Path(tmp)
+                    self.api.reset_mock()
+                    self.simulate(**{when: change})
+                    self.assertEqual([c.args[2] for c in self.api.call_args_list], ["POST"])
+
+    def test_two_observations_and_final_exact_match_required(self):
+        for change in (dict(id=123), dict(status="online"), dict(name="ci.another"), dict(busy=True),
+                       dict(labels=[]), dict(os="macOS"), dict(busy=None)):
+            with self.subTest(change=change):
+                proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600)
+                self.now.return_value = 595
+                self.assertTrue(proof.observe(dict(self.row, status="online"), False))
+                self.now.return_value = 600
+                self.assertTrue(proof.observe(self.row, True))
+                self.now.return_value = 614
+                self.assertTrue(proof.observe(self.row, True))
+                self.api.assert_not_called()
+                self.api.return_value = json.dumps(dict(self.row, **change)).encode()
+                self.now.return_value = 615
+                self.assertFalse(proof.observe(self.row, True))
+                self.api.assert_called_once_with("example/app", "/75", "GET", None)
+                self.api.reset_mock()
+
+    def test_never_seen_online_or_stale(self):
+        proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600)
+        self.now.return_value = 601
+        self.assertFalse(proof.observe(self.row, True))
+        self.assertTrue(proof.observe(dict(self.row, status="online"), False))
+        self.now.return_value = 901
+        self.assertFalse(proof.observe(self.row, True))
+        self.api.assert_not_called()
+
+    def test_restart_does_not_recover_permission(self):
+        lease = self.root / (self.name + ".retired")
+        lease.write_text("example/app studio-a\n")
+        s = fleet.Slot({"alias": "studio-a"}, retired=lease)
+        for _ in range(4):
+            s.reconcile({self.name: False}, {self.name: self.row})
+        self.api.assert_not_called()
+
+    def test_linux_os_case_and_types(self):
+        proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600)
+        for os_name in ("linux", "Linux"):
+            self.assertTrue(proof.matches(dict(self.row, os=os_name)))
+        for os_name in ("MacOS", True, 1, None):
+            self.assertFalse(proof.matches(dict(self.row, os=os_name)))
+
+    def test_refuse_duplicate_inventory(self):
+        for duplicate in (dict(self.row, id=24), dict(self.row, name="ci.new")):
+            self.api.return_value = b"\n".join(json.dumps(x).encode() for x in (self.row, duplicate))
+            with self.assertRaises(ValueError):
+                fleet.registrations("example/app", "ci.")
+
+
 class RemoteProtocol(unittest.TestCase):
     def test_bash_wrapper(self):
         cfg = fleet.config(example())
