@@ -13,8 +13,11 @@ HERE = Path(__file__).resolve().parent
 fleet = runpy.run_path(str(HERE / "fleet.py"))
 
 
-def definitions(configs, home, user, retire=False, recover=False):
-    """Emit one local agent per pool and one publisher per repository."""
+def definitions(configs, home, user, retire=False, recover=False, forecast=False, durations=None):
+    """Emit a local agent per pool and a single set of publishers per repository."""
+    if durations is not None and (not forecast or not durations.is_absolute()):
+        raise ValueError("--durations requires --forecast and an absolute JSON file path")
+    config_dir = None
     pools, publishers = set(), {}
     folder = home / ".runski-fleet" / "logs"
     binary = home / ".local/bin"
@@ -32,6 +35,11 @@ def definitions(configs, home, user, retire=False, recover=False):
                     WorkingDirectory=str(HERE), Umask=0o077)
 
     for path in configs:
+        if forecast:
+            parent = path.resolve(strict=True).parent
+            if config_dir is not None and config_dir != parent:
+                raise ValueError("--forecast requires all pool configs in one directory")
+            config_dir = parent
         cfg = fleet["config"](json.loads(path.read_text()))
         if len(cfg["hosts"]) != 1 or cfg["hosts"][0]["alias"] != "localhost":
             raise ValueError("Each pool must have exactly one host named localhost")
@@ -51,6 +59,12 @@ def definitions(configs, home, user, retire=False, recover=False):
     for key, repo in publishers.items():
         yield agent("discovery." + key.replace("/", "."), "publish-capacity.py",
                     [repo, "--serve"], {"RUNSKI_BIN": str(binary / "runski")})
+        if forecast:
+            args = [repo, "--configs", str(config_dir), "--state", str(home / ".runski-fleet"), "--serve"]
+            if durations is not None:
+                args += ["--durations", str(durations)]
+            yield agent("forecast." + key.replace("/", "."), "publish-forecast.py",
+                        args, {"RUNSKI_BIN": str(binary / "runski")})
 
 
 def stage(directory, agents):
@@ -71,13 +85,17 @@ def main():
                         help="Allow automatic retirement of verified expired idle registrations")
     parser.add_argument("--recover-after-reboot", action="store_true",
                         help="Recover local pools after a verified host reboot")
+    parser.add_argument("--forecast", action="store_true",
+                        help="Also publish per-pool availability forecasts for each repository")
+    parser.add_argument("--durations", type=Path, help="Absolute path to forecast job durations JSON")
     args = parser.parse_args()
     os.umask(0o077)
     if os.getuid() == 0:
         parser.error("Use the non-root operator account")
     home = Path.home()
     user = pwd.getpwuid(os.getuid()).pw_name
-    agents = list(definitions(args.configs, home, user, args.retire_expired, args.recover_after_reboot))
+    agents = list(definitions(args.configs, home, user, args.retire_expired, args.recover_after_reboot,
+                              args.forecast, args.durations))
     logs = home / ".runski-fleet" / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in [logs.parent, logs]:

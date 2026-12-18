@@ -47,6 +47,28 @@ native artifacts, use the same architecture and working directory for
 every consumer, including partial reruns. Leave an x64-only job on a
 compatible hosted runner. A Mac runner cannot claim a Linux job on its behalf.
 
+## Browser and Redis jobs
+
+Use `--profile web` (or `"profile": "web"` in a Linux fleet pool) to add
+OpenSSL, Redis server and CLI binaries, Xvfb, fonts and the Ubuntu 24.04
+ARM64 runtime libraries for Playwright Chromium. This profile includes
+the Rust toolset. The dedicated `runski-web` label keeps these guests
+separate from `runski-rust` capacity. Target the web pool explicitly.
+
+```yaml
+runs-on: [self-hosted, Linux, ARM64, runski-linux-arm64, runski-web]
+```
+
+Install the browser revision pinned by your project as the job user, for
+example with `pnpm exec playwright install chromium` after installing
+the locked dependencies. Reserve `--with-deps` for hosted runners that can
+install system packages. The job user has no sudo grant. The web profile
+does not install Firefox or WebKit dependencies.
+
+The Redis system service is masked before package installation. Provisioning
+checks that port 6379 is free. Start your own disposable `redis-server`
+bound to loopback and stop it after the test. The VM is deleted after the job.
+
 ## Limits and lifecycle
 
 * Defaults are 4 CPUs, 8 GiB RAM and a 60 GiB sparse disk. Override with

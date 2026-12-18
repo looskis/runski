@@ -15,12 +15,20 @@ final class LinuxWorkerTests: XCTestCase {
         XCTAssertFalse(rust.arguments.contains("macOS"))
     }
 
+    func testWebProfileIsSeparateFromRustCapacity() throws {
+        let web = try worker(profile: "web", labels: "pool-web,pool-web")
+        XCTAssertEqual(web.arguments[2], "runski-linux,runski-linux-arm64,runski-web,pool-web")
+        XCTAssertEqual(web.arguments[6], "web")
+        XCTAssertThrowsError(try worker(profile: "web", labels: "RUNSKI-RUST"))
+        XCTAssertThrowsError(try worker(profile: "rust", labels: "RUNSKI-WEB"))
+    }
+
     func testInvalidArguments() {
         for url in ["http://github.com/a/b", "https://github.com/o", "https://github.com/a/b/c",
                     "https://github.com/o/..", "https://bad.example/o/r", "https://github.com/a/b?query"] {
             XCTAssertThrowsError(try worker(url: url))
         }
-        for label in ["runski-macos-arm64", "MacOS", "X64", "bad label", "tag;false", "runski-rust"] {
+        for label in ["runski-macos-arm64", "MacOS", "X64", "bad label", "tag;false", "runski-rust", "runski-web"] {
             XCTAssertThrowsError(try worker(labels: label))
         }
         XCTAssertThrowsError(try worker(name: "../another"))

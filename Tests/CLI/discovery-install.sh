@@ -1,5 +1,5 @@
 #!/bin/bash
-# Validate the migration guards before any vault access or GitHub mutation.
+# Validate installation and forecast guards before any vault access or GitHub mutation.
 set -euo pipefail
 umask 077
 bin=${1:?Supply the path to the built runski executable}
@@ -30,3 +30,22 @@ reject() {
 }
 SECRET_NAMES=$'OTHER\nRUNSKI_DISCOVERY_KEY\nLAST' reject 'already exists'
 SECRET_NAMES='ANOTHER_SECRET' reject 'does not exist' --replace-existing
+
+reject_forecast() {
+  local reason=$1 timestamp=$2 digest=$3
+  if "$bin" discovery sign-forecast --repo example/app --timestamp "$timestamp" \
+      --digest "$digest" </dev/null >"$tmp/stdout" 2>"$tmp/stderr"; then
+    echo "Unexpected forecast signing success" >&2
+    exit 1
+  fi
+  test ! -s "$tmp/stdout"
+  grep -Fq "$reason" "$tmp/stderr"
+  test ! -e "$UNEXPECTED"
+}
+now=$(date +%s)
+digest=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+reject_forecast 'stale forecast timestamp' "$((now-91))" "$digest"
+reject_forecast 'stale forecast timestamp' "$((now+120))" "$digest"
+for invalid in "${digest:1}" "${digest}0" "F${digest:1}" "x${digest:1}" "$digest"$'\n'; do
+  reject_forecast 'lowercase SHA-256' "$now" "$invalid"
+done

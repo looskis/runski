@@ -88,8 +88,31 @@ sudo -n useradd -m -s /bin/bash -G docker ciworker
 sudo -n install -d -m 700 -o ciworker -g ciworker /opt/actions-runner
 sudo -n -u ciworker -H docker info >/dev/null
 GUEST
+if [[ $profile == web ]]; then
+    # Playwright's Ubuntu 24.04 ARM64 tools and Chromium libraries. Workflows
+    # install their locked browser revision as the unprivileged runner user.
+    guest bash -se <<'WEB'
+set -euo pipefail
+# Prevent the Redis package from starting a shared default instance.
+sudo -n systemctl mask redis-server.service
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
+  redis-server redis-tools openssl iproute2 xvfb xauth fonts-noto-color-emoji fonts-unifont \
+  libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable fonts-liberation fonts-ipafont-gothic \
+  fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf libasound2t64 libatk-bridge2.0-0t64 \
+  libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 \
+  libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \
+  libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2
+test "$(systemctl show -p LoadState --value redis-server.service)" = masked
+test "$(systemctl show -p ActiveState --value redis-server.service)" = inactive
+listeners=$(ss -H -ltn 'sport = :6379')
+test -z "$listeners"
+sudo -n -H -u ciworker redis-server --version
+sudo -n -H -u ciworker redis-cli --version
+sudo -n -H -u ciworker openssl version
+WEB
+fi
 guest sudo -n -H -u ciworker tar -xzf - -C /opt/actions-runner <"$cache/runner-2.339.1.tgz"
-if [[ $profile == rust ]]; then
+if [[ $profile == rust || $profile == web ]]; then
     fetch https://nodejs.org/dist/v22.23.0/node-v22.23.0-linux-arm64.tar.xz node-22.23.0.txz 4018815ac1bed4f18208901bbde524fee881253b591ee7bc952660e69bd057af
     fetch https://go.dev/dl/go1.27.5.linux-arm64.tar.gz go-1.27.5.tgz 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
     fetch https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-gnu.tar.gz nextest-0.9.152.tgz ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07
