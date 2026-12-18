@@ -1,0 +1,61 @@
+name: Reserve Runski capacity
+description: Select private CI pools under a shared workflow lock and confirm short-lived reservations.
+inputs:
+  plan:
+    description: Map of parallel jobs and their time budgets.
+    required: true
+  share:
+    description: Optional pair of jobs that can safely share a VM.
+    default: ''
+  forecast:
+    description: Signed forecast provided by the current job.
+    required: true
+  discovery-key:
+    description: Repository signing key, only for the isolated selector.
+    required: true
+  max-wait:
+    description: Maximum seconds to wait before rechecking.
+    default: '180'
+  after:
+    description: Previous timestamp requiring a newer forecast. No second wait.
+    default: ''
+outputs:
+  routes:
+    description: Confirmed assignments only, empty on any error.
+    value: ${{ steps.confirm.outputs.routes }}
+  retry:
+    description: Timestamp for the optional single retry.
+    value: ${{ steps.plan.outputs.retry }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        QUEUE_PLAN: ${{ inputs.plan }}
+        QUEUE_SHARE: ${{ inputs.share }}
+        QUEUE_KEY: ${{ inputs.discovery-key }}
+        QUEUE_FORECAST: ${{ inputs.forecast }}
+        QUEUE_LIMIT: ${{ inputs.max-wait }}
+        QUEUE_AFTER: ${{ inputs.after }}
+        QUEUE_TOKEN: ${{ github.token }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py"
+    - id: claim
+      if: steps.plan.outputs.receipt != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.plan.outputs.receipt }}
+        path: ${{ steps.plan.outputs.file }}
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+    - id: confirm
+      if: steps.claim.outcome == 'success' && steps.plan.outputs.receipt != ''
+      shell: bash
+      env:
+        QUEUE_KEY: ${{ inputs.discovery-key }}
+        QUEUE_FORECAST: ${{ inputs.forecast }}
+        QUEUE_TOKEN: ${{ github.token }}
+        QUEUE_RECEIPT: ${{ steps.plan.outputs.receipt }}
+        QUEUE_CANDIDATE: ${{ steps.plan.outputs.candidate }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py" confirm
