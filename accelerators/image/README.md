@@ -1,15 +1,16 @@
 # Native Rust builds for amd64 images
 
-This composite action uses BuildKit's native Linux compiler on ARM64 or
-amd64. On ARM64 it installs Debian's x86-64 GNU cross toolchain in the
-builder and compiles the locked release with an explicit target. BuildKit
-still runs downstream stages for Linux amd64. On ARM64, enable amd64
-execution for any downstream `RUN` instructions and container smoke tests.
+This action uses BuildKit's native Linux compiler on ARM64 or amd64.
+On ARM64 it installs Debian's x86-64 GNU cross toolchain in the builder and
+compiles the locked release with an explicit target. BuildKit still runs
+downstream stages for Linux amd64. On ARM64 enable amd64 execution for
+downstream `RUN` instructions and container smoke tests.
 
-Use a trusted checkout with Bash, Python 3.9+, Docker access and a configured
-Buildx builder. Replace the placeholders with a reviewed Runski commit and
-a reviewed SHA-256 of the whole Dockerfile. Keep that digest in workflow
-configuration so Dockerfile changes require review.
+Use a trusted checkout with Python 3.9+, Docker access and a configured
+Buildx builder. The runner supplies Node 24 to the action. Replace the
+placeholders with a reviewed Runski commit and the SHA-256 of the whole
+Dockerfile. Keep that digest in workflow configuration so Dockerfile
+changes require review.
 
 ```yaml
 - uses: looskis/runski/accelerators/image@REVIEWED_COMMIT_SHA
@@ -22,20 +23,61 @@ configuration so Dockerfile changes require review.
 - run: docker run --rm --platform linux/amd64 example:ci --version
 ```
 
-The input must start with a Debian-based official Rust stage that installs a
-versioned cargo-chef, a planner that copies build inputs and writes
+The input must start with a Debian-based official Rust stage that installs
+a versioned cargo-chef, a planner that copies build inputs and writes
 `recipe.json`, then a stage that cooks and builds the same locked release
 targets. Its final command must copy the binaries from `target/release/`.
-The action replaces that dependency planning and cooking with one native
-build. It keeps the build's source copies, binary selectors and downstream
-stages intact. Choose a named runtime stage that consumes these binaries.
-See [the test fixture](test_recipe.py) for the supported shape.
+Choose a named runtime stage that consumes these binaries. The action
+retains source copies, binary selectors and downstream stages. See
+[the test fixture](test_recipe.py) for the supported shape.
 
 `working-directory` defaults to the checkout and sets the Docker context.
 The generated Dockerfile goes to Buildx on stdin with the context's
-`.dockerignore`. Dockerfile-specific ignore files are unsupported. Set
-`cold: 'true'` for `--pull --no-cache` during benchmarks. Otherwise normal
-builder caching applies. The action loads the image locally, verifies its
-platform and never pushes. Keep all application smoke checks in the workflow.
+`.dockerignore`. Dockerfile-specific ignore files are unsupported. The
+action loads the image locally, verifies its platform and never pushes an
+image. Keep application smoke checks in the workflow, including on hits.
+
+## Persistent layer caching
+
+By default `cache: 'off'` uses a single direct native build and only the
+builder's own cache. GitHub.com private repositories can opt into the
+[GitHub Actions v2 cache backend](https://docs.docker.com/build/cache/backends/gha/).
+Use a current Buildx with a cache-capable builder such as `docker-container`.
+Add these inputs to the action's `with` block.
+
+```yaml
+cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'read-write' || 'read-only' }}
+cache-scope: service-ci
+cache-mode: max
+```
+
+* `read-write` permits import and export for pushes and manual dispatches
+  on branch refs. `read-only` only imports. Same-repository PRs always use
+  at most read-only mode. Fork PRs, public repositories, tags and other
+  events get the default direct build.
+* Set a stable lowercase `cache-scope` per workload, using letters, digits,
+  dots, underscores or hyphens. The generated key includes the native
+  host architecture, output platform, cache mode, target and Dockerfile
+  digest. GitHub additionally applies its branch access rules. A scope only
+  namespaces the data. Keep credentials and other
+  sensitive inputs out of the build context and all layers.
+* `max` exports intermediate layers, including the pinned cargo-chef cook
+  layer. Both cook and build target the same explicit amd64 triple with
+  the same release selectors. A source change can regenerate an identical
+  recipe and reuse the dependency layer. Budget for the initial cargo-chef
+  install, cache upload and storage, shared with other repository caches.
+* `min` uses the direct native build and exports only final image layers.
+  This trades reuse across source edits for a smaller footprint. Use the
+  same mode and scope when seeding and reading.
+* `cold: 'true'` forces `--pull --no-cache` and skips remote reads. Pair
+  it with `read-write` to seed an empty namespace. Then run `read-only`
+  with `cold: 'false'` on the same branch and a fresh builder. Inspect
+  BuildKit's cache import and `CACHED` lines, then compare all smoke checks.
+  Include import and export time in elapsed results.
+
+The Node entrypoint passes GitHub's short-lived cache runtime values through
+the environment only to the Buildx invocation. No repository administration
+token, persistent host mount or extra cache credential is needed.
 
 Run offline tests with `python3 -B -m unittest discover -s accelerators/image`.
+The entrypoint test uses Node and a fake Docker executable.

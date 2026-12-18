@@ -1,9 +1,12 @@
 """Transform a reviewed cargo-chef builder, preserving the application and runtime."""
 from hashlib import sha256
+import json
 import os
+import platform as host
 from pathlib import Path
 import re
 import subprocess
+from urllib.parse import urlsplit
 
 
 TRIPLE = "x86_64-unknown-linux-gnu"
@@ -30,7 +33,7 @@ def instructions(stage):
             if line.strip() and not line.lstrip().startswith("#")]
 
 
-def recipe(raw, digest, target, jobs):
+def recipe(raw, digest, target, jobs, *, dependencies=False):
     if sha256(raw).hexdigest() != digest:
         raise ValueError("Review the changed Dockerfile before updating its SHA-256")
     if not re.fullmatch(r"[1-9][0-9]*", jobs):
@@ -78,7 +81,62 @@ def recipe(raw, digest, target, jobs):
     prefix = rust[:install.start()].replace("FROM rust:", "FROM --platform=$BUILDPLATFORM rust:", 1)
     command = build[start:].replace(compile_cmd, f"{compile_cmd} --target {TRIPLE} --jobs {jobs}", 1)
     command = command.replace("target/release/", f"target/{TRIPLE}/release/")
+    if dependencies:
+        # Restore the reviewed planner and cook stages. Keep their artifacts
+        # in a normal image layer so they survive a fresh BuildKit daemon.
+        # Cross-compile both dummy dependencies and the application identically.
+        start_cook = build.index("\n" + cook) + 1
+        cooked = f"{cook} --target {TRIPLE} --jobs {jobs}{selectors}\n"
+        return (header + prefix + TOOLS + rust[install.start():] + planner
+                + build[:start_cook] + cooked + build[first_copy:start] + command + runtime)
     return header + prefix + TOOLS + compile_steps[0] + "\n" + build[first_copy:start] + command + runtime
+
+
+def cache_policy(env):
+    policy = env.get("IMAGE_CACHE", "off")
+    if policy == "off":
+        return "off"
+    if policy not in ("read-only", "read-write") or env["IMAGE_CACHE_MODE"] not in ("min", "max"):
+        raise ValueError("Invalid cache policy or mode")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,79}", env["IMAGE_CACHE_SCOPE"]):
+        raise ValueError("Supply a stable lowercase cache-scope of 1 to 80 characters")
+
+    # Never use a PR merge ref, tag or privileged pull_request_target as a
+    # cache writer. GitHub isolates branch writes and permits default-branch reads.
+    event = env.get("GITHUB_EVENT_NAME")
+    repo = env.get("GITHUB_REPOSITORY")
+    if not repo or event not in ("push", "workflow_dispatch", "pull_request"):
+        return "off"
+    data = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
+    metadata = data.get("repository") or {}
+    if metadata.get("private") is not True or metadata.get("full_name") != repo:
+        return "off"
+    if event == "pull_request":
+        head = data["pull_request"]["head"].get("repo") or {}
+        return "read-only" if head.get("full_name") == repo else "off"
+    return policy if env.get("GITHUB_REF", "").startswith("refs/heads/") else "off"
+
+
+def cache_flags(env, policy):
+    if policy == "off" or (policy == "read-only" and env["IMAGE_COLD"] == "true"):
+        return []
+    endpoint = urlsplit(env.get("ACTIONS_RESULTS_URL", ""))
+    if (not env.get("ACTIONS_RUNTIME_TOKEN") or endpoint.scheme != "https"
+            or not (endpoint.hostname or "").endswith(".actions.githubusercontent.com")
+            or endpoint.username or endpoint.password or endpoint.fragment or endpoint.query):
+        raise ValueError("Missing or invalid GitHub Actions v2 cache runtime")
+    arch = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64", "amd64": "amd64"}[host.machine()]
+    mode = env["IMAGE_CACHE_MODE"]
+    key = env["IMAGE_CACHE_SCOPE"]
+    suffix = sha256((env["IMAGE_DOCKERFILE_SHA256"] + "/" + env["IMAGE_TARGET"]).encode()).hexdigest()[:24]
+    scope = f"runski-v1-{key}-{arch}-amd64-{mode}-{suffix}"
+    spec = f"type=gha,version=2,scope={scope}"
+    flags = ["--progress", "plain"]
+    if env["IMAGE_COLD"] == "false":
+        flags += ["--cache-from", spec]
+    if policy == "read-write":
+        flags += ["--cache-to", f"{spec},mode={mode}"]
+    return flags
 
 
 def main():
@@ -92,12 +150,23 @@ def main():
     if env["IMAGE_COLD"] not in ("true", "false"):
         raise ValueError("cold must be true or false")
     target, tag = env["IMAGE_TARGET"], env["IMAGE_TAG"]
-    source = recipe(path.read_bytes(), env["IMAGE_DOCKERFILE_SHA256"], target, env["IMAGE_JOBS"])
+    policy = cache_policy(env)
+    dependencies = policy != "off" and env["IMAGE_CACHE_MODE"] == "max"
+    source = recipe(path.read_bytes(), env["IMAGE_DOCKERFILE_SHA256"], target, env["IMAGE_JOBS"],
+                    dependencies=dependencies)
     flags = ["--pull", "--no-cache"] if env["IMAGE_COLD"] == "true" else []
+    cache = cache_flags(env, policy)
+    flags += cache
+    if env.get("IMAGE_CACHE", "off") != "off":
+        print(f"BuildKit layer cache: import={'--cache-from' in cache} export={'--cache-to' in cache} "
+              f"dependency_layer={dependencies}", flush=True)
+    # Buildx reads these from its environment. They never become build args,
+    # generated Dockerfile contents, shell arguments or workflow outputs.
+    runtime = {k: os.environ.pop(k) for k in ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RESULTS_URL") if k in os.environ}
     subprocess.run([
         "docker", "buildx", "build", "--file", "-", "--platform", "linux/amd64",
         "--target", target, "--load", "--tag", tag, *flags, ".",
-    ], input=source.encode(), check=True)
+    ], input=source.encode(), check=True, env={**os.environ, **(runtime if cache else {})})
     platform = subprocess.check_output([
         "docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", tag,
     ], text=True).strip()

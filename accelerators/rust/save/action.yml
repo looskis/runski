@@ -1,0 +1,23 @@
+name: 'runski: save Rust dependencies'
+description: Remove workspace artifacts and save the remaining dependency cache after successful testing.
+runs:
+  using: composite
+  steps:
+    - id: prune
+      if: >-
+        success() && github.event.repository.private == true && env.RUNSKI_RUST_SAVE_KEY != '' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        startsWith(github.ref, 'refs/heads/') && github.actor != 'dependabot[bot]'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I -B "$GITHUB_ACTION_PATH/../cache.py" prune
+        echo 'ready=true' >> "$GITHUB_OUTPUT"
+    - if: steps.prune.outputs.ready == 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        key: ${{ env.RUNSKI_RUST_SAVE_KEY }}
+        path: |
+          target/debug
+          ${{ env.CARGO_HOME }}/registry/cache/index.crates.io-*
+          ${{ env.CARGO_HOME }}/registry/index/index.crates.io-*

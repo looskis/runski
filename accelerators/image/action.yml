@@ -20,18 +20,17 @@ inputs:
     description: Maximum parallel Cargo jobs.
     default: '12'
   cold:
-    description: Force a fresh base image pull and disable the BuildKit layer cache.
+    description: Pull base images and skip all cache reads. A requested cache export still runs.
     default: 'false'
+  cache:
+    description: 'GitHub Actions v2 layer cache policy: off, read-only, or read-write.'
+    default: 'off'
+  cache-scope:
+    description: Stable, private image namespace. Required when caching is enabled.
+    default: ''
+  cache-mode:
+    description: 'max includes intermediate dependency layers. min stores only image layers.'
+    default: 'max'
 runs:
-  using: composite
-  steps:
-    - shell: bash
-      working-directory: ${{ inputs.working-directory }}
-      env:
-        IMAGE_DOCKERFILE: ${{ inputs.dockerfile }}
-        IMAGE_DOCKERFILE_SHA256: ${{ inputs.dockerfile-sha256 }}
-        IMAGE_TARGET: ${{ inputs.target }}
-        IMAGE_COLD: ${{ inputs.cold }}
-        IMAGE_TAG: ${{ inputs.tag }}
-        IMAGE_JOBS: ${{ inputs.jobs }}
-      run: python3 -I -B "$GITHUB_ACTION_PATH/recipe.py"
+  using: node24
+  main: build.cjs
