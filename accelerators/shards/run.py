@@ -1,0 +1,296 @@
+"""Build a single archive while preparing one disposable service per test slice."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def fields(obj, required, optional=()):
+    if not isinstance(obj, dict) or not set(required) <= obj.keys() <= set(required) | set(optional):
+        raise ValueError(f"Expected fields {required}, optional {optional}")
+
+
+def positive(value, limit):
+    if type(value) is not int or not 1 <= value <= limit:
+        raise ValueError(f"Expected integer in 1..{limit}")
+    return value
+
+
+def allocate(n, pool):
+    """Match Runski's workerPool score, breaking equal scores in slice order."""
+    fields(pool, ("budget", "min", "max"), ("weights",))
+    budget, minimum, maximum = (positive(pool[k], 4096) for k in ("budget", "min", "max"))
+    weights = pool.get("weights", [1] * n)
+    if not isinstance(weights, list) or len(weights) != n:
+        raise ValueError("Supply one weight per shard")
+    for weight in weights:
+        positive(weight, 2**31 - 1)
+    if not n * minimum <= budget <= n * maximum:
+        raise ValueError("Worker budget must fit the shard bounds")
+    counts = [minimum] * n
+    for _ in range(budget - n * minimum):
+        best = None
+        for i in range(n):
+            if counts[i] < maximum and (best is None or weights[i] * counts[best] > weights[best] * counts[i]):
+                best = i
+        counts[best] += 1
+    return counts
+
+
+def validate(plan):
+    fields(plan, ("build", "test", "testImage", "shards", "partitionEnv", "workers"),
+           ("postgres", "guestTools"))
+    if type(plan.get("guestTools", True)) is not bool:
+        raise ValueError("guestTools must be a boolean")
+    for key in ("build", "test"):
+        command = plan[key]
+        if not isinstance(command, str) or not command.strip() or "\x00" in command:
+            raise ValueError(f"Expected Bash command in {key}")
+    names, images = [plan["partitionEnv"]], [plan["testImage"]]
+    if "postgres" in plan:
+        pg = plan["postgres"]
+        fields(pg, ("image", "user", "database", "urlEnv"))
+        for k in ("user", "database"):
+            if not isinstance(pg[k], str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,62}", pg[k]):
+                raise ValueError(f"Invalid postgres.{k}")
+        names.append(pg["urlEnv"])
+        images.append(pg["image"])
+    for image in images:
+        if not isinstance(image, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]+", image):
+            raise ValueError("Expected Docker image reference")
+    reserved = {"HOME", "PATH", "USER", "SHELL", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME",
+                "NEXTEST_TEST_THREADS", "RUNSKI_BUNDLE", "BASH_ENV", "ENV", "LD_PRELOAD",
+                "RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "CARGO_NET_OFFLINE"}
+    for name in names:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or name in reserved:
+            raise ValueError("Expected distinct, uppercase custom environment variable names")
+        reserved.add(name)
+    return allocate(positive(plan["shards"], 64), plan["workers"])
+
+
+class Runner:
+    def __init__(self, plan, work):
+        self.plan = plan
+        self.work = work
+        self.started = time.monotonic()
+        self.prefix = "runski-" + secrets.token_hex(8)
+        self.active = set()
+        self.cancelled = 0
+
+    def elapsed(self):
+        return round(time.monotonic() - self.started, 3)
+
+    def cancel(self, signum, _frame):
+        self.cancelled = 128 + signum
+        for proc in self.active.copy():
+            self.stop(proc)
+
+    @staticmethod
+    def stop(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def command(self, label, args, env=None, password="", quiet=False):
+        if self.cancelled:
+            return self.cancelled
+        with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, start_new_session=True) as proc:
+            self.active.add(proc)
+            try:
+                if self.cancelled:
+                    self.stop(proc)
+                for raw in proc.stdout:
+                    if not quiet:
+                        line = raw.decode(errors="replace").rstrip("\r\n")
+                        print(f"[{label}] {line.replace(password, '***') if password else line}", flush=True)
+                code = proc.wait()
+                return 128 - code if code < 0 else code
+            finally:
+                self.active.discard(proc)
+
+    def prepare(self, image):
+        if self.command("image", ["docker", "image", "inspect", image], quiet=True):
+            if self.command("image", ["docker", "pull", image]):
+                raise RuntimeError(f"Failed to pull {image}")
+
+    def build(self):
+        bundle = self.work / "bundle"
+        bundle.mkdir()
+        status = self.command("build", ["bash", "-euo", "pipefail", "-c", self.plan["build"]],
+                              env=dict(os.environ, RUNSKI_BUNDLE=str(bundle)))
+        if status == 0 and not any(bundle.iterdir()):
+            print("[build] No archive output", file=sys.stderr)
+            status = 1
+        return {"exit": status, "end_s": self.elapsed()}
+
+    @contextmanager
+    def container(self, name):
+        # Also remove partially started containers, anonymous volumes and cancelled jobs.
+        try:
+            yield
+        finally:
+            result = subprocess.run(["docker", "rm", "-fv", name], capture_output=True, timeout=30)
+            if result.returncode and b"No such container" not in result.stderr:
+                raise RuntimeError(f"Could not remove {name}")
+
+    def postgres(self, name, pg, password):
+        env = dict(os.environ, POSTGRES_PASSWORD=password, PGPASSWORD=password)
+        args = ["docker", "run", "-d", "--name", name,
+                "--tmpfs", "/var/lib/postgresql/data:rw,size=4g",
+                "-e", "POSTGRES_PASSWORD", "-e", f"POSTGRES_USER={pg['user']}",
+                "-e", f"POSTGRES_DB={pg['database']}", "-e", "PGDATA=/var/lib/postgresql/data",
+                "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256", pg["image"],
+                "-c", "listen_addresses=127.0.0.1", "-c", "fsync=off",
+                "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+        if self.command(name, args, env, password):
+            raise RuntimeError("Could not start PostgreSQL")
+        # The entrypoint runs a temporary Unix-socket-only server during init.
+        # Verify a real password-authenticated TCP query against the final server.
+        ready = """set -eu
+test "$(stat -f -c %T "$PGDATA")" = tmpfs
+for i in $(seq 90); do
+    if psql -X -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SHOW fsync" 2>/dev/null |
+       grep -qx off; then exit 0; fi
+    sleep 1
+done
+exit 1"""
+        if self.command(name, ["docker", "exec", "-e", "PGPASSWORD", name, "sh", "-c", ready],
+                        env, password):
+            raise RuntimeError("PostgreSQL readiness failed")
+        return f"postgres://{pg['user']}:{password}@127.0.0.1:5432/{pg['database']}"
+
+    def test_args(self, name, variables, service):
+        uid, gid, root = os.getuid(), os.getgid(), Path.cwd()
+        # Docker's --init lives under /sbin, which the guest /usr overlay
+        # would hide on merged-/usr distributions.
+        args = ["docker", "run", "--name", name, "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--user", f"{uid}:{gid}",
+                "--tmpfs", f"{root}:rw,exec,nosuid,nodev,size=8g,uid={uid},gid={gid},mode=0700",
+                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=2g,mode=1777", "--workdir", str(root)]
+        if service:
+            args += ["--network", f"container:{service}"]
+        mounts = [(self.work / "sources.tar", "/runski/sources.tar"),
+                  (self.work / "bundle", "/runski/bundle"), (self.work / "passwd", "/etc/passwd")]
+        if self.plan.get("guestTools", True):
+            # Match the Linux guest's linker, shared libraries and tools. Never
+            # expose the runner installation, Docker socket or Cargo credentials.
+            mounts += [(p, p) for p in ("/usr", "/etc/ssl/certs", "/etc/alternatives")]
+            rustup = Path(os.getenv("RUSTUP_HOME", Path.home() / ".rustup"))
+            cargo = Path(os.getenv("CARGO_HOME", Path.home() / ".cargo"))
+            if rustup.is_dir():
+                mounts.append((rustup, "/runski/rustup"))
+                variables["RUSTUP_HOME"] = "/runski/rustup"
+                variables["RUSTUP_AUTO_INSTALL"] = "0"
+                if os.getenv("RUSTUP_TOOLCHAIN"):
+                    variables["RUSTUP_TOOLCHAIN"] = os.environ["RUSTUP_TOOLCHAIN"]
+            for source, dest in ((Path.home() / ".cargo/bin", "bin"),
+                                 (cargo / "registry", "registry"), (cargo / "git", "git")):
+                if source.is_dir():
+                    mounts.append((source, "/runski/" + dest))
+        for src, dest in mounts:
+            args += ["--mount", f"type=bind,src={src},dst={dest},readonly"]
+        for key in variables:
+            args += ["-e", key]
+        setup = """mkdir -p "$CARGO_HOME" "$npm_config_cache"
+for cache in registry git; do
+    if [[ -d /runski/$cache ]]; then ln -s "/runski/$cache" "$CARGO_HOME/$cache"; fi
+done
+export PATH="/runski/bin:/usr/local/go/bin:$PATH"
+tar --no-same-owner -xf /runski/sources.tar
+"""
+        return args + ["--entrypoint", "/bin/bash", self.plan["testImage"], "-euo", "pipefail",
+                       "-c", setup + self.plan["test"]]
+
+    def shard(self, index, threads, build, images):
+        slice_id = f"slice:{index}/{self.plan['shards']}"
+        row = dict(partition=slice_id, workers=threads, exit=1)
+        prefix = f"{self.prefix}-{index}"
+        pg = self.plan.get("postgres")
+        password = secrets.token_hex(24)
+        variables = {self.plan["partitionEnv"]: slice_id, "NEXTEST_TEST_THREADS": str(threads),
+                     "HOME": "/tmp/home", "USER": "worker", "TMPDIR": "/tmp",
+                     "npm_config_cache": "/tmp/npm", "RUNSKI_BUNDLE": "/runski/bundle",
+                     "CARGO_HOME": "/tmp/home/.cargo", "CARGO_NET_OFFLINE": "true"}
+        try:
+            with self.container(prefix + "-db") if pg else nullcontext():
+                if pg:
+                    images[pg["image"]].result()
+                    variables[pg["urlEnv"]] = self.postgres(prefix + "-db", pg, password)
+                    row["service_ready_s"] = self.elapsed()
+                images[self.plan["testImage"]].result()
+                if build.result()["exit"]:
+                    row["skipped"] = "archive failed"
+                    return row
+                print(f"[{slice_id}] starting with {threads} workers", flush=True)
+                with self.container(prefix + "-test"):
+                    row["test_start_s"] = self.elapsed()
+                    args = self.test_args(prefix + "-test", variables, prefix + "-db" if pg else None)
+                    row["exit"] = self.command(slice_id, args, dict(os.environ, **variables), password)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"[{slice_id}] {exc}", file=sys.stderr)
+            row["exit"] = row["exit"] or 1
+        finally:
+            row["end_s"] = self.elapsed()
+        return row
+
+    def execute(self, counts):
+        # Only tracked sources, captured before the build creates a target tree.
+        files = subprocess.check_output(["git", "ls-files", "--recurse-submodules", "-z"])
+        if not files:
+            raise ValueError("Expected a nonempty Git checkout")
+        subprocess.run(["tar", "-cf", str(self.work / "sources.tar"), "--no-recursion",
+                        "--null", "-T", "-"], input=files, check=True)
+        (self.work / "passwd").write_text(
+            f"root:x:0:0:root:/root:/bin/bash\nworker:x:{os.getuid()}:{os.getgid()}::/tmp/home:/bin/bash\n")
+        requested = {self.plan["testImage"]}
+        if "postgres" in self.plan:
+            requested.add(self.plan["postgres"]["image"])
+        with ThreadPoolExecutor(max_workers=len(counts) + len(requested) + 1) as pool:
+            build = pool.submit(self.build)
+            images = {image: pool.submit(self.prepare, image) for image in requested}
+            tasks = [pool.submit(self.shard, i, threads, build, images)
+                     for i, threads in enumerate(counts, 1)]
+            rows = [task.result() for task in tasks]
+        status = self.cancelled or build.result()["exit"] or next((r["exit"] for r in rows if r["exit"]), 0)
+        return {"exit": status, "build": build.result(), "shards": rows, "elapsed_s": self.elapsed()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--output", type=Path, help="new directory for report.json")
+    args = parser.parse_args()
+    plan = json.loads(args.plan.read_text())
+    counts = validate(plan)
+    if os.getuid() == 0:
+        raise RuntimeError("Run as the unprivileged Linux job user")
+    if args.output:
+        args.output.mkdir(mode=0o700, parents=True)
+    with tempfile.TemporaryDirectory(prefix="runski-shards-", dir=os.getenv("RUNNER_TEMP")) as tmp:
+        runner = Runner(plan, Path(tmp).resolve())
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, runner.cancel)
+        report = runner.execute(counts)
+    if args.output:
+        (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report))
+    return report["exit"]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"shards: {error}")

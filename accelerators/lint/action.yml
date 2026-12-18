@@ -1,0 +1,41 @@
+name: 'runski: parallel Rust lint'
+description: Overlap Clippy profiles and rustdoc, then run a pinned Python policy check.
+inputs:
+  working-directory:
+    description: Rust workspace relative to the checkout.
+    default: '.'
+  script:
+    description: Workspace-relative shell script containing the lint function.
+    required: true
+  script-sha256:
+    description: Reviewed SHA-256 of the entire shell script.
+    required: true
+  function:
+    description: Name of the four-command shell function to schedule.
+    default: rust_lint
+  policy:
+    description: Workspace-relative Python check invoked by the function.
+    required: true
+  policy-sha256:
+    description: Reviewed SHA-256 of the Python check.
+    required: true
+  crate:
+    description: Crate directory name under target/doc, with underscores.
+    required: true
+  jobs:
+    description: Maximum parallel Cargo jobs per profile.
+    default: '6'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LINT_SCRIPT: ${{ inputs.script }}
+        LINT_SCRIPT_SHA256: ${{ inputs.script-sha256 }}
+        LINT_FUNCTION: ${{ inputs.function }}
+        LINT_POLICY: ${{ inputs.policy }}
+        LINT_POLICY_SHA256: ${{ inputs.policy-sha256 }}
+        LINT_CRATE: ${{ inputs.crate }}
+        LINT_JOBS: ${{ inputs.jobs }}
+      run: nice -n 3 python3 -I -B "$GITHUB_ACTION_PATH/schedule.py"

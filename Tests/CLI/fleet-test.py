@@ -82,6 +82,24 @@ class Fleet(unittest.TestCase):
         self.api.assert_not_called()
         self.launch.assert_not_called()
 
+    def test_macos_requires_a_pinned_image_and_separate_supervisor(self):
+        image = "ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64
+        for setting in (dict(platform="other"), dict(platform="macos"), dict(image=image),
+                        dict(platform="macos", image=image[:-1]),
+                        dict(platform="macos", image="ghcr.io/cirruslabs/macos-example:latest"),
+                        dict(platform="macos", image="file:///tmp/local"),
+                        dict(labels=["runski-macos"])):
+            with self.subTest(setting=setting), self.assertRaises(ValueError):
+                fleet.config(dict(example(), **setting))
+        cfg = fleet.config(dict(example(), platform="macos", image=image))
+        self.assertEqual(fleet.run(cfg, self.root, True, Stop(3)), 0)
+        for call in self.launch.call_args_list:
+            shell = shlex.split(call.args[0][-1])[-1]
+            self.assertIn('"$HOME/.local/share/runski/macos-worker.sh"', shell)
+            self.assertIn("RUNSKI_MACOS_CLEAN=1", shell)
+            self.assertNotIn("test-registration", shell)
+            self.assertIn(image, shell)
+
     def test_config_path_is_cli_only(self):
         path = self.root / "host config"
         path.touch()
@@ -331,6 +349,14 @@ class IdleExpiry(unittest.TestCase):
         for _ in range(4):
             s.reconcile({self.name: False}, {self.name: self.row})
         self.api.assert_not_called()
+
+    def test_macos_expiry_requires_macos_and_exact_platform_label(self):
+        proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600, platform="macos")
+        mac = dict(self.row, os="macOS", labels=[{"name": self.label}, {"name": "runski-macos-arm64"}])
+        self.assertTrue(proof.matches(mac))
+        self.assertFalse(proof.matches(self.row))
+        self.assertFalse(proof.matches(dict(mac, os="linux")))
+        self.assertFalse(proof.matches(dict(mac, labels=self.row["labels"])))
 
     def test_linux_os_case_and_types(self):
         proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600)
