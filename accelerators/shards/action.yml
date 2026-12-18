@@ -1,0 +1,29 @@
+name: 'runski: parallel test shards'
+description: Build a test archive once and run isolated slices with optional PostgreSQL services.
+inputs:
+  working-directory:
+    description: Git checkout relative to the workflow workspace.
+    default: '.'
+  plan:
+    description: Inline JSON with build, test, testImage, partitionEnv, shards, workers and optional postgres.
+    required: true
+  output:
+    description: Create this directory for report.json if provided.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SHARD_PLAN: ${{ inputs.plan }}
+        SHARD_OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        plan=$(mktemp "$RUNNER_TEMP/runski-plan.XXXXXXXX")
+        trap 'rm -f "$plan"' EXIT
+        printf '%s\n' "$SHARD_PLAN" > "$plan"
+        unset SHARD_PLAN
+        args=(--plan "$plan")
+        if [[ -n "$SHARD_OUTPUT" ]]; then args+=(--output "$SHARD_OUTPUT"); fi
+        python3 -I -B "$GITHUB_ACTION_PATH/run.py" "${args[@]}"

@@ -1,0 +1,37 @@
+name: 'runski: tuned Rust tests'
+description: Build and verify a toolchain-specific ARM64 Rust driver and configure subsequent test builds.
+inputs:
+  toolchain:
+    description: Exact Rust version (1.95.0 or 1.100.0).
+    required: true
+  package:
+    description: Cargo package to accelerate.
+    required: true
+  crate:
+    description: Optional rustc crate name if different from the normalized package.
+    default: ''
+  threads:
+    description: CPU threads for the selected crate.
+    default: '16'
+  jobs:
+    description: Parallel Cargo jobs.
+    default: '20'
+  lld:
+    description: Use LLD for native debug and test links.
+    default: 'true'
+  optimize-test-deps:
+    description: Use the SQL and cryptography dependency profile in a separate test Cargo home.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        DRIVER_VERSION: ${{ inputs.toolchain }}
+        DRIVER_PACKAGE: ${{ inputs.package }}
+        DRIVER_CRATE: ${{ inputs.crate }}
+        DRIVER_THREADS: ${{ inputs.threads }}
+        DRIVER_JOBS: ${{ inputs.jobs }}
+        DRIVER_LLD: ${{ inputs.lld }}
+        DRIVER_DEPS: ${{ inputs.optimize-test-deps }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh"

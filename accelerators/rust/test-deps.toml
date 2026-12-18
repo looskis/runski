@@ -1,0 +1,25 @@
+# Optional SQL and cryptography optimizations for disposable test builds.
+[profile.test]
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.sqlx-postgres]
+opt-level = 1
+[profile.test.package."hmac@0.12.1"]
+opt-level = 3
+[profile.test.package."sha2@0.10.9"]
+opt-level = 3
+[profile.test.package."digest@0.10.7"]
+opt-level = 3
+[profile.test.package."crypto-common@0.1.7"]
+opt-level = 3
+[profile.test.package."block-buffer@0.10.4"]
+opt-level = 3
+[profile.test.package.generic-array]
+opt-level = 3
+[profile.test.package.subtle]
+opt-level = 3
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+[profile.test.package.ed25519-dalek]
+opt-level = 3
