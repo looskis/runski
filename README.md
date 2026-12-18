@@ -72,6 +72,17 @@ runski status
 runski logs
 ```
 
+## Local pipelines
+
+Use `runski pipeline` to schedule parallel tasks inside one job or on a
+local Mac. Define the commands and dependencies in a trusted YAML or JSON
+file. See [Local pipelines](docs/PIPELINES.md) for the format and report.
+
+```bash
+runski pipeline --file plan.yml --check
+runski pipeline --file plan.yml --output run-001
+```
+
 ## Headless jobs and vault access
 
 For a disposable GitHub.com repository job over SSH, use `run-once`. Pipe a
