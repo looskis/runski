@@ -1,0 +1,86 @@
+name: Reserve CI workers
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: JSON map of parallel jobs, pool names, durations in seconds and optional file pins.
+        type: string
+        required: true
+      group:
+        description: Use the same admission group for workflows sharing any pools.
+        type: string
+        required: true
+      share:
+        description: Optional concurrent pair with pinned inputs, job names and combined estimate.
+        type: string
+        default: ''
+      max-wait:
+        description: Maximum sleep in seconds before one recheck (0–180).
+        type: number
+        default: 180
+    secrets:
+      discovery-key:
+        required: false
+    outputs:
+      routes:
+        description: Only a literal true in this JSON object selects a self-hosted job.
+        value: ${{ jobs.recheck.outputs.routes || jobs.plan.outputs.routes || '{}' }}
+
+# Serialize only the hosted decision and optional recheck. Downstream
+# compute is outside the lock. Keep every pending caller in the queue.
+concurrency:
+  group: runski-admission-${{ inputs.group }}
+  queue: max
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    environment:
+      name: runski-routing
+      deployment: false
+    outputs:
+      retry: ${{ steps.choose.outputs.retry }}
+      routes: ${{ steps.choose.outputs.routes }}
+    steps:
+      - id: choose
+        uses: looskis/runski/actions/reserve@8517f5a90eb5fa8a4ef4eb75dc930dbc33d86e89
+        with:
+          plan: ${{ inputs.plan }}
+          share: ${{ inputs.share }}
+          max-wait: ${{ inputs.max-wait }}
+          discovery-key: ${{ secrets.discovery-key }}
+          forecast: ${{ vars.RUNSKI_FORECAST || '{}' }}
+
+  # A second job reads the environment again. The workflow's repository-level
+  # variables and the first job's environment remain frozen while it waits.
+  recheck:
+    needs: plan
+    if: needs.plan.outputs.retry != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    environment:
+      name: runski-routing
+      deployment: false
+    outputs:
+      routes: ${{ steps.choose.outputs.routes }}
+    steps:
+      - id: choose
+        uses: looskis/runski/actions/reserve@8517f5a90eb5fa8a4ef4eb75dc930dbc33d86e89
+        with:
+          plan: ${{ inputs.plan }}
+          share: ${{ inputs.share }}
+          after: ${{ needs.plan.outputs.retry }}
+          max-wait: '0'
+          discovery-key: ${{ secrets.discovery-key }}
+          forecast: ${{ vars.RUNSKI_FORECAST || '{}' }}

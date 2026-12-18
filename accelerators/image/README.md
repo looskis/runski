@@ -37,6 +37,42 @@ The generated Dockerfile goes to Buildx on stdin with the context's
 action loads the image locally, verifies its platform and never pushes an
 image. Keep application smoke checks in the workflow, including on hits.
 
+## Share the guest with Rust lint
+
+On a large disposable worker, add these inputs to the image action to run
+the [reviewed lint schedule](../lint/README.md) concurrently with Buildx.
+Both paths start in `working-directory`. Use a checkout with
+`persist-credentials: false`, install the pinned host toolchain with Clippy
+and rustdoc, and restore the normal lint cache before this step. Exclude
+the host `target/` directory from the Docker context and check that neither
+build modifies the other's source inputs.
+
+```yaml
+parallel-lint: 'true'
+lint-script: scripts/check.sh
+lint-script-sha256: REVIEWED_SCRIPT_SHA256
+lint-policy: scripts/check-policy.py
+lint-policy-sha256: REVIEWED_POLICY_SHA256
+lint-crate: example
+lint-jobs: '6'
+```
+
+The script must contain the supported `rust_lint` function. Changed pins
+fail the check. Route unreviewed recipes to the original independent
+workflow commands. Budget for both Clippy profiles and the image build.
+The defaults allow 6 jobs per Clippy profile alongside 12 image build jobs.
+
+The action waits for both processes and fails if either fails. The
+`lint-passed` output records the lint result alone. It is true only when
+lint was requested and passed. A combined gate must also require the
+image job to succeed, including all subsequent smoke checks. With
+`parallel-lint` omitted, the action only builds the image.
+
+The lint subprocess receives selected toolchain and Cargo settings.
+GitHub credentials, cache runtime values and Docker settings are excluded
+from its environment. Both processes still share a VM and user account.
+Only combine workloads from the same trust boundary.
+
 ## Persistent layer caching
 
 By default `cache: 'off'` uses a single direct native build and only the

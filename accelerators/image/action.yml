@@ -31,6 +31,30 @@ inputs:
   cache-mode:
     description: 'max includes intermediate dependency layers. min stores only image layers.'
     default: 'max'
+  parallel-lint:
+    description: Run the reviewed Rust lint schedule alongside the image build.
+    default: 'false'
+  lint-script:
+    description: Workspace-relative shell script containing the rust_lint function.
+    default: ''
+  lint-script-sha256:
+    description: Reviewed SHA-256 of the complete lint script.
+    default: ''
+  lint-policy:
+    description: Workspace-relative Python policy check invoked by rust_lint.
+    default: ''
+  lint-policy-sha256:
+    description: Reviewed SHA-256 of the Python policy check.
+    default: ''
+  lint-crate:
+    description: Crate directory under target/doc, with underscores.
+    default: ''
+  lint-jobs:
+    description: Maximum parallel Cargo jobs per Clippy profile.
+    default: '6'
+outputs:
+  lint-passed:
+    description: 'True only when parallel lint was requested and passed.'
 runs:
   using: node24
   main: build.cjs
