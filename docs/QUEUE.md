@@ -67,8 +67,10 @@ jobs:
       (vars.CI_PROVIDER || 'runski') == 'runski'
     permissions:
       contents: read
-    uses: looskis/runski/.github/workflows/route.yml@REVIEWED_SHA
+      actions: read
+    uses: looskis/runski/.github/workflows/reserve.yml@REVIEWED_SHA
     with:
+      group: builds
       plan: '{"test":{"pool":"build","studio":320,"hosted":700}}'
       max-wait: 180
     secrets:
@@ -92,10 +94,77 @@ seconds. Set `max-wait` to zero for immediate dispatch, or up to 180 for a
 single sleep. A fresh job then requires a strictly newer signed report and
 admits only workers actually idle. If capacity never materializes, eligible
 jobs retain their original runners. GitHub scheduling time is separate from
-the sleep budget. Forecasts are estimates and do not reserve a registration.
-Simultaneous workflow runs may still race for a worker. GitHub controls
-queueing once a job is assigned a target. Short tasks can use equal duration
+the sleep budget. The original `route.yml` works without reservations.
+Short tasks can use equal duration
 estimates to prefer idle slots without waiting.
 
-Run `python3 -I -B actions/queue/test_plan.py` and
-`python3 -I -B Tests/CLI/forecast-test.py` for offline coverage.
+## Coordinate competing workflows
+
+Use [reserve.yml](../.github/workflows/reserve.yml) when multiple pull
+requests share a pool. It uses the same forecasts and timing model as
+`route.yml`. Give every workflow targeting the same workers the same
+`group` string, even on different branches. Give unrelated pools different
+groups so they can make decisions in parallel.
+
+GitHub serializes the hosted selector and its optional recheck with
+[concurrency queues](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency).
+The lock ends before downstream compute. Time waiting for GitHub to start
+the selector is additional to `max-wait`. The queue uses `queue: max` so
+new runs can wait behind one another. GitHub accepts this syntax even
+though actionlint 1.7.12 does not yet recognize that field.
+
+Each positive decision creates a small Actions artifact with a signed
+receipt in its name. Only pool counts, workflow identity, timestamp and
+authentication tag are encoded. No build data is uploaded in this step.
+The selector needs `actions: read` to check the repository artifact list.
+It confirms its own receipt before releasing any self-hosted decisions.
+A failed upload, invalid forecast, unreadable inventory or unconfirmed
+reservation yields the original job runners. The selector never checks
+out or executes the calling repository's code.
+
+The next selector deducts holds from reported idle counts for 75 seconds.
+The receipt bridges the gap between a routing decision and the operator
+seeing the new job. A fresh report can already reflect some of the claimed
+workers, so this can temporarily undercount available capacity. Cancellation
+does not require a cleanup job. Holds expire even if an artifact remains
+for its one-day retention. The inventory scan is bounded to three pages.
+For a large history it requires descending IDs and a tail of at least 20
+entries older than five minutes, or the end of the listing.
+
+Reservations cover cooperating workflows in one repository. Other workflows
+can still use the same labels directly. A hold protects a count of interchangeable workers. A replacement VM can satisfy the same labels.
+GitHub controls final assignment, and delays beyond the hold window can
+still cause queueing. Keep the fallback path and protect the selector key.
+
+### Fit two jobs on one worker
+
+The optional `share` input lets the scheduler compare separate jobs with
+one explicitly supported pair on the same pool. Supply the paired runtime
+in seconds and pin the inputs that make the combined command safe.
+
+```yaml
+with:
+  group: builds
+  plan: |
+    {
+      "test":  {"pool":"build","studio":300,"hosted":900},
+      "image": {"pool":"build","studio":260,"hosted":660},
+      "lint":  {"pool":"build","studio":190,"hosted":610}
+    }
+  share: |
+    {
+      "job":"lint", "with":"image", "seconds":325,
+      "pins":{"scripts/check.sh":"REVIEWED_SHA256"}
+    }
+```
+
+When both jobs are admitted together, `routes.shared` is true and the
+pair consumes one slot. With ample capacity, the router prefers independent
+workers on a tie. If an input changed or a job failed its normal pin,
+pairing is disabled. The caller must implement both paths. For a combined
+image and lint job, use the [image action](../accelerators/image/README.md)
+with `parallel-lint` and require the explicit `lint-passed` output along
+with image job success. A skipped standalone job alone is never proof.
+
+Use `python3 -B -m unittest discover -s actions/queue` and
+`python3 -I -B Tests/CLI/forecast-test.py` to test the scheduler offline.
