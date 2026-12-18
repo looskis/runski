@@ -46,6 +46,85 @@ final class JobRunnerTests: XCTestCase {
                                       steps: steps, fileTable: nil, billingOwnerId: nil, snapshot: nil)
     }
 
+    func testRunOnceRefusesPersistentRegistration() async throws {
+        let (paths, record, _, log) = try makeEnv()
+        defer { try? FileManager.default.removeItem(at: paths.home) }
+        let credentials = RunnerCredentials(clientId: "fixture", authorizationUrl: "https://example.invalid",
+                                            requireFipsCryptography: true, rsaPrivateKeyPKCS1: Data())
+        do {
+            try await RunnerDaemon.runOnce(record: record, credentials: credentials, log: log)
+            XCTFail("Expected an ephemeral-only guard")
+        } catch let error as WorkerError {
+            XCTAssertTrue(error.description.contains("ephemeral"))
+        }
+    }
+
+    func testUnsealableRegistrationFailsDaemonStartup() async throws {
+        let (paths, record, cfg, log) = try makeEnv()
+        defer { try? FileManager.default.removeItem(at: paths.home) }
+        let vault = try Vault(directory: paths.home, preferSecureEnclave: false)
+        let store = RunnerStore(paths: paths, vault: vault)
+        let creds = RunnerCredentials(clientId: "fixture", authorizationUrl: "https://example.invalid",
+                                      requireFipsCryptography: true, rsaPrivateKeyPKCS1: Data())
+        try store.save(record, credentials: creds)
+        let file = paths.runnerDir(record.name).appendingPathComponent("credentials.sealed")
+        var bytes = try Data(contentsOf: file)
+        bytes[bytes.count - 1] ^= 1
+        try bytes.write(to: file)
+        let daemon = RunnerDaemon(paths: paths, config: cfg, store: store,
+                                  secrets: SecretStore(vault: vault, directory: paths.home), log: log)
+        do {
+            try await daemon.run()
+            XCTFail("An unusable registration must fail startup")
+        } catch let error as WorkerError {
+            XCTAssertTrue(error.message.contains("Cannot unseal credentials"))
+        }
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(store.list().count, 1)
+    }
+
+    func testUnavailableSecretsFailSetupBeforeAnyStep() async throws {
+        let (paths, record, cfg, log) = try makeEnv()
+        defer { try? FileManager.default.removeItem(at: paths.home) }
+        let vault = try Vault(directory: paths.home, preferSecureEnclave: false)
+        let file = paths.home.appendingPathComponent("secrets.json")
+        let value = UUID().uuidString
+        let store = SecretStore(vault: vault, directory: paths.home)
+        try store.set("TEST_VALUE", value: value)
+        let other = try Vault(directory: paths.home.appendingPathComponent("other"), preferSecureEnclave: false)
+        let inaccessible = SecretStore(vault: other, directory: paths.home)
+        let marker = paths.home.appendingPathComponent("executed")
+        let step = script("must-not-run", "touch '\(marker.path)'", condition: "always()")
+        for secretStore in [inaccessible, store] {
+            if secretStore === store { try Data([0xff]).write(to: file) }
+            let runner = JobRunner(message: message(steps: [step]), record: record, paths: paths, config: cfg,
+                                   http: HTTPClient(), log: log, secretStore: secretStore)
+            let result = await runner.run()
+            XCTAssertEqual(result.result, "failed")
+            XCTAssertEqual(result.stepResults.first?.conclusion, "failed")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+            let logged = try String(contentsOf: XCTUnwrap(runner.logger.localFileURL), encoding: .utf8)
+            XCTAssertTrue(logged.contains("Cannot load local runner secrets"))
+            XCTAssertFalse(logged.contains(value))
+        }
+    }
+
+    func testDisabledSecretsIgnoreMissingOrUnreadableStore() async throws {
+        let (paths, record, config, log) = try makeEnv()
+        defer { try? FileManager.default.removeItem(at: paths.home) }
+        let vault = try Vault(directory: paths.home, preferSecureEnclave: false)
+        let store = SecretStore(vault: vault, directory: paths.home)
+        try Data([0xff]).write(to: paths.home.appendingPathComponent("secrets.json"))
+        var cfg = config
+        cfg.exposeLocalSecrets = false
+        for source in [store, nil] as [SecretStore?] {
+            let runner = JobRunner(message: message(steps: [script("ok", "true")]), record: record,
+                                   paths: paths, config: cfg, http: HTTPClient(), log: log, secretStore: source)
+            let result = await runner.run()
+            XCTAssertEqual(result.result, "succeeded")
+        }
+    }
+
     func testEndToEndScriptJob() async throws {
         let (paths, record, cfg, log) = try makeEnv()
         let steps = [

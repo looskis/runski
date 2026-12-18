@@ -112,12 +112,16 @@ public final class RunnerStore: @unchecked Sendable {
         self.vault = vault
     }
 
-    public func list() -> [RunnerRecord] {
+    public func list() -> [RunnerRecord] { Self.list(paths: paths) }
+
+    public static func list(paths: Paths) -> [RunnerRecord] {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: paths.runnersDir.path) else { return [] }
-        return names.sorted().compactMap { load($0) }
+        return names.sorted().compactMap { load($0, paths: paths) }
     }
 
-    public func load(_ name: String) -> RunnerRecord? {
+    public func load(_ name: String) -> RunnerRecord? { Self.load(name, paths: paths) }
+
+    private static func load(_ name: String, paths: Paths) -> RunnerRecord? {
         let url = paths.runnerDir(name).appendingPathComponent("runner.json")
         guard let data = try? Data(contentsOf: url) else { return nil }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601

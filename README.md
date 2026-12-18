@@ -5,7 +5,9 @@ workflows beyond `runs-on`, no GitHub-hosted macOS minutes on the bill.
 
 ```
 brew install ... (coming)        # or: swift build -c release
-runski register --url https://github.com/acme/app --token AXXXXXXXXXXXX
+runski vault init
+gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token |
+  runski register --require-secure-enclave --url https://github.com/acme/app --token-stdin
 runski daemon install            # starts at login, restarts on crash
 ```
 
@@ -30,9 +32,10 @@ Actions UI is indistinguishable from a hosted run.
 Compared with the official runner it is:
 
 * **one 5 MB binary**, no .NET runtime; `run:` steps need nothing but a shell;
-* **Secure Enclave–backed**: the runner credential and any local secrets are
-  sealed with a key that never leaves the chip (`runski secrets set …`);
-* **a proper daemon**: launchd `KeepAlive`, restarts on crash, survives reboots,
+* **Secure Enclave–backed**: on supported Macs a hardware key protects
+  persistent credentials and local secrets. Use `--require-secure-enclave`
+  to reject a software vault;
+* **a proper daemon**: a per-user launchd agent that restarts on crash and starts at login,
   keeps the Mac awake during jobs, optionally goes offline while you are typing;
 * **fleet-friendly** with the `looskis/pick-runner` action that falls back to
   hosted runners when no Mac is online.
@@ -52,13 +55,15 @@ sudo cp .build/release/runski /usr/local/bin/
 
 ## Register
 
-Get a registration token from **Settings → Actions → Runners → New self-hosted
-runner** (repository, organization or enterprise), or let runski mint one from a
-PAT with `--pat`.
+For a persistent registration, pipe a short-lived GitHub registration
+token directly to Runski so the token stays out of process arguments.
+Choose exactly one of `--token-stdin`, `--token`, or `--pat`. The example
+uses an authenticated GitHub CLI with permission to register a runner.
 
 ```bash
-runski register --url https://github.com/acme/app --token AXXXX \
-  --labels xcode16,arm64 --slots 2
+gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token |
+  runski register --url https://github.com/acme/app --token-stdin --name my-mac \
+    --labels xcode16,arm64 --slots 2
 ```
 
 `--slots 2` registers `my-mac` and `my-mac-2` so two jobs can run at once.
@@ -72,15 +77,89 @@ runski status
 runski logs
 ```
 
-## Local secrets (never leave the Mac)
+## Local pipelines
+
+Use `runski pipeline` to schedule parallel tasks inside one job or on a
+local Mac. Define the commands and dependencies in a trusted YAML or JSON
+file. See [Local pipelines](docs/PIPELINES.md) for the format and report.
 
 ```bash
-echo -n "hunter2" | runski secrets set SIGNING_PASSWORD
+runski pipeline --file plan.yml --check
+runski pipeline --file plan.yml --output run-001
 ```
 
-Every job then sees `$SIGNING_PASSWORD` in its environment, masked in all logs.
-The value is sealed with the Secure Enclave and cannot be copied to another
-machine.
+## Headless jobs and vault access
+
+For a disposable GitHub.com repository job over SSH, use `run-once`. Pipe a
+short-lived repository registration token to stdin from a trusted coordinator.
+The runner keeps its identity in memory, uses a private temporary work directory
+and never opens the persistent vault or exposes local secrets.
+
+```bash
+gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token |
+  ssh studio '~/.local/bin/runski run-once --url https://github.com/acme/app --name studio-ci'
+```
+
+Wait for the runner to come online before dispatching the job. GitHub removes
+the ephemeral registration when the job finishes. If interrupted before
+dispatch, remove the offline registration on GitHub. Check the job conclusion
+on GitHub. A successful process exit indicates the result was reported.
+
+## Persistent hardware vault
+
+Use the account that will run the per-user LaunchAgent. Run the hardware
+check before obtaining a short-lived registration token.
+
+```bash
+runski vault init --wait-seconds 120
+runski vault check
+```
+
+`init` opens the existing hardware key or creates one in a fresh runner
+home. It tests a random seal and open, then starts a separate copy of
+Runski to reopen the saved key and repeat the check. By default it fails
+immediately. The optional wait retries only macOS access denial (-25308).
+No runner registration, saved passwords or GitHub connection are needed.
+Use the same `--home` or `RUNSKI_HOME` for every command.
+
+`check` requires the original hardware key and writes nothing. It tests
+the private-key operation without reading any runner or job secret.
+`status` only reports the saved backend. To require hardware at the point
+of use, add `--require-secure-enclave` to `register` and `secrets set`.
+Both refuse an existing software vault or missing hardware in strict mode.
+The existing software backend is still available on unsupported machines
+when strict mode is off. Its key is stored alongside the encrypted files.
+Never delete or replace an existing key to change backends. Provision a
+fresh home and register there.
+
+### When macOS reports -25308
+
+A Mac can advertise Secure Enclave support while the current session lacks
+access. Runski keeps CryptoKit's device-only protection after first unlock
+and never creates a software replacement when hardware creation is denied.
+For first use, sign in to macOS as the runner user and unlock that session.
+Run `vault init` there, then `vault check` in the actual execution context.
+If access is still denied over SSH, run the persistent agent in the user's
+signed-in session. The agent starts at login. It cannot promise operation
+before login after a restart. See [Apple's guidance on command-line
+tools](https://developer.apple.com/forums/thread/724013) and [CryptoKit's
+access-control default](https://developer.apple.com/documentation/cryptokit/secureenclave/p256/keyagreement/privatekey/init(compactrepresentable:accesscontrol:authenticationcontext:)).
+
+Persistent startup checks registered identities before polling GitHub.
+An unreadable credential blocks startup. With local secrets enabled, a
+job fails during setup if Runski cannot load them. No workflow step runs
+with a silently empty secret set. `run-once` remains independent of the
+vault.
+
+## Local secrets
+
+```bash
+runski secrets set --require-secure-enclave SIGNING_PASSWORD
+```
+
+Provide the value on standard input. Local secrets are exposed to job
+processes when enabled. Only use trusted workflows with those secrets.
+Use `runski config --no-local-secrets` to disable injection.
 
 ## Only when idle
 
