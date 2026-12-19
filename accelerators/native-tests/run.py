@@ -61,16 +61,34 @@ def identity(package, target):
     return "/".join([package["name"], "+".join(target["kind"]), target["name"]])
 
 
-def enabled(target, node, nodes):
+def dependency_gate(package, key, nodes, names):
+    # required-features uses the manifest key. Cargo's resolved edge instead
+    # names the dependency's library, which can differ from its package.
+    matches = set()
+    for dep in package["dependencies"]:
+        alias = dep.get("rename")
+        if (alias or dep["name"]) != key:
+            continue
+        for edge in nodes[package["id"]]["deps"]:
+            if names[edge["pkg"]] != dep["name"]:
+                continue
+            if alias and edge["name"] != alias.replace("-", "_"):
+                continue
+            matches.add(edge["pkg"])
+    require(len(matches) <= 1, f"Ambiguous required-features dependency {key} in {package['name']}")
+    # An optional dependency may be absent from the current host's graph.
+    return nodes[matches.pop()]["features"] if matches else ()
+
+
+def enabled(target, package, nodes, names):
     # Cargo may emit no artifacts at all for a package whose only binary
     # is gated. Check its independently resolved features, not the build log.
     for feature in target.get("required-features", []):
         dep, sep, name = feature.partition("/")
         if sep:
-            if not any(d["name"] == dep.replace("-", "_") and name in nodes[d["pkg"]]["features"]
-                       for d in node["deps"]):
+            if name not in dependency_gate(package, dep, nodes, names):
                 return False
-        elif feature not in node["features"]:
+        elif feature not in nodes[package["id"]]["features"]:
             return False
     return True
 
@@ -79,12 +97,12 @@ def discover(metadata, output):
     packages = {p["id"]: p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
     require(len(packages) == len(metadata["workspace_members"]), "Missing workspace package")
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    names = {p["id"]: p["name"] for p in metadata["packages"]}
     expected = set()
     for package in packages.values():
         check_harness(Path(package["manifest_path"]))
-        node = nodes[package["id"]]
         for target in package["targets"]:
-            if "custom-build" not in target["kind"] and enabled(target, node, nodes):
+            if "custom-build" not in target["kind"] and enabled(target, package, nodes, names):
                 expected.add(identity(package, target))
 
     binaries, paths, linked = {}, set(), []

@@ -94,6 +94,7 @@ class ParserTests(unittest.TestCase):
             metadata = {"workspace_members": ["normal", "gated"], "resolve": {"nodes": nodes},
                         "packages": [dict(id=n, name=n, manifest_path=str(path), targets=[target])
                                      for n, target in (("normal", lib), ("gated", binary))]}
+            metadata["packages"][1]["dependencies"] = [{"name": "normal", "rename": "alias"}]
             artifact = {"reason": "compiler-artifact", "profile": {"test": True}, "target": lib,
                         "package_id": "normal", "executable": sys.executable}
             output = json.dumps(artifact) + '\n{"reason":"build-finished","success":true}'
@@ -103,6 +104,24 @@ class ParserTests(unittest.TestCase):
                 run.discover(metadata, output)
             nodes[0]["features"] = []
             self.assertEqual(list(run.discover(metadata, output)[0]), ["normal/lib/normal"])
+
+    def test_dependency_feature_uses_manifest_name_and_rejects_ambiguous_versions(self):
+        package = {"name": "app", "id": "app", "dependencies": [{"name": "dep-name"}]}
+        target = {"required-features": ["dep-name/special"]}
+        nodes = {"app": {"deps": [{"name": "custom_lib", "pkg": "v1"}]},
+                 "v1": {"features": ["special"]}, "v2": {"features": []}}
+        names = {"v1": "dep-name", "v2": "dep-name"}
+        self.assertTrue(run.enabled(target, package, nodes, names))
+        nodes["app"]["deps"].append({"name": "other_version", "pkg": "v2"})
+        with self.assertRaisesRegex(ValueError, "Ambiguous required-features dependency dep-name"):
+            run.enabled(target, package, nodes, names)
+        package["dependencies"] = [{"name": "dep-name", "rename": "other-version"}]
+        target["required-features"] = ["other-version/special"]
+        self.assertFalse(run.enabled(target, package, nodes, names))
+        nodes["v2"]["features"] = ["special"]
+        self.assertTrue(run.enabled(target, package, nodes, names))
+        nodes["app"]["deps"].clear()
+        self.assertFalse(run.enabled(target, package, nodes, names))
 
     def test_cancellation_and_order(self):
         opts = argparse.Namespace(cargo=[], first=["later"], jobs=2, inventory_only=False, alongside=None)
@@ -202,6 +221,41 @@ required-features = ["extra"]
         self.assertNotIn(case, disabled["inventory"]["selected"])
         explicit = self.launch("explicit", "--", "--no-default-features", "--features", "tool/enable")
         self.assertIn(case, explicit["inventory"]["passed"])
+
+    def test_custom_library_name_cannot_hide_a_missing_binary(self):
+        (self.cwd / "Cargo.toml").write_text('[workspace]\nmembers=["app", "tool"]\nresolver="2"\n')
+        with self.manifest.open("a") as f:
+            f.write('[lib]\nname="custom_library"\n')
+        (self.app / "src/lib.rs").write_text("")
+        tool = self.cwd / "tool"
+        tool.mkdir()
+        (tool / "Cargo.toml").write_text("""
+[package]
+name = "tool"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+tiny = { path = "../app" }
+[[bin]]
+name = "tool"
+path = "main.rs"
+required-features = ["tiny/extra"]
+""")
+        (tool / "main.rs").write_text("fn main() {}")
+
+        def cargo(*args):
+            return subprocess.check_output(["cargo", *args], cwd=self.cwd, env=self.env, text=True)
+
+        cargo("generate-lockfile", "--offline")
+        flags = ["--features", "tiny/extra"]
+        metadata = json.loads(cargo("metadata", "--format-version", "1", "--locked", *flags))
+        output = cargo("test", "--locked", "--workspace", "--all-targets", "--no-run",
+                       "--message-format=json-render-diagnostics", *flags)
+        self.assertIn("tool/bin/tool", run.discover(metadata, output)[0])
+        incomplete = "\n".join(line for line in output.splitlines()
+                               if json.loads(line).get("target", {}).get("name") != "tool")
+        with self.assertRaisesRegex(ValueError, "tool/bin/tool"):
+            run.discover(metadata, incomplete)
 
     def test_alongside_status_and_failure(self):
         script = self.cwd / "side check"
