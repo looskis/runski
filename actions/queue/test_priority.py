@@ -1,0 +1,137 @@
+"""Offline coverage of Studio-first ordering, capacity and deadlines."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import priority as p
+from test_plan import KEY, NOW, report
+from test_admit import TASKS, PAIR
+
+
+class Priority(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(patch.stopall)
+        self.env = dict(QUEUE_LIMIT="600", QUEUE_SERIAL="true", QUEUE_PASS="1",
+                        GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", QUEUE_KEY=KEY,
+                        GITHUB_REPOSITORY="example/project", RUNNER_TEMP=tmp.name,
+                        QUEUE_PLAN='{"build":{"pool":"big","studio":40,"hosted":45}}')
+        self.clock = patch.object(p.time, "time", return_value=NOW).start()
+        self.sleep = patch.object(p.time, "sleep", side_effect=self.advance).start()
+        self.order = patch.object(p.order, "position", return_value=(NOW, 0)).start()
+        self.claims = patch.object(p.reservations, "reservations", return_value=[]).start()
+
+    def advance(self, seconds):
+        self.clock.return_value += seconds
+
+    def allocate(self, slots, **kw):
+        return p.allocate(dict(self.env, QUEUE_FORECAST=report({"big": slots}, self.clock.return_value), **kw))
+
+    def test_transient_inventory_read_recovers_before_assignment(self):
+        self.order.side_effect = [ValueError("temporarily inconsistent"), (NOW, 0)]
+        self.assertIn("receipt", self.allocate([0]))
+        self.assertEqual(self.order.call_count, 2)
+        self.sleep.assert_called_once_with(2)
+
+    def test_permanent_inventory_error_never_proposes(self):
+        self.order.side_effect = ValueError("invalid report")
+        with self.assertRaises(ValueError):
+            self.allocate([0])
+        self.assertEqual(self.order.call_count, 3)
+        self.claims.assert_not_called()
+
+    def test_older_run_cannot_create_a_new_deadline(self):
+        delay = self.allocate([90])["retry"]
+        self.clock.return_value += 120
+        self.order.return_value = (NOW + 120, 0)
+        with self.assertRaises(ValueError):
+            self.allocate([0], QUEUE_PASS="2", QUEUE_TICKET=delay)
+
+    def test_busy_earlier_run_gets_no_late_recheck(self):
+        self.order.return_value = (NOW - 601, 99)
+        self.assertEqual(self.allocate([0]), {})
+        self.assertEqual(self.allocate([0], QUEUE_LIMIT="0"), {})
+        self.sleep.assert_not_called()
+
+    def test_priority_even_if_hosted_is_faster(self):
+        waiting = self.allocate([120])
+        self.assertIn("retry", waiting)
+        self.assertNotIn("candidate", waiting)
+        self.sleep.assert_not_called()
+        ticket = waiting["retry"]
+        self.assertEqual(p.pause({"QUEUE_TICKET": ticket}), {"ready":"true"})
+        new = self.allocate([0], QUEUE_PASS="2", QUEUE_TICKET=ticket)
+        self.assertEqual(json.loads(new["candidate"]), {"build":True})
+
+    def test_no_bypass_of_older_runs(self):
+        self.order.return_value = (NOW, 99)
+        response = self.allocate([0,0,0])
+        self.claims.assert_not_called()
+        ticket = response["retry"]
+        self.assertEqual(p.ticket(ticket)[3], 99)
+        with patch.object(p.order, "running", side_effect=[True, False]):
+            p.pause(dict(self.env, QUEUE_TICKET=ticket))
+        self.assertEqual(self.clock.return_value, NOW+15)
+        self.order.return_value = (NOW, 0)
+        stale = dict(self.env, QUEUE_TICKET=ticket, QUEUE_PASS="2", QUEUE_FORECAST=report({"big":[0]}))
+        self.assertIn("retry", p.allocate(stale))
+
+    def test_expiry_is_absolute_and_zero_only_disables_wait(self):
+        self.assertIn("receipt",self.allocate([0], QUEUE_LIMIT="0"))
+        self.assertEqual(self.allocate([1], QUEUE_LIMIT="0"), {})
+        self.order.return_value = (NOW-590, 123)
+        self.assertEqual(self.allocate([0]), {})
+        self.order.return_value = (NOW-601, 0)
+        self.assertEqual(self.allocate([0]), {})
+        self.assertEqual(self.allocate([45]), {})
+        self.sleep.assert_not_called()
+
+    def test_wait_does_not_reset_or_outlive_budget(self):
+        ticket = ""
+        for step in range(1, p.PASSES+1):
+            response = self.allocate([86400], QUEUE_PASS=str(step), QUEUE_TICKET=ticket)
+            if not response:
+                break
+            ticket=response["retry"]
+            wake, deadline, _, _ = p.ticket(ticket)
+            self.assertEqual(deadline, NOW+600)
+            self.assertLessEqual(wake,deadline)
+            p.pause(dict(self.env, QUEUE_TICKET=ticket))
+        self.assertEqual(response, {})
+        self.assertLessEqual(self.clock.return_value, NOW+600)
+        self.assertGreater(self.clock.return_value, NOW+540)
+
+    def test_same_snapshot_claims_and_partial_capacity(self):
+        self.claims.return_value=[dict(counts={"big":1})]
+        self.assertIn("retry",self.allocate([0]))
+        self.assertIn("receipt",self.allocate([0,0]))
+        for n, required in [(3,3),(2,2),(1,2)]:
+            slots = [0]*n+[60]*(3-n)
+            routes,counts,delay=p.spread(TASKS,{"big":slots,"checks":[0]},PAIR)
+            self.assertEqual(delay,60 if n==1 else 0)
+            self.assertEqual(routes["shared"],n<3)
+            self.assertEqual(counts["big"],required)
+        routes,counts,delay=p.spread(dict(TASKS,lint=(None,190,610)),{"big":[0,0],"checks":[0]})
+        self.assertFalse(routes["lint"])
+        self.assertEqual(counts["big"],2)
+        self.assertEqual(delay,0)
+
+    def test_reject_bad_ticket_invalid_limits_and_offline_forecast(self):
+        for raw in ["-1","601","inf","0.1"]:
+            with self.assertRaises(ValueError):
+                self.allocate([0],QUEUE_LIMIT=raw)
+        for raw in ["{}","[1]","[123,0,456,7]",json.dumps([NOW+700,NOW+700,NOW,0])]:
+            with self.assertRaises(ValueError):
+                p.pause(dict(self.env,QUEUE_TICKET=raw))
+        with self.assertRaises(ValueError):
+            p.allocate(dict(self.env,QUEUE_FORECAST=report({"big":[0]},NOW-76)))
+        self.sleep.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

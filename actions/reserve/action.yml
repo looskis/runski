@@ -19,6 +19,18 @@ inputs:
   after:
     description: Previous timestamp requiring a newer forecast. No second wait.
     default: ''
+  priority:
+    description: Request the entire compatible plan before assigning workers.
+    default: 'false'
+  serial:
+    description: Respect all older live runs of the same caller workflow.
+    default: 'false'
+  pass:
+    description: Priority attempt number, from 1 to 6.
+    default: '1'
+  ticket:
+    description: Timing information from the last attempt.
+    default: ''
 outputs:
   routes:
     description: Confirmed assignments only, empty on any error.
@@ -38,8 +50,17 @@ runs:
         QUEUE_FORECAST: ${{ inputs.forecast }}
         QUEUE_LIMIT: ${{ inputs.max-wait }}
         QUEUE_AFTER: ${{ inputs.after }}
+        QUEUE_PRIORITY: ${{ inputs.priority }}
+        QUEUE_SERIAL: ${{ inputs.serial }}
+        QUEUE_PASS: ${{ inputs.pass }}
+        QUEUE_TICKET: ${{ inputs.ticket }}
         QUEUE_TOKEN: ${{ github.token }}
-      run: python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py"
+      run: |
+        case "$QUEUE_PRIORITY" in
+          true) python3 -I -B "$GITHUB_ACTION_PATH/../queue/priority.py" ;;
+          false) python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py" ;;
+          *) exit 2 ;;
+        esac
     - id: claim
       if: steps.plan.outputs.receipt != ''
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

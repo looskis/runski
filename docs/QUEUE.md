@@ -98,6 +98,65 @@ the sleep budget. The original `route.yml` works without reservations.
 Short tasks can use equal duration
 estimates to prefer idle slots without waiting.
 
+## Studio-first queue
+
+Use [studio-first.yml](../.github/workflows/studio-first.yml) to prefer
+a complete allocation on the Studio even when GitHub has idle hosted
+runners. It uses the same signed forecasts, input pins, short reservations
+and optional job sharing as the reservation workflow. The existing
+`reserve.yml` policy remains available for duration-based routing.
+
+In the example above, change the reusable workflow and set these inputs.
+Pin the reusable workflow to a reviewed commit. Configure the caller to
+use its original runners when the route is missing.
+
+```yaml
+uses: looskis/runski/.github/workflows/studio-first.yml@REVIEWED_SHA
+with:
+  group: builds
+  serial: true
+  max-wait: ${{ vars.RUNSKI_MAX_WAIT_SECONDS || '600' }}
+  plan: '{"test":{"pool":"build","studio":320,"hosted":700}}'
+```
+
+- **Ordering.** With `serial: true`, later attempts wait behind earlier
+  active runs of the same caller workflow in the same repository. The
+  selector orders by creation time and run ID. Explicit reruns use the
+  attempt start time when available. The whole earlier workflow counts,
+  including its final checks. Use this on the main compute workflow.
+  Different workflows and different repositories can run concurrently.
+  New commits on one PR can still cancel superseded work when configured
+  by the caller. Keep those cancellation groups separate from the short
+  admission lock.
+- **Independent jobs.** Leave `serial` off for other workflows. They
+  prefer their own idle pools and wait for capacity independently. Name
+  the same admission group in workflows sharing any worker pool.
+- **Worker allocation.** The planner requires idle slots for every
+  compatible job in the plan. A reviewed pair can run together on one
+  guest when necessary. A changed input pin continues to select the
+  original runner for that job. A count of zero seconds in a valid
+  report is the only positive evidence of an idle slot.
+- **Wait budget.** The default is 600 seconds from the start of the run.
+  Set a decimal value from 0 through 600 in the caller's repository
+  variable. Zero disables waiting and tries the current allocation once.
+  The selector makes at most six attempts, each with a new environment
+  report. A wait job releases the admission lock, polls a predecessor
+  every 15 seconds and can wake early. Its only token permission is
+  Actions read. Waiting uses GitHub-hosted minutes. Neither GitHub's
+  dispatch overhead nor the time a job spends queued after assignment
+  is under the selector's control.
+- **Fallback.** A stale or invalid report, an unsupported configuration,
+  or an API error that persists after retries sends work to the caller's
+  original runners. Capacity forecasts are never used as promises that
+  a guest will come online. At the wait limit, work can proceed on
+  hosted runners even if another Studio run is still active.
+
+The operator does not need a second coordinator or new credentials.
+Existing signed forecast publishers work unchanged. The scheduler never
+changes CPU affinity or allocates dedicated physical cores. Worker vCPU
+limits describe how much of the host a guest can use. Independent guests,
+the host operating system and other workloads still share the CPU.
+
 ## Coordinate competing workflows
 
 Use [reserve.yml](../.github/workflows/reserve.yml) when multiple pull

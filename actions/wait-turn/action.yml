@@ -1,0 +1,19 @@
+name: Wait for an earlier CI run
+description: Wait outside the reservation lock before requesting a fresh, signed capacity report.
+inputs:
+  ticket:
+    description: Timing information produced by the previous admission attempt.
+    required: true
+outputs:
+  ready:
+    description: Whether to request a new capacity report.
+    value: ${{ steps.wait.outputs.ready }}
+runs:
+  using: composite
+  steps:
+    - id: wait
+      shell: bash
+      env:
+        QUEUE_TICKET: ${{ inputs.ticket }}
+        QUEUE_TOKEN: ${{ github.token }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/../queue/priority.py" pause
