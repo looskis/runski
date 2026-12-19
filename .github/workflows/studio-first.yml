@@ -1,0 +1,123 @@
+name: Prefer Studio workers
+# Each attempt starts a fresh environment job to refresh the signed
+# availability report. A single deadline applies to all six attempts.
+on:
+  workflow_call:
+    inputs:
+      group:
+        type: string
+        required: true
+      plan:
+        type: string
+        required: true
+      share:
+        type: string
+        default: ''
+      serial:
+        type: boolean
+        default: false
+      max-wait:
+        type: string
+        default: '600'
+    secrets:
+      discovery-key:
+        required: false
+    outputs:
+      routes:
+        description: Verified self-hosted decisions or empty for hosted fallback.
+        value: >-
+          ${{ jobs.initial.outputs.routes || jobs.retry1.outputs.routes ||
+              jobs.retry2.outputs.routes || jobs.retry3.outputs.routes ||
+              jobs.retry4.outputs.routes || jobs.retry5.outputs.routes || '{}' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  initial:
+    uses: ./.github/workflows/studio-turn.yml
+    with:
+      group: ${{ inputs.group }}
+      plan: ${{ inputs.plan }}
+      share: ${{ inputs.share }}
+      serial: ${{ inputs.serial }}
+      max-wait: ${{ inputs.max-wait }}
+      attempt: 1
+    secrets:
+      discovery-key: ${{ secrets.discovery-key }}
+
+  retry1:
+    needs: initial
+    if: needs.initial.outputs.retry != ''
+    uses: ./.github/workflows/studio-turn.yml
+    with:
+      group: ${{ inputs.group }}
+      plan: ${{ inputs.plan }}
+      share: ${{ inputs.share }}
+      serial: ${{ inputs.serial }}
+      max-wait: ${{ inputs.max-wait }}
+      attempt: 2
+      ticket: ${{ needs.initial.outputs.retry }}
+    secrets:
+      discovery-key: ${{ secrets.discovery-key }}
+
+  retry2:
+    needs: retry1
+    if: needs.retry1.outputs.retry != ''
+    uses: ./.github/workflows/studio-turn.yml
+    with:
+      group: ${{ inputs.group }}
+      plan: ${{ inputs.plan }}
+      share: ${{ inputs.share }}
+      serial: ${{ inputs.serial }}
+      max-wait: ${{ inputs.max-wait }}
+      attempt: 3
+      ticket: ${{ needs.retry1.outputs.retry }}
+    secrets:
+      discovery-key: ${{ secrets.discovery-key }}
+
+  retry3:
+    needs: retry2
+    if: needs.retry2.outputs.retry != ''
+    uses: ./.github/workflows/studio-turn.yml
+    with:
+      group: ${{ inputs.group }}
+      plan: ${{ inputs.plan }}
+      share: ${{ inputs.share }}
+      serial: ${{ inputs.serial }}
+      max-wait: ${{ inputs.max-wait }}
+      attempt: 4
+      ticket: ${{ needs.retry2.outputs.retry }}
+    secrets:
+      discovery-key: ${{ secrets.discovery-key }}
+
+  retry4:
+    needs: retry3
+    if: needs.retry3.outputs.retry != ''
+    uses: ./.github/workflows/studio-turn.yml
+    with:
+      group: ${{ inputs.group }}
+      plan: ${{ inputs.plan }}
+      share: ${{ inputs.share }}
+      serial: ${{ inputs.serial }}
+      max-wait: ${{ inputs.max-wait }}
+      attempt: 5
+      ticket: ${{ needs.retry3.outputs.retry }}
+    secrets:
+      discovery-key: ${{ secrets.discovery-key }}
+
+  retry5:
+    needs: retry4
+    if: needs.retry4.outputs.retry != ''
+    uses: ./.github/workflows/studio-turn.yml
+    with:
+      group: ${{ inputs.group }}
+      plan: ${{ inputs.plan }}
+      share: ${{ inputs.share }}
+      serial: ${{ inputs.serial }}
+      max-wait: ${{ inputs.max-wait }}
+      attempt: 6
+      ticket: ${{ needs.retry4.outputs.retry }}
+    secrets:
+      discovery-key: ${{ secrets.discovery-key }}

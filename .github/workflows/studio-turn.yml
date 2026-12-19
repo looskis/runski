@@ -1,0 +1,89 @@
+name: Check for ready CI workers
+on:
+  workflow_call:
+    inputs:
+      group:
+        type: string
+        required: true
+      plan:
+        type: string
+        required: true
+      share:
+        type: string
+        default: ''
+      serial:
+        type: boolean
+        default: false
+      max-wait:
+        type: string
+        default: '600'
+      ticket:
+        type: string
+        default: ''
+      attempt:
+        type: number
+        required: true
+    secrets:
+      discovery-key:
+        required: false
+    outputs:
+      routes:
+        description: Verified self-hosted decisions or empty for hosted fallback.
+        value: ${{ jobs.select.outputs.routes }}
+      retry:
+        description: Absolute schedule for another admission pass.
+        value: ${{ jobs.select.outputs.retry }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pause:
+    if: inputs.ticket != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    timeout-minutes: 12
+    continue-on-error: true
+    outputs:
+      ready: ${{ steps.wait.outputs.ready }}
+    steps:
+      - id: wait
+        uses: looskis/runski/actions/wait-turn@3569d7799068ad41588771fd53d5fc1003e68a6d
+        with:
+          ticket: ${{ inputs.ticket }}
+
+  select:
+    needs: pause
+    if: >-
+      !cancelled() && (inputs.ticket == '' || needs.pause.outputs.ready == 'true') &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    # Never hold this lock while sleeping or executing a build.
+    concurrency:
+      group: runski-admission-${{ inputs.group }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    environment:
+      name: runski-routing
+      deployment: false
+    outputs:
+      routes: ${{ steps.admission.outputs.routes }}
+      retry: ${{ steps.admission.outputs.retry }}
+    steps:
+      - id: admission
+        uses: looskis/runski/actions/reserve@3569d7799068ad41588771fd53d5fc1003e68a6d
+        with:
+          plan: ${{ inputs.plan }}
+          share: ${{ inputs.share }}
+          priority: 'true'
+          serial: ${{ inputs.serial }}
+          max-wait: ${{ inputs.max-wait }}
+          pass: ${{ inputs.attempt }}
+          ticket: ${{ inputs.ticket }}
+          discovery-key: ${{ secrets.discovery-key }}
+          forecast: ${{ vars.RUNSKI_FORECAST || '{}' }}
