@@ -123,7 +123,10 @@ with:
   active runs of the same caller workflow in the same repository. The
   selector orders by creation time and run ID. Explicit reruns use the
   attempt start time when available. The whole earlier workflow counts,
-  including its final checks. Use this on the main compute workflow.
+  including its final checks. A queued record inactive for at least an
+  hour is ignored only after a fresh lookup confirms the same stale
+  attempt with zero jobs. No run is cancelled or deleted. Use this on
+  the main compute workflow.
   Different workflows and different repositories can run concurrently.
   New commits on one PR can still cancel superseded work when configured
   by the caller. Keep those cancellation groups separate from the short

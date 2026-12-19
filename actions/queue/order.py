@@ -3,6 +3,7 @@ from datetime import datetime
 from http.client import HTTPException
 import json
 import re
+import time
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -118,6 +119,33 @@ def _list(repo, token, workflow, status):
     raise ValueError("Workflow queue exceeds scan limit")
 
 
+def _abandoned(row, repo, token, now):
+    """An old queue entry with no jobs can survive long after the PR was closed."""
+    def stale(record):
+        return (record.get("status") == "queued" and "updated_at" in record
+                and now - max(_started(record), _at(record["updated_at"])) >= 3600)
+
+    if not stale(row):
+        return False
+    run = _id(row["id"])
+    current = _read(repo, token, f"runs/{run}")
+    require(_id(current.get("id")) == run and current.get("workflow_id") == row["workflow_id"])
+    if current.get("status") == "completed":
+        return True
+    require(_eligible(current, repo))
+    if not stale(current) or current["run_attempt"] != row["run_attempt"]:
+        return False
+    attempt = _id(current["run_attempt"])
+    jobs = _read(repo, token, f"runs/{run}/attempts/{attempt}/jobs?per_page=1")
+    total = jobs.get("total_count")
+    require(type(total) is int and total >= 0 and isinstance(jobs.get("jobs"), list)
+            and len(jobs["jobs"]) == min(1, total))
+    if total == 0:
+        print(f"::notice::Ignoring stale queued attempt {run}/{attempt} with no jobs.")
+        return True
+    return False
+
+
 def position(env, now):
     """Return this attempt's starting epoch and the oldest eligible predecessor ID, or zero."""
     repo, token = _context(env)
@@ -135,7 +163,7 @@ def position(env, now):
     first = (start, run)
     for status in ACTIVE:
         for other, row in _list(repo, token, workflow, status):
-            if other != run and _eligible(row, repo):
+            if other != run and _eligible(row, repo) and not _abandoned(row, repo, token, now):
                 first = min(first, (_started(row), other))
     return start, first[1] if first[1] != run else 0
 
@@ -145,4 +173,4 @@ def running(env, run_id):
     repo, token = _context(env)
     row = _read(repo, token, f"runs/{_id(run_id)}")
     require(_id(row.get("id")) == run_id)
-    return bool(_eligible(row, repo))
+    return bool(_eligible(row, repo) and not _abandoned(row, repo, token, int(time.time())))

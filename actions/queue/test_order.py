@@ -92,6 +92,30 @@ class Order(unittest.TestCase):
                 self.read.side_effect = [run(), *bad]
                 order.position(ENV, NOW)
 
+    def test_old_queued_record_requires_a_fresh_empty_attempt(self):
+        old = run(9, 7200, status="queued", updated_at=stamp(7200))
+        self.read.side_effect = [run(), page(), page(), page(), page(old), old,
+                                 dict(total_count=0, jobs=[]), page(run(3, 200))]
+        self.assertEqual(order.position(ENV, NOW), (NOW-60, 3))
+        self.assertEqual(self.read.call_args_list[-2].args[2], "runs/9/attempts/1/jobs?per_page=1")
+        self.read.side_effect = [old, dict(total_count=1, jobs=[{"id": 1}])]
+        self.assertFalse(order._abandoned(old, ENV["GITHUB_REPOSITORY"], "stub", NOW))
+        for bad in (dict(total_count=False, jobs=[]), dict(total_count=0, jobs=[{}]), {}):
+            self.read.side_effect = [old, bad]
+            with self.assertRaises(ValueError):
+                order._abandoned(old, ENV["GITHUB_REPOSITORY"], "stub", NOW)
+
+    def test_never_ignore_active_recent_or_changed_attempts(self):
+        old = run(9, 7200, status="queued", updated_at=stamp(7200))
+        for item in (dict(old, status="in_progress"), dict(old, updated_at=stamp(50)),
+                     dict(old, run_attempt=2, run_started_at=stamp(10))):
+            self.assertFalse(order._abandoned(item, ENV["GITHUB_REPOSITORY"], "stub", NOW))
+            self.read.side_effect = [item]
+            self.assertFalse(order._abandoned(old, ENV["GITHUB_REPOSITORY"], "stub", NOW))
+        with patch.object(order.time, "time", return_value=NOW):
+            self.read.side_effect = [old, old, dict(total_count=0, jobs=[])]
+            self.assertFalse(order.running(ENV, 9))
+
     def test_poll_exact_predecessor(self):
         self.read.side_effect = [run(5, status="queued"), run(5, status="completed", conclusion="cancelled"), run(3)]
         self.assertTrue(order.running(ENV, 5))
