@@ -1,6 +1,6 @@
 # Parallel test shards
 
-Use this composite action inside one disposable Runski Linux job. The build runs once in the checkout while Docker prepares the test image and optional PostgreSQL instances. A slice starts when its service is ready and the build has succeeded. One failing test slice leaves its siblings running. The action waits for every slice and reports a failure if any slice fails.
+Use this composite action inside one disposable Runski Linux job. The build runs once in the checkout while Docker prepares the test image and optional PostgreSQL instances. A slice starts when its service is ready and both the build and any input preparation have succeeded. One failing test slice leaves its siblings running. The action waits for every slice and reports a failure if any slice fails.
 
 Run only reviewed plans on trusted revisions. All commands run with Bash `-euo pipefail`, and the job user has Docker access inside the guest. Keep registration credentials and discovery tokens out of this step. Use `persist-credentials: false` for checkout. Pin the action and images to reviewed revisions in production.
 
@@ -30,11 +30,25 @@ python3 -I -B /path/to/accelerators/shards/run.py --plan plan.json --output "$RU
 ## Plan
 
 - `build` must populate the existing `$RUNSKI_BUNDLE` directory. Place any helper executables there and preserve their executable bits. Complete all bundle writes before returning.
+- Optional `prepare` runs once alongside the build in a fresh copy of the tracked sources. Populate the empty `$RUNSKI_PREPARED` directory and finish all writes before returning. A failure or an empty output blocks every slice. Omit this key to skip the source copy and extra mount.
 - Optional `verify` runs once in the original checkout after a successful build, alongside the slices. Use it for independent checks such as Rust doctests that need the build tree. Runski unsets `RUNSKI_BUNDLE` for this command. Leave the bundle untouched. The action waits for verification and all slices even if one fails.
 - `test` runs once per slice, with the bundle mounted read-only. Use the variable named by `partitionEnv` in the command or in the called test script. Runski passes every `slice:i/N` exactly once, starting at 1. The test script is responsible for honoring the partition and preserving the suite's checks and filters.
 - `shards` ranges from 1 to 64. Set `workers.min` and `workers.max` per slice. The total `workers.budget` must fit those bounds. These three worker settings accept positive integers up to 4096. Each slice starts at the minimum. Each extra slot goes to the uncapped slice with the largest weight divided by its current slots. Ties go to the lower slice number. Optional `weights` are positive integers in slice order, for example previous test durations. Omitting them gives equal weight. The example assigns 4, 3 and 2 to `NEXTEST_TEST_THREADS`. This controls test concurrency. CPU affinity stays unchanged.
 - Omit `postgres` for tests without a database. Each service uses an official PostgreSQL-compatible image, a random password, its own 4 GiB tmpfs and a loopback listener inside that slice's network namespace. The service exposes no host port. Read the connection string from the variable named by `urlEnv`. Never use a persistent data directory here. Durability settings are disabled for disposable fixtures. Startup requires a successful authenticated TCP query.
-- Set `output` to a new directory to save `report.json`. The report includes build status, each slice's worker count, status, and timings in seconds from launch. When configured, `verify` reports its exit status and timings or a skipped reason if the build failed. The command returns the first failure in order of build, verification, then slice number. Infrastructure and cleanup errors also fail the action.
+- Set `output` to a new directory to save `report.json`. The report includes build status, each slice's worker count, status, and timings in seconds from launch. When configured, `prepare` and `verify` report their exit status and timings. Verification runs independently of preparation and reports a skipped reason if the build failed. The command returns the first failure in order of build, preparation, verification, then slice number. Infrastructure and cleanup errors also fail the action.
+
+### Preparing shared inputs
+
+For example, use these fields in a plan to populate an npm cache while compiling and give each slice its own writable copy. Each slice still installs dependencies from the lockfile.
+
+```json
+{
+  "prepare": "npm ci --ignore-scripts --cache \"$RUNSKI_PREPARED\"",
+  "test": "cp -R \"$RUNSKI_PREPARED/.\" \"$npm_config_cache/\"; npm ci --ignore-scripts --prefer-offline; npm test"
+}
+```
+
+Preparation runs as the job user with a private `HOME` and `TMPDIR`. It inherits only `PATH` from the workflow environment. Use trusted commands and keep credentials out of the output. Each test container receives `RUNSKI_PREPARED=/runski/prepared` with the directory mounted read-only. The build and verification commands have no `RUNSKI_PREPARED` variable. Prepared files last only for the current job.
 
 ## Adaptive nextest schedules
 

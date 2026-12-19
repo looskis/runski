@@ -53,14 +53,14 @@ def allocate(n, pool):
 
 def validate(plan):
     fields(plan, ("build", "test", "testImage", "shards", "partitionEnv", "workers"),
-           ("postgres", "guestTools", "nextestArchive", "verify"))
+           ("postgres", "guestTools", "nextestArchive", "prepare", "verify"))
     if "nextestArchive" in plan:
         name = plan["nextestArchive"]
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*[.]tar[.]zst", name):
             raise ValueError("Expected a nextest .tar.zst filename within the archive directory")
     if type(plan.get("guestTools", True)) is not bool:
         raise ValueError("guestTools must be a boolean")
-    for key in ("build", "test", "verify"):
+    for key in ("build", "test", "prepare", "verify"):
         if key not in plan:
             continue
         command = plan[key]
@@ -79,7 +79,7 @@ def validate(plan):
         if not isinstance(image, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]+", image):
             raise ValueError("Expected Docker image reference")
     reserved = {"HOME", "PATH", "USER", "SHELL", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME",
-                "NEXTEST_TEST_THREADS", "RUNSKI_BUNDLE", "BASH_ENV", "ENV", "LD_PRELOAD",
+                "NEXTEST_TEST_THREADS", "RUNSKI_BUNDLE", "RUNSKI_PREPARED", "BASH_ENV", "ENV", "LD_PRELOAD",
                 "RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "CARGO_NET_OFFLINE"}
     for name in names:
         if not isinstance(name, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or name in reserved:
@@ -120,10 +120,10 @@ class Runner:
         except ProcessLookupError:
             pass
 
-    def command(self, label, args, env=None, password="", quiet=False):
+    def command(self, label, args, env=None, password="", quiet=False, cwd=None):
         if self.cancelled:
             return self.cancelled
-        with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, start_new_session=True) as proc:
             self.active.add(proc)
             try:
@@ -147,11 +147,35 @@ class Runner:
             if self.command("image", ["docker", "pull", image]):
                 raise RuntimeError(f"Failed to pull {image}")
 
+    def prepare_inputs(self):
+        """Populate a job-local seed from the same tracked files as the slices."""
+        start = self.elapsed()
+        source, home, output = (self.work / name for name in ("prepare-src", "prepare-home", "prepared"))
+        try:
+            for directory in (source, home, output):
+                directory.mkdir(mode=0o700)
+            # No job tokens, user configuration, or build variables in the preparation environment.
+            env = dict(PATH=os.environ.get("PATH", os.defpath), HOME=str(home), TMPDIR=str(home),
+                       RUNSKI_PREPARED=str(output))
+            status = self.command("prepare", ["tar", "--no-same-owner", "-xf", str(self.work / "sources.tar")],
+                                  env=env, cwd=source)
+            if not status:
+                status = self.command("prepare", ["bash", "-euo", "pipefail", "-c", self.plan["prepare"]],
+                                      env=env, cwd=source)
+            if not status and (output.is_symlink() or not output.is_dir() or not any(output.iterdir())):
+                print("[prepare] Expected a nonempty output directory", file=sys.stderr)
+                status = 1
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[prepare] {exc}", file=sys.stderr)
+            status = 1
+        return {"exit": status, "start_s": start, "end_s": self.elapsed()}
+
     def build(self):
         bundle = self.work / "bundle"
         bundle.mkdir()
-        status = self.command("build", ["bash", "-euo", "pipefail", "-c", self.plan["build"]],
-                              env=dict(os.environ, RUNSKI_BUNDLE=str(bundle)))
+        env = dict(os.environ, RUNSKI_BUNDLE=str(bundle))
+        env.pop("RUNSKI_PREPARED", None)
+        status = self.command("build", ["bash", "-euo", "pipefail", "-c", self.plan["build"]], env=env)
         if status == 0 and not any(bundle.iterdir()):
             print("[build] No archive output", file=sys.stderr)
             status = 1
@@ -171,6 +195,7 @@ class Runner:
             return {"exit": 1, "skipped": "archive failed"}
         env = os.environ.copy()
         env.pop("RUNSKI_BUNDLE", None)
+        env.pop("RUNSKI_PREPARED", None)
         start = self.elapsed()
         try:
             status = self.command("verify", ["bash", "-euo", "pipefail", "-c", self.plan["verify"]],
@@ -228,6 +253,9 @@ exit 1"""
             args += ["--network", f"container:{service}"]
         mounts = [(self.work / "sources.tar", "/runski/sources.tar"),
                   (self.work / "bundle", "/runski/bundle"), (self.work / "passwd", "/etc/passwd")]
+        if "prepare" in self.plan:
+            variables["RUNSKI_PREPARED"] = "/runski/prepared"
+            mounts.append((self.work / "prepared", variables["RUNSKI_PREPARED"]))
         if self.plan.get("guestTools", True):
             # Match the Linux guest's linker, shared libraries and tools. Never
             # expose the runner installation, Docker socket or Cargo credentials.
@@ -258,7 +286,7 @@ tar --no-same-owner -xf /runski/sources.tar
         return args + ["--entrypoint", "/bin/bash", self.plan["testImage"], "-euo", "pipefail",
                        "-c", setup + self.plan["test"]]
 
-    def shard(self, index, threads, build, images):
+    def shard(self, index, threads, build, images, prepared):
         slice_id = f"slice:{index}/{self.plan['shards']}"
         row = dict(partition=slice_id, workers=threads, exit=1)
         prefix = f"{self.prefix}-{index}"
@@ -277,6 +305,9 @@ tar --no-same-owner -xf /runski/sources.tar
                 images[self.plan["testImage"]].result()
                 if build.result()["exit"]:
                     row["skipped"] = "archive failed"
+                    return row
+                if prepared and prepared.result()["exit"]:
+                    row["skipped"] = "preparation failed"
                     return row
                 # The archive build resolves history against the current inventory.
                 threads = self.counts[index - 1]
@@ -307,17 +338,22 @@ tar --no-same-owner -xf /runski/sources.tar
         requested = {self.plan["testImage"]}
         if "postgres" in self.plan:
             requested.add(self.plan["postgres"]["image"])
-        with ThreadPoolExecutor(max_workers=len(counts) + len(requested) + 1) as pool:
+        prepare = "prepare" in self.plan
+        with ThreadPoolExecutor(max_workers=len(counts) + len(requested) + 1 + int(prepare)) as pool:
             build = pool.submit(self.build)
+            prepared = pool.submit(self.prepare_inputs) if prepare else None
             images = {image: pool.submit(self.prepare, image) for image in requested}
-            tasks = [pool.submit(self.shard, i, threads, build, images)
+            tasks = [pool.submit(self.shard, i, threads, build, images, prepared)
                      for i, threads in enumerate(counts, 1)]
             # Use the caller thread while every slice has its own worker.
             verify = self.verify(build) if "verify" in self.plan else None
             rows = [task.result() for task in tasks]
-        status = self.cancelled or build.result()["exit"] or (verify["exit"] if verify else 0)
+        status = self.cancelled or build.result()["exit"] or (prepared.result()["exit"] if prepared else 0)
+        status = status or (verify["exit"] if verify else 0)
         status = status or next((r["exit"] for r in rows if r["exit"]), 0)
         report = {"exit": status, "build": build.result(), "shards": rows, "elapsed_s": self.elapsed()}
+        if prepared:
+            report["prepare"] = prepared.result()
         if verify is not None:
             report["verify"] = verify
         if self.samples:
