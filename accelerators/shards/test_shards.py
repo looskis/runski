@@ -48,6 +48,9 @@ class ShardTests(unittest.TestCase):
         variants = [
             {"shards": True}, {"shards": 0}, {"extra": {}}, {"testImage": "--privileged"},
             {"test": ""}, {"partitionEnv": "DB_URL"}, {"partitionEnv": "HOME"},
+            {"verify": None}, {"verify": 4}, {"verify": " "}, {"verify": "bad\x00cmd"},
+            {"prepare": None}, {"prepare": 4}, {"prepare": " "}, {"prepare": "bad\x00cmd"},
+            {"partitionEnv": "RUNSKI_PREPARED"}, {"postgres": dict(self.plan["postgres"], urlEnv="RUNSKI_PREPARED")},
             {"postgres": dict(self.plan["postgres"], user="a:b")}, {"guestTools": "false"},
         ]
         for bad in ({"budget": 4}, {"budget": 13}, {"weights": [1, 2]}, {"weights": [1, 0, 3]}):
@@ -57,6 +60,7 @@ class ShardTests(unittest.TestCase):
                 shards.validate(dict(self.plan, **update))
 
     def test_build_failure_blocks_tests_and_releases_ready_services(self):
+        self.plan["verify"] = "exit 99"
         ready = threading.Event()
         removed = []
         started = []
@@ -83,10 +87,120 @@ class ShardTests(unittest.TestCase):
              patch.object(self.runner, "test_args") as tests:
             report = self.runner.execute(shards.validate(self.plan))
         self.assertEqual(report["exit"], 29)
+        self.assertEqual(report["verify"]["skipped"], "archive failed")
         self.assertEqual(len(started), 3)
         self.assertCountEqual(removed, started)
         self.assertTrue(all(row["skipped"] == "archive failed" for row in report["shards"]))
         tests.assert_not_called()
+
+    def test_prepare_overlaps_build_in_a_clean_copy_and_mounts_only_output(self):
+        self.plan.pop("postgres")
+        self.plan["prepare"] = """
+test -f Package.swift || test -f run.py
+test ! -e .git
+test -z "${RUNSKI_BUNDLE+x}${JOB_TOKEN+x}"
+test -z "$(ls -A "$RUNSKI_PREPARED")"
+echo isolated > "$HOME/private"
+echo prepared > "$RUNSKI_PREPARED/cache"
+"""
+        self.plan["build"] = 'test -z "${RUNSKI_PREPARED+x}"; ' + self.plan["build"]
+        self.plan["verify"] = 'test -z "${RUNSKI_PREPARED+x}"'
+        together = threading.Barrier(2, timeout=5)
+        execute = self.runner.command
+        launches = []
+
+        def command(label, args, env, *rest, **kwargs):
+            if label == "prepare":
+                self.assertEqual(kwargs["cwd"], self.work / "prepare-src")
+                self.assertEqual(env["HOME"], str(self.work / "prepare-home"))
+            if label in ("prepare", "build") and args[0] == "bash":
+                together.wait()
+            if label.startswith("slice:"):
+                launches.append((args, env["RUNSKI_PREPARED"]))
+                return 0
+            return execute(label, args, env, *rest, **kwargs)
+
+        with patch.dict(os.environ, RUNSKI_BUNDLE="old", RUNSKI_PREPARED="old", JOB_TOKEN="unused"), \
+             patch.object(self.runner, "prepare"), patch.object(self.runner, "command", command), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()):
+            report = self.runner.execute(shards.validate(self.plan))
+        self.assertEqual(report["exit"], 0)
+        self.assertEqual(report["prepare"]["exit"], 0)
+        self.assertEqual((self.work / "prepared/cache").read_text(), "prepared\n")
+        self.assertEqual(len(launches), 3)
+        for args, path in launches:
+            self.assertEqual(path, "/runski/prepared")
+            self.assertIn("RUNSKI_PREPARED", args)
+            self.assertIn(f"type=bind,src={self.work}/prepared,dst={path},readonly", args)
+            self.assertNotIn("prepare-home", " ".join(args))
+            self.assertNotIn("prepare-src", " ".join(args))
+        for row in report["shards"]:
+            self.assertGreaterEqual(row["test_start_s"], max(report["build"]["end_s"], report["prepare"]["end_s"]))
+
+    def test_prepare_failure_never_launches_slices(self):
+        self.plan.pop("postgres")
+        for command, status in (('touch "$RUNSKI_PREPARED/partial"; exit 31 | true', 31),
+                                ("true", 1), ('kill -TERM "$$"', 143),
+                                ('rmdir "$RUNSKI_PREPARED"; ln -s "$PWD" "$RUNSKI_PREPARED"', 1)):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                self.plan["prepare"] = command
+                runner = shards.Runner(self.plan, Path(tmp))
+                with patch.object(runner, "prepare"), patch.object(runner, "test_args") as tests, \
+                     patch.object(runner, "container", return_value=contextlib.nullcontext()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    report = runner.execute(shards.validate(self.plan))
+                self.assertEqual(report["exit"], status)
+                self.assertEqual(report["prepare"]["exit"], status)
+                self.assertTrue(all(row["skipped"] == "preparation failed" for row in report["shards"]))
+                tests.assert_not_called()
+                self.assertFalse(runner.active)
+
+    def test_verify_overlaps_all_slices_after_build_without_bundle_env(self):
+        self.plan.pop("postgres")
+        self.plan["verify"] = 'test -z "${RUNSKI_BUNDLE+x}"'
+        together = threading.Barrier(4, timeout=5)
+        execute = self.runner.command
+
+        def command(label, *args, **kwargs):
+            if label != "build":
+                together.wait()
+            if label.startswith("slice:"):
+                return 0
+            return execute(label, *args, **kwargs)
+
+        with patch.dict(os.environ, RUNSKI_BUNDLE="inherited"), patch.object(self.runner, "prepare"), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()), \
+             patch.object(self.runner, "command", command):
+            report = self.runner.execute(shards.validate(self.plan))
+        self.assertEqual(report["exit"], 0)
+        self.assertEqual(report["verify"]["exit"], 0)
+        self.assertGreaterEqual(report["verify"]["start_s"], report["build"]["end_s"])
+        self.assertLessEqual(report["verify"]["end_s"], report["elapsed_s"])
+
+    def test_verify_failure_propagates_and_keeps_all_slice_results(self):
+        self.plan.pop("postgres")
+        self.plan["verify"] = "exit 23 | true"
+
+        def tests(name, env, service):
+            return ["bash", "-c", 'if [[ "$TEST_SLICE" == slice:2/3 ]]; then exit 11; fi']
+
+        with patch.object(self.runner, "prepare"), patch.object(self.runner, "test_args", tests), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()):
+            report = self.runner.execute(shards.validate(self.plan))
+        self.assertEqual(report["exit"], 23)
+        self.assertEqual(report["verify"]["exit"], 23)
+        self.assertEqual([r["exit"] for r in report["shards"]], [0, 11, 0])
+
+    def test_terminated_verify_fails_even_if_all_slices_pass(self):
+        self.plan.pop("postgres")
+        self.plan["verify"] = 'kill -TERM "$$"'
+        with patch.object(self.runner, "prepare"), patch.object(self.runner, "test_args", return_value=["true"]), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()):
+            report = self.runner.execute(shards.validate(self.plan))
+        self.assertEqual([r["exit"] for r in report["shards"]], [0, 0, 0])
+        self.assertEqual(report["verify"]["exit"], 143)
+        self.assertEqual(report["exit"], 143)
+        self.assertFalse(self.runner.active)
 
     def test_empty_output_fails(self):
         self.plan["build"] = "true"
@@ -108,6 +222,9 @@ class ShardTests(unittest.TestCase):
             report = self.runner.execute(shards.validate(self.plan))
         self.assertEqual(seen, {"slice:1/3": "4", "slice:2/3": "3", "slice:3/3": "2"})
         self.assertEqual(report["exit"], 12)
+        self.assertNotIn("verify", report)
+        self.assertNotIn("prepare", report)
+        self.assertFalse((self.work / "prepared").exists())
         self.assertEqual([row["exit"] for row in report["shards"]], [12, 0, 0])
         database.assert_not_called()
 
@@ -119,7 +236,8 @@ class ShardTests(unittest.TestCase):
         self.assertIn(f"{os.getuid()}:{os.getgid()}", args)
         self.assertIn(str(Path.cwd()), args)
         self.assertIn("type=bind,src=/usr,dst=/usr,readonly", args)
-        for forbidden in ("not-for-argv", "--privileged", "docker.sock", "credentials.toml", "--publish"):
+        for forbidden in ("not-for-argv", "--privileged", "docker.sock", "credentials.toml", "--publish",
+                          "RUNSKI_PREPARED", "/runski/prepared"):
             self.assertNotIn(forbidden, " ".join(args))
 
     def test_interrupt_returns_signal_status(self):
@@ -136,14 +254,19 @@ class ShardTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("RUNSKI_SHARD_INTEGRATION") == "1", "requires Docker and postgres:15")
     def test_docker_postgres(self):
         # The same table can be created concurrently because no service is shared.
+        self.plan["prepare"] = 'echo seed > "$RUNSKI_PREPARED/cache"'
         self.plan.update(testImage="postgres:15", guestTools=False, test="""
 test ! -e .git
-test -f Package.swift
+test -f Package.swift || test -f run.py
 test "$(cat "$RUNSKI_BUNDLE/archive")" = built
 test "$(stat -f -c %T .)" = tmpfs
 test "$(stat -f -c %T /tmp)" = tmpfs
 test ! -w "$RUNSKI_BUNDLE"
 test -w "$npm_config_cache"
+test ! -w "$RUNSKI_PREPARED"
+cp -R "$RUNSKI_PREPARED/." "$npm_config_cache/"
+echo "$TEST_SLICE" > "$npm_config_cache/cache"
+test "$(cat "$RUNSKI_PREPARED/cache")" = seed
 psql -Xv ON_ERROR_STOP=1 "$DB_URL" -c 'CREATE TABLE smoke(x int)'
 if [[ "$TEST_SLICE" == slice:1/3 ]]; then exit 13; fi
 """)
