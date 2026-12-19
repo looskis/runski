@@ -1,11 +1,11 @@
 name: 'runski: parallel test shards'
-description: Build a test archive once and run isolated slices with optional PostgreSQL services.
+description: Build one or two test archives and run isolated slices with optional PostgreSQL services.
 inputs:
   working-directory:
     description: Git checkout relative to the workflow workspace.
     default: '.'
   plan:
-    description: Inline JSON with build, test, testImage, partitionEnv, shards, workers and optional postgres.
+    description: Inline JSON with build, test, testImage, partitionEnv, shards, workers and optional postgres, prepare, verify and early.
     required: true
   output:
     description: Create this directory for report.json if provided.

@@ -96,7 +96,7 @@ class ShardTests(unittest.TestCase):
     def test_prepare_overlaps_build_in_a_clean_copy_and_mounts_only_output(self):
         self.plan.pop("postgres")
         self.plan["prepare"] = """
-test -f Package.swift
+test -f Package.swift || test -f run.py
 test ! -e .git
 test -z "${RUNSKI_BUNDLE+x}${JOB_TOKEN+x}"
 test -z "$(ls -A "$RUNSKI_PREPARED")"
@@ -257,7 +257,7 @@ echo prepared > "$RUNSKI_PREPARED/cache"
         self.plan["prepare"] = 'echo seed > "$RUNSKI_PREPARED/cache"'
         self.plan.update(testImage="postgres:15", guestTools=False, test="""
 test ! -e .git
-test -f Package.swift
+test -f Package.swift || test -f run.py
 test "$(cat "$RUNSKI_BUNDLE/archive")" = built
 test "$(stat -f -c %T .)" = tmpfs
 test "$(stat -f -c %T /tmp)" = tmpfs

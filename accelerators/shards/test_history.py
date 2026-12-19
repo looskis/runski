@@ -94,6 +94,11 @@ class TimingTests(unittest.TestCase):
             remapped, status = history.remap("archive", self.groups)
             self.assertEqual(status, "remapped")
             self.assertEqual(remapped, [{"sample beta": 30000, "sample new": 15500}, {"sample alpha": 1000}])
+            listing.side_effect = [({"sample beta", "sample new"}, current), ({"sample alpha"}, current)]
+            combined = self.groups + [{"sample new": 7800}]
+            remapped, status = history.remap("archive", self.groups, combined)
+            self.assertEqual(status, "remapped")
+            self.assertEqual(remapped[0]["sample new"], 7800)
             listing.side_effect = [({"sample alpha"}, {"sample alpha", "sample beta"})]
             self.assertEqual(history.remap("archive", self.groups), (self.groups, "unchanged"))
             listing.side_effect = [({"sample new"}, {"sample new"})]

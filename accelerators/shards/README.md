@@ -100,6 +100,46 @@ python3 -I -B accelerators/shards/history.py --log /path/to/job.log \
   --shards 3 --history /path/to/timings/history.json
 ```
 
+## Staged Rust test builds
+
+For workspaces with long-running integration tests, start those suites while
+Cargo builds the other targets. Add an `early` group and use the bundled helper
+to partition the workspace by integration target name. Both groups use the
+same test command, image and service configuration. Replace these fields
+in the example plan above.
+
+```json
+{
+  "early": {"shards": 2, "workers": {"budget": 4, "min": 2, "max": 2}},
+  "shards": 4,
+  "workers": {"budget": 12, "min": 2, "max": 4},
+  "nextestArchive": "tests.tar.zst",
+  "build": "python3 -I -B \"$GITHUB_ACTION_PATH/staged.py\" \"$RUNSKI_PHASE\" \"$RUNSKI_BUNDLE/tests.tar.zst\" long_running another_suite",
+  "verify": "cargo test --locked --workspace --doc",
+  "test": "cargo-nextest nextest run --profile ci --archive-file \"$RUNSKI_BUNDLE/tests.tar.zst\" --extract-to \"$PWD\" --partition \"$TEST_SLICE\" --no-fail-fast --retries 0"
+}
+```
+
+- Use a locked workspace with a nextest `ci` profile. The helper uses exact,
+  unique integration target names from Cargo metadata. It puts all other
+  integration tests, library and binary tests in the remaining archive.
+  Unsupported targets, additional default filters and missing requested
+  names fail the job. Only ignored cases may be excluded.
+- The top-level worker budget applies to the remaining group. In this example
+  the two groups can run 16 test workers and six services at once. Both have
+  independent bundles, partition numbers and optional preparation. Their
+  builds run sequentially in the same checkout. The first group starts
+  running tests when its archive is ready. The second build starts then too.
+  The single verification runs alongside the second group.
+- The action always requires complete per-slice nextest summaries and compares
+  their combined passing IDs against a separate unfiltered workspace listing
+  for the same profile. A duplicate, missing or unexpected ID fails the job.
+  On success, the report has `early` and `remaining` reports plus a combined
+  `inventory`. Each group's timings are relative to its own launch.
+- Keep the same history scope when migrating the same suite and total slice
+  count. Combined timings are saved
+  in group order only after the independent inventory check succeeds.
+
 ## Runtime
 
 Use a non-root job user with local Docker access, Python 3.10+, Bash, Git and tar. The Rust guest profile supplies the build tools. The default `guestTools: true` expects an Ubuntu guest and a matching merged-/usr test image. It mounts guest `/usr`, CA certificates, alternatives, and installed Rust tools and dependency caches read-only. Set `CARGO_HOME` on the whole action step for a custom cache. Installed toolchains honor `RUSTUP_TOOLCHAIN` from the build step. Use `guestTools: false` with a self-contained test image containing Bash, tar and all runtime dependencies. Arbitrary workflow environment variables are not forwarded to the test container.
@@ -111,5 +151,7 @@ Run the tests from the Runski repository root. The integration test starts local
 ```sh
 python3 -I -B accelerators/shards/test_shards.py
 python3 -I -B accelerators/shards/test_history.py
+python3 -I -B accelerators/shards/test_stages.py
+python3 -I -B accelerators/shards/test_staged.py
 RUNSKI_SHARD_INTEGRATION=1 python3 -I -B accelerators/shards/test_shards.py
 ```

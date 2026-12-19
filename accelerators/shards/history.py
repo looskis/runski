@@ -195,7 +195,7 @@ def members(temp, index, n):
     return selected, available
 
 
-def remap(archive, previous):
+def remap(archive, previous, workspace=None):
     """Ask nextest about slice membership. Never change which tests it runs."""
     from concurrent.futures import ThreadPoolExecutor
     import subprocess
@@ -210,6 +210,10 @@ def remap(archive, previous):
             first, current = members(temp, 1, n)
             if current == durations.keys() and first == previous[0].keys():
                 return previous, "unchanged"
+            # Targets can move between stages. Recover their timings by
+            # exact name only after nextest has identified this stage's tests.
+            if workspace:
+                durations = {k: v for group in workspace for k, v in group.items()}
             known = durations.keys() & current
             if len(known) * 2 < len(current):
                 return None, "insufficient-overlap"

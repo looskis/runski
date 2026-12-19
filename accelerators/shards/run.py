@@ -17,6 +17,7 @@ import time
 # Isolated execution (-I) excludes the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import history
+import staged
 
 
 def fields(obj, required, optional=()):
@@ -79,7 +80,8 @@ def validate(plan):
         if not isinstance(image, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]+", image):
             raise ValueError("Expected Docker image reference")
     reserved = {"HOME", "PATH", "USER", "SHELL", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME",
-                "NEXTEST_TEST_THREADS", "RUNSKI_BUNDLE", "RUNSKI_PREPARED", "BASH_ENV", "ENV", "LD_PRELOAD",
+                "NEXTEST_TEST_THREADS", "RUNSKI_BUNDLE", "RUNSKI_PREPARED", "RUNSKI_PHASE",
+                "BASH_ENV", "ENV", "LD_PRELOAD",
                 "RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "CARGO_NET_OFFLINE"}
     for name in names:
         if not isinstance(name, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or name in reserved:
@@ -92,6 +94,8 @@ class Runner:
     def __init__(self, plan, work, history_path=None, inventory=False):
         self.plan = plan
         self.work = work
+        self.phase = None
+        self.workspace_history = None
         self.started = time.monotonic()
         self.prefix = "runski-" + secrets.token_hex(8)
         self.active = set()
@@ -175,6 +179,9 @@ class Runner:
         bundle.mkdir()
         env = dict(os.environ, RUNSKI_BUNDLE=str(bundle))
         env.pop("RUNSKI_PREPARED", None)
+        env.pop("RUNSKI_PHASE", None)
+        if self.phase:
+            env["RUNSKI_PHASE"] = self.phase
         status = self.command("build", ["bash", "-euo", "pipefail", "-c", self.plan["build"]], env=env)
         if status == 0 and not any(bundle.iterdir()):
             print("[build] No archive output", file=sys.stderr)
@@ -182,7 +189,8 @@ class Runner:
         if status == 0 and self.previous:
             selected = self.previous
             if "nextestArchive" in self.plan:
-                selected, self.membership = history.remap(bundle / self.plan["nextestArchive"], selected)
+                selected, self.membership = history.remap(
+                    bundle / self.plan["nextestArchive"], selected, self.workspace_history)
             if selected:
                 pool = dict(self.plan["workers"], weights=history.weights(selected))
                 self.counts = allocate(self.plan["shards"], pool)
@@ -196,10 +204,18 @@ class Runner:
         env = os.environ.copy()
         env.pop("RUNSKI_BUNDLE", None)
         env.pop("RUNSKI_PREPARED", None)
+        env.pop("RUNSKI_PHASE", None)
         start = self.elapsed()
         try:
             status = self.command("verify", ["bash", "-euo", "pipefail", "-c", self.plan["verify"]],
                                   env=env)
+            if not status and self.phase == "remaining":
+                # Enumerate the default workspace while tests are running.
+                # This list uses neither stage selectors nor partitions.
+                status = self.command("inventory", [
+                    "bash", "-euo", "pipefail", "-c",
+                    'cargo nextest list --locked --workspace --profile ci --message-format json > "$1"',
+                    "inventory", str(self.work / "all-tests.json")], env=env)
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"[verify] {exc}", file=sys.stderr)
             status = 1
@@ -325,14 +341,19 @@ tar --no-same-owner -xf /runski/sources.tar
             row["end_s"] = self.elapsed()
         return row
 
-    def execute(self, counts):
+    def execute(self, counts=None, after_build=None, source=None):
+        if counts is None:
+            counts = validate(self.plan)
         self.counts = counts
-        # Only tracked sources, captured before the build creates a target tree.
-        files = subprocess.check_output(["git", "ls-files", "--recurse-submodules", "-z"])
-        if not files:
-            raise ValueError("Expected a nonempty Git checkout")
-        subprocess.run(["tar", "-cf", str(self.work / "sources.tar"), "--no-recursion",
-                        "--null", "-T", "-"], input=files, check=True)
+        # Every stage sees the same checkout, even if a build generates files.
+        if source is not None:
+            os.link(source, self.work / "sources.tar")
+        else:
+            files = subprocess.check_output(["git", "ls-files", "--recurse-submodules", "-z"])
+            if not files:
+                raise ValueError("Expected a nonempty Git checkout")
+            subprocess.run(["tar", "-cf", str(self.work / "sources.tar"), "--no-recursion",
+                            "--null", "-T", "-"], input=files, check=True)
         (self.work / "passwd").write_text(
             f"root:x:0:0:root:/root:/bin/bash\nworker:x:{os.getuid()}:{os.getgid()}::/tmp/home:/bin/bash\n")
         requested = {self.plan["testImage"]}
@@ -347,6 +368,8 @@ tar --no-same-owner -xf /runski/sources.tar
                      for i, threads in enumerate(counts, 1)]
             # Use the caller thread while every slice has its own worker.
             verify = self.verify(build) if "verify" in self.plan else None
+            if after_build and not build.result()["exit"] and not self.cancelled:
+                after_build()
             rows = [task.result() for task in tasks]
         status = self.cancelled or build.result()["exit"] or (prepared.result()["exit"] if prepared else 0)
         status = status or (verify["exit"] if verify else 0)
@@ -371,6 +394,71 @@ tar --no-same-owner -xf /runski/sources.tar
         return report
 
 
+class Stages:
+    """Start the remaining build as soon as the early bundle is immutable."""
+
+    def __init__(self, plan, work, path):
+        later = plan.copy()
+        first = later.pop("early")
+        fields(first, ("shards", "workers"))
+        if "verify" not in later or "nextestArchive" not in later:
+            raise ValueError("Staged plans require verify and nextestArchive")
+        early = dict(later, **first)
+        del early["verify"]
+        self.counts = [validate(early), validate(later)]
+        n = early["shards"]
+        self.total = positive(n + later["shards"], 64)
+        self.path = path
+        self.expected = work / "remaining" / "all-tests.json"
+        timings = history.load(path, self.total) if path else None
+        self.runners = []
+        for phase, part in (("early", early), ("remaining", later)):
+            folder = work / phase
+            folder.mkdir(mode=0o700)
+            runner = Runner(part, folder, inventory=True)
+            runner.phase = phase
+            if timings:
+                runner.workspace_history = timings
+                runner.previous = timings[:n] if phase == "early" else timings[n:]
+                runner.membership = "historical"
+            self.runners.append(runner)
+
+    def cancel(self, signum, frame):
+        for runner in self.runners:
+            runner.cancel(signum, frame)
+
+    def execute(self):
+        early, later = self.runners
+        remaining = None
+
+        def start_remaining():
+            nonlocal remaining
+            print("[remaining] Starting build while early tests run", flush=True)
+            later.started = time.monotonic()
+            remaining = later.execute(self.counts[1], source=early.work / "sources.tar")
+
+        first = early.execute(self.counts[0], start_remaining)
+        status = first["exit"] or (remaining["exit"] if remaining else 1)
+        report = {"exit": status, "early": first, "remaining": remaining}
+        if not report["exit"]:
+            try:
+                expected = staged.inventory(self.expected)
+                slices = [sample.finish() for runner in self.runners for sample in runner.samples.values()]
+                # history.inventory rejects duplicates, including across stages.
+                actual = history.inventory(slices, self.total)
+                seen = {name for group in slices for name in group}
+                if seen != expected:
+                    raise ValueError(f"missing {len(expected - seen)}, unexpected {len(seen - expected)}")
+                report["inventory"] = actual
+                if self.path:
+                    history.save(self.path, slices)
+            except ValueError as exc:
+                print(f"Workspace inventory failed: {exc}", file=sys.stderr)
+                report["exit"] = 1
+        report["elapsed_s"] = early.elapsed()
+        return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", required=True, type=Path)
@@ -382,16 +470,20 @@ def main():
                          or args.history.resolve().is_relative_to(Path.cwd())):
         raise ValueError("History must be an absolute non-symlink path outside the checkout")
     plan = json.loads(args.plan.read_text())
-    counts = validate(plan)
     if os.getuid() == 0:
         raise RuntimeError("Run as the unprivileged Linux job user")
     if args.output:
         args.output.mkdir(mode=0o700, parents=True)
     with tempfile.TemporaryDirectory(prefix="runski-shards-", dir=os.getenv("RUNNER_TEMP")) as tmp:
-        runner = Runner(plan, Path(tmp).resolve(), args.history, args.inventory)
+        work = Path(tmp).resolve()
+        if isinstance(plan, dict) and "early" in plan:
+            runner = Stages(plan, work, args.history)
+        else:
+            validate(plan)
+            runner = Runner(plan, work, args.history, args.inventory)
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, runner.cancel)
-        report = runner.execute(counts)
+        report = runner.execute()
     if args.output:
         (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
