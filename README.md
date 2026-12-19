@@ -118,9 +118,13 @@ label alone does not change a build command.
 * [Rust tests](accelerators/rust/README.md) build a verified ARM64 compiler
   driver for a selected package. Reuse compiled dependencies across guests
   while rebuilding workspace code and test binaries.
-* [Test shards](accelerators/shards/README.md) overlap a single archive build
-  with isolated PostgreSQL services. Optional nextest history redistributes
-  the worker budget and prioritizes slow tests across all slices.
+* [Native Rust tests](accelerators/native-tests/README.md) schedule independent
+  Cargo test binaries in a macOS or Linux guest. The runner checks selected
+  and ignored test IDs and can run a separate verification script at the same
+  time. Use this when suites can safely share one machine.
+* [Test shards](accelerators/shards/README.md) run isolated Linux test slices
+  with optional PostgreSQL services. Start long integrations while the
+  remaining targets build. Timing history adjusts workers and priorities.
 * [Parallel lint](accelerators/lint/README.md) overlaps debug and release
   Clippy with documentation work and preserves the reviewed checks.
 * [Container images](accelerators/image/README.md) cross-compile a reviewed

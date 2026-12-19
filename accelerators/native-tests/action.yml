@@ -1,0 +1,44 @@
+name: 'runski: native Rust tests'
+description: Run independent workspace libtest binaries concurrently and reconcile the full inventory.
+inputs:
+  working-directory:
+    description: Workspace directory containing Cargo.toml.
+    default: '.'
+  jobs:
+    description: Maximum concurrent test binaries. Cargo build concurrency is unchanged.
+    default: '4'
+  test-threads:
+    description: Test threads per binary.
+    default: '4'
+  first:
+    description: Target names to start first, one per line in priority order.
+    default: ''
+  alongside:
+    description: Optional trusted executable script, relative to working-directory.
+    default: ''
+  cargo-args:
+    description: JSON array of Cargo feature flags.
+    default: '[]'
+  report:
+    description: New JSON report file in an existing directory, relative to working-directory or absolute.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        NATIVE_JOBS: ${{ inputs.jobs }}
+        NATIVE_THREADS: ${{ inputs.test-threads }}
+        NATIVE_FIRST: ${{ inputs.first }}
+        NATIVE_ALONGSIDE: ${{ inputs.alongside }}
+        NATIVE_CARGO: ${{ inputs.cargo-args }}
+        NATIVE_REPORT: ${{ inputs.report }}
+      run: |
+        set -euo pipefail
+        args=(--jobs "$NATIVE_JOBS" --test-threads "$NATIVE_THREADS" --report "$NATIVE_REPORT")
+        if [[ -n "$NATIVE_ALONGSIDE" ]]; then args+=(--alongside "$NATIVE_ALONGSIDE"); fi
+        while IFS= read -r target; do
+          if [[ -n "$target" ]]; then args+=(--first "$target"); fi
+        done <<< "$NATIVE_FIRST"
+        python3 -I -B "$GITHUB_ACTION_PATH/run.py" "${args[@]}" --cargo-json "$NATIVE_CARGO"
