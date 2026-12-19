@@ -1,0 +1,134 @@
+"""Studio-first admission. Each pass uses one fresh, signed environment report."""
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import admit
+import order
+import plan
+import reservations
+
+CEILING = 600
+PASSES = 6
+POLL = 15
+RECHECK = 135
+
+
+def spread(tasks, free, pair=None):
+    """Use separate guests when possible and the reviewed pair only when needed."""
+    demand = Counter(pool for pool, _, _ in tasks.values() if pool)
+    plan.valid(all(pool in free for pool in demand))
+    sharing = False
+    if pair:
+        a, b, _ = pair
+        pool = tasks[a][0]
+        if free[pool].count(0) < demand[pool]:
+            demand[pool] -= 1
+            sharing = True
+    delay = 0
+    for pool, count in demand.items():
+        if len(free[pool]) < count:
+            raise ValueError("impossible pool request")
+        delay = max(delay, sorted(free[pool])[count-1])
+    routes = {key: bool(pool) for key, (pool, _, _) in tasks.items()}
+    if pair:
+        routes["shared"] = sharing
+    return routes, dict(demand), delay
+
+
+def retry(older, eta, now, deadline, attempt, ts):
+    """The time limit is shared by every pass, including time already queued."""
+    budget = max(0, deadline - now)
+    if budget <= plan.STARTUP or attempt >= PASSES:
+        print("::notice::Studio wait budget exhausted. Using original runners.")
+        return {}
+    # Don't sleep while holding the reservation lock. Last pause uses
+    # the remaining budget, earlier retries reserve time for a fresh job.
+    pauses_left = PASSES - attempt
+    remaining = budget - plan.STARTUP
+    if older or eta == plan.UNKNOWN:
+        seconds = RECHECK if older else 60
+    else:
+        seconds = min(RECHECK, max(45, eta - max(0, now - ts) + plan.REPORT_MARGIN))
+    seconds = min(remaining, max(seconds, remaining - RECHECK * (pauses_left - 1)))
+    wake = now + seconds
+    reason = f"earlier run {older}" if older else "worker replenishment"
+    print(f"::notice::Waiting for {reason}, up to {seconds}s this pass. {budget}s left in total.")
+    return {"retry": json.dumps([wake, deadline, ts, older], separators=(",", ":"))}
+
+
+def ticket(value):
+    data = json.loads(value)
+    plan.valid(isinstance(data, list) and len(data) == 4 and
+               all(type(v) is int and 0 <= v < 10**20 for v in data))
+    wake, deadline, ts, _ = data
+    plan.valid(0 < ts <= deadline + 15 and 0 < wake <= deadline and deadline < 10**11)
+    return data
+
+
+def pause(env):
+    """Wait outside the admission lock and wake early if the prior run finishes."""
+    wake, deadline, _, older = ticket(env["QUEUE_TICKET"])
+    now = int(time.time())
+    plan.valid(deadline <= now + CEILING + 15)
+    print(f"::notice::Waiting up to {max(0, wake - now)}s outside the admission lock.", flush=True)
+    while now < wake:
+        if older and not order.running(env, older):
+            print("::notice::Previous workflow completed. Rechecking signed capacity.")
+            break
+        now = int(time.time())
+        time.sleep(max(0, min(POLL if older else RECHECK, wake - now)))
+        now = int(time.time())
+    return {"ready": "true"}
+
+
+def allocate(env):
+    raw = env.get("QUEUE_LIMIT", "600")
+    step = env.get("QUEUE_PASS", "1")
+    plan.valid(re.fullmatch(r"[0-9]{1,3}", raw) and 0 <= int(raw) <= CEILING)
+    plan.valid(re.fullmatch(r"[1-6]", step) and env["QUEUE_SERIAL"] in ("true", "false"))
+    limit, attempt = int(raw), int(step)
+    now = int(time.time())
+    ts, pools = plan.forecast(env["QUEUE_FORECAST"], env["GITHUB_REPOSITORY"], env["QUEUE_KEY"], now, 0)
+    began, older = order.position(env, now)
+    deadline = began + limit
+    if attempt > 1:
+        _, original, last, _ = ticket(env["QUEUE_TICKET"])
+        plan.valid(original == deadline and ts >= last)
+        # The previous run may finish before the environment refreshes.
+        if ts == last:
+            return retry(older, 45, int(time.time()), deadline, attempt, ts)
+    if older:
+        return retry(older, 0, int(time.time()), deadline, attempt, ts)
+    tasks = plan.jobs(env)
+    pair = admit.share_option(env, tasks)
+    claims = reservations.reservations(env, int(time.time()))
+    now = int(time.time())
+    plan.valid(-15 <= now - ts <= plan.MAX_AGE)
+    free = admit.available(pools, claims)
+    routes, counts, eta = spread(tasks, free, pair)
+    if not counts:
+        return {}
+    if eta or (limit and now >= deadline):
+        return retry(0, eta, now, deadline, attempt, ts)
+    return admit.propose(env, counts, routes, now)
+
+
+def main():
+    try:
+        result = pause(os.environ) if sys.argv[1:] == ["pause"] else allocate(os.environ)
+    except admit.SAFE_ERRORS:
+        result = {}
+        print("::warning::Queue or signed capacity unavailable. Using original runners.")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        for key, value in result.items():
+            print(f"{key}={value}", file=out)
+
+
+if __name__ == "__main__":
+    main()

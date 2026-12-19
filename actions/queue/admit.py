@@ -120,6 +120,10 @@ def allocate(env):
     if not counts:
         print("::notice::No available slots. Using the original runners.")
         return {}
+    return propose(env, counts, routes, now)
+
+
+def propose(env, counts, routes, now):
     name = reservations.hold(env, counts, now)
     # The signed name is the receipt. No source, token or build output is uploaded.
     with tempfile.NamedTemporaryFile(delete=False, mode="w", prefix="runski-",
