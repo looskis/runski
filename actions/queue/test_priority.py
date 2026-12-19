@@ -32,6 +32,32 @@ class Priority(unittest.TestCase):
     def allocate(self, slots, **kw):
         return p.allocate(dict(self.env, QUEUE_FORECAST=report({"big": slots}, self.clock.return_value), **kw))
 
+    def test_transient_inventory_read_recovers_before_assignment(self):
+        self.order.side_effect = [ValueError("temporarily inconsistent"), (NOW, 0)]
+        self.assertIn("receipt", self.allocate([0]))
+        self.assertEqual(self.order.call_count, 2)
+        self.sleep.assert_called_once_with(2)
+
+    def test_permanent_inventory_error_never_proposes(self):
+        self.order.side_effect = ValueError("invalid report")
+        with self.assertRaises(ValueError):
+            self.allocate([0])
+        self.assertEqual(self.order.call_count, 3)
+        self.claims.assert_not_called()
+
+    def test_older_run_cannot_create_a_new_deadline(self):
+        delay = self.allocate([90])["retry"]
+        self.clock.return_value += 120
+        self.order.return_value = (NOW + 120, 0)
+        with self.assertRaises(ValueError):
+            self.allocate([0], QUEUE_PASS="2", QUEUE_TICKET=delay)
+
+    def test_busy_earlier_run_gets_no_late_recheck(self):
+        self.order.return_value = (NOW - 601, 99)
+        self.assertEqual(self.allocate([0]), {})
+        self.assertEqual(self.allocate([0], QUEUE_LIMIT="0"), {})
+        self.sleep.assert_not_called()
+
     def test_priority_even_if_hosted_is_faster(self):
         waiting = self.allocate([120])
         self.assertIn("retry", waiting)

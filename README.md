@@ -95,6 +95,9 @@ For parallel CI, the [queue router](docs/QUEUE.md) compares estimated
 finish times, waits once when worthwhile and rechecks signed capacity.
 The reservation workflow coordinates concurrent PRs and can pair reviewed
 lint and container builds when a worker is scarce.
+The [Studio-first queue](docs/QUEUE.md#studio-first-queue) can run heavy
+workflows one at a time while keeping jobs within a build parallel. It
+defaults to a shared ten-minute wait budget before hosted fallback.
 Use the [runner picker](actions/pick-runner/README.md) for a variable-driven
 switch and fallback before dispatch. Hard-coded labels queue when no runner
 matches. [Linux workers](docs/LINUX.md) receive native Docker jobs, including
