@@ -78,13 +78,30 @@ def pause(env):
     plan.valid(deadline <= now + CEILING + 15)
     print(f"::notice::Waiting up to {max(0, wake - now)}s outside the admission lock.", flush=True)
     while now < wake:
-        if older and not order.running(env, older):
+        if older and not query("Predecessor", lambda: order.running(env, older)):
             print("::notice::Previous workflow completed. Rechecking signed capacity.")
             break
         now = int(time.time())
         time.sleep(max(0, min(POLL if older else RECHECK, wake - now)))
         now = int(time.time())
     return {"ready": "true"}
+
+
+def query(stage, read):
+    # During dispatch GitHub may expose the status transition before
+    # updating the matching run list or its count. Retry only reads.
+    for delay in (0, 2, 4):
+        if delay:
+            time.sleep(delay)
+        try:
+            return read()
+        except admit.SAFE_ERRORS as exc:
+            # Only report code locations. Response bodies may contain private data.
+            tb = exc.__traceback__
+            while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename.endswith(".py"):
+                tb = tb.tb_next
+            print(f"::notice::{stage} read unavailable ({type(exc).__name__}, line {tb.tb_lineno}).", flush=True)
+    raise ValueError("queue metadata unavailable")
 
 
 def allocate(env):
@@ -95,7 +112,7 @@ def allocate(env):
     limit, attempt = int(raw), int(step)
     now = int(time.time())
     ts, pools = plan.forecast(env["QUEUE_FORECAST"], env["GITHUB_REPOSITORY"], env["QUEUE_KEY"], now, 0)
-    began, older = order.position(env, now)
+    began, older = query("Workflow order", lambda: order.position(env, int(time.time())))
     deadline = began + limit
     if attempt > 1:
         _, original, last, _ = ticket(env["QUEUE_TICKET"])
@@ -107,7 +124,7 @@ def allocate(env):
         return retry(older, 0, int(time.time()), deadline, attempt, ts)
     tasks = plan.jobs(env)
     pair = admit.share_option(env, tasks)
-    claims = reservations.reservations(env, int(time.time()))
+    claims = query("Reservations", lambda: reservations.reservations(env, int(time.time())))
     now = int(time.time())
     plan.valid(-15 <= now - ts <= plan.MAX_AGE)
     free = admit.available(pools, claims)
@@ -122,9 +139,12 @@ def allocate(env):
 def main():
     try:
         result = pause(os.environ) if sys.argv[1:] == ["pause"] else allocate(os.environ)
-    except admit.SAFE_ERRORS:
+    except admit.SAFE_ERRORS as exc:
         result = {}
-        print("::warning::Queue or signed capacity unavailable. Using original runners.")
+        tb = exc.__traceback__
+        while tb.tb_next:
+            tb = tb.tb_next
+        print(f"::warning::Queue or signed capacity unavailable ({type(exc).__name__}, line {tb.tb_lineno}). Using original runners.")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         for key, value in result.items():
             print(f"{key}={value}", file=out)
