@@ -48,6 +48,7 @@ class ShardTests(unittest.TestCase):
         variants = [
             {"shards": True}, {"shards": 0}, {"extra": {}}, {"testImage": "--privileged"},
             {"test": ""}, {"partitionEnv": "DB_URL"}, {"partitionEnv": "HOME"},
+            {"verify": None}, {"verify": 4}, {"verify": " "}, {"verify": "bad\x00cmd"},
             {"postgres": dict(self.plan["postgres"], user="a:b")}, {"guestTools": "false"},
         ]
         for bad in ({"budget": 4}, {"budget": 13}, {"weights": [1, 2]}, {"weights": [1, 0, 3]}):
@@ -57,6 +58,7 @@ class ShardTests(unittest.TestCase):
                 shards.validate(dict(self.plan, **update))
 
     def test_build_failure_blocks_tests_and_releases_ready_services(self):
+        self.plan["verify"] = "exit 99"
         ready = threading.Event()
         removed = []
         started = []
@@ -83,10 +85,58 @@ class ShardTests(unittest.TestCase):
              patch.object(self.runner, "test_args") as tests:
             report = self.runner.execute(shards.validate(self.plan))
         self.assertEqual(report["exit"], 29)
+        self.assertEqual(report["verify"]["skipped"], "archive failed")
         self.assertEqual(len(started), 3)
         self.assertCountEqual(removed, started)
         self.assertTrue(all(row["skipped"] == "archive failed" for row in report["shards"]))
         tests.assert_not_called()
+
+    def test_verify_overlaps_all_slices_after_build_without_bundle_env(self):
+        self.plan.pop("postgres")
+        self.plan["verify"] = 'test -z "${RUNSKI_BUNDLE+x}"'
+        together = threading.Barrier(4, timeout=5)
+        execute = self.runner.command
+
+        def command(label, *args, **kwargs):
+            if label != "build":
+                together.wait()
+            if label.startswith("slice:"):
+                return 0
+            return execute(label, *args, **kwargs)
+
+        with patch.dict(os.environ, RUNSKI_BUNDLE="inherited"), patch.object(self.runner, "prepare"), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()), \
+             patch.object(self.runner, "command", command):
+            report = self.runner.execute(shards.validate(self.plan))
+        self.assertEqual(report["exit"], 0)
+        self.assertEqual(report["verify"]["exit"], 0)
+        self.assertGreaterEqual(report["verify"]["start_s"], report["build"]["end_s"])
+        self.assertLessEqual(report["verify"]["end_s"], report["elapsed_s"])
+
+    def test_verify_failure_propagates_and_keeps_all_slice_results(self):
+        self.plan.pop("postgres")
+        self.plan["verify"] = "exit 23 | true"
+
+        def tests(name, env, service):
+            return ["bash", "-c", 'if [[ "$TEST_SLICE" == slice:2/3 ]]; then exit 11; fi']
+
+        with patch.object(self.runner, "prepare"), patch.object(self.runner, "test_args", tests), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()):
+            report = self.runner.execute(shards.validate(self.plan))
+        self.assertEqual(report["exit"], 23)
+        self.assertEqual(report["verify"]["exit"], 23)
+        self.assertEqual([r["exit"] for r in report["shards"]], [0, 11, 0])
+
+    def test_terminated_verify_fails_even_if_all_slices_pass(self):
+        self.plan.pop("postgres")
+        self.plan["verify"] = 'kill -TERM "$$"'
+        with patch.object(self.runner, "prepare"), patch.object(self.runner, "test_args", return_value=["true"]), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()):
+            report = self.runner.execute(shards.validate(self.plan))
+        self.assertEqual([r["exit"] for r in report["shards"]], [0, 0, 0])
+        self.assertEqual(report["verify"]["exit"], 143)
+        self.assertEqual(report["exit"], 143)
+        self.assertFalse(self.runner.active)
 
     def test_empty_output_fails(self):
         self.plan["build"] = "true"
@@ -108,6 +158,7 @@ class ShardTests(unittest.TestCase):
             report = self.runner.execute(shards.validate(self.plan))
         self.assertEqual(seen, {"slice:1/3": "4", "slice:2/3": "3", "slice:3/3": "2"})
         self.assertEqual(report["exit"], 12)
+        self.assertNotIn("verify", report)
         self.assertEqual([row["exit"] for row in report["shards"]], [12, 0, 0])
         database.assert_not_called()
 

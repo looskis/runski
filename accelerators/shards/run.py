@@ -53,14 +53,16 @@ def allocate(n, pool):
 
 def validate(plan):
     fields(plan, ("build", "test", "testImage", "shards", "partitionEnv", "workers"),
-           ("postgres", "guestTools", "nextestArchive"))
+           ("postgres", "guestTools", "nextestArchive", "verify"))
     if "nextestArchive" in plan:
         name = plan["nextestArchive"]
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*[.]tar[.]zst", name):
             raise ValueError("Expected a nextest .tar.zst filename within the archive directory")
     if type(plan.get("guestTools", True)) is not bool:
         raise ValueError("guestTools must be a boolean")
-    for key in ("build", "test"):
+    for key in ("build", "test", "verify"):
+        if key not in plan:
+            continue
         command = plan[key]
         if not isinstance(command, str) or not command.strip() or "\x00" in command:
             raise ValueError(f"Expected Bash command in {key}")
@@ -163,6 +165,20 @@ class Runner:
                 self.hints = history.prioritize(bundle, selected, self.counts)
             print(f"[build] Timing history: {self.membership}, {self.hints} priority hints", flush=True)
         return {"exit": status, "end_s": self.elapsed()}
+
+    def verify(self, build):
+        if build.result()["exit"]:
+            return {"exit": 1, "skipped": "archive failed"}
+        env = os.environ.copy()
+        env.pop("RUNSKI_BUNDLE", None)
+        start = self.elapsed()
+        try:
+            status = self.command("verify", ["bash", "-euo", "pipefail", "-c", self.plan["verify"]],
+                                  env=env)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[verify] {exc}", file=sys.stderr)
+            status = 1
+        return {"exit": status, "start_s": start, "end_s": self.elapsed()}
 
     @contextmanager
     def container(self, name):
@@ -296,9 +312,14 @@ tar --no-same-owner -xf /runski/sources.tar
             images = {image: pool.submit(self.prepare, image) for image in requested}
             tasks = [pool.submit(self.shard, i, threads, build, images)
                      for i, threads in enumerate(counts, 1)]
+            # Use the caller thread while every slice has its own worker.
+            verify = self.verify(build) if "verify" in self.plan else None
             rows = [task.result() for task in tasks]
-        status = self.cancelled or build.result()["exit"] or next((r["exit"] for r in rows if r["exit"]), 0)
+        status = self.cancelled or build.result()["exit"] or (verify["exit"] if verify else 0)
+        status = status or next((r["exit"] for r in rows if r["exit"]), 0)
         report = {"exit": status, "build": build.result(), "shards": rows, "elapsed_s": self.elapsed()}
+        if verify is not None:
+            report["verify"] = verify
         if self.samples:
             report["adaptive"] = {"restored": bool(self.previous), "priorities": self.hints,
                                   "membership": self.membership}
