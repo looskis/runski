@@ -220,6 +220,11 @@ does not require a cleanup job. Holds expire even if an artifact remains
 for its one-day retention. The inventory scan is bounded to three pages.
 For a large history it requires descending IDs and a tail of at least 20
 entries older than five minutes, or the end of the listing.
+If the first page has fewer entries than the reported count requires,
+the selector can use the same old-tail rule only after a second request
+for exactly that many entries returns a full, identical first page with
+the same total. A changed inventory, a missing recent entry on recheck,
+or an incomplete later page still sends the job to its original runner.
 
 Reservations cover cooperating workflows in one repository. Other workflows
 can still use the same labels directly. A hold protects a count of interchangeable workers. A replacement VM can satisfy the same labels.
