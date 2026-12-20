@@ -60,6 +60,44 @@ if args[0] == "exec" and "exec ./run.sh" in str(args):
 """
 
 
+class GuestRegistry(unittest.TestCase):
+    def test_unpack_pins_versions_and_rechecks_the_prepared_set(self):
+        program = WORKER.read_text().split("<<'UNPACK'\n")[1].split("\nUNPACK")[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "registry/cache/index.crates.io-1949cf8c6b5b557f"
+            cache.mkdir(parents=True)
+            (cache / "demo-crate-2.1.0+meta.crate").touch()
+            (cache / "old-1.0.0.crate").touch()
+            (root / ".runski-seed").write_text("2\n")
+            cargo = root / "cargo"
+            cargo.write_text("""#!/bin/sh
+set -eu
+test "$1 $2 $3 $4" = 'info --offline --registry crates-io'
+case "$5" in
+  old@1.0.0) echo 'could not find exact version' >&2; exit 101 ;;
+  demo-crate@2.1.0+meta)
+    src='registry/src/index.crates.io-1949cf8c6b5b557f/demo-crate-2.1.0+meta'
+    mkdir -p "$src"
+    touch "$src/Cargo.toml" "$src/.cargo-ok" ;;
+  *) exit 1 ;;
+esac
+""")
+            cargo.chmod(0o700)
+
+            def invoke(mode):
+                return subprocess.run([sys.executable, "-IB", "-", mode, str(cargo)], cwd=root,
+                                      input=program, text=True, capture_output=True, timeout=10)
+
+            result = invoke("prepare")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("1 unpacked crates, 1 archive-only", result.stdout)
+            cargo.unlink()
+            self.assertEqual(invoke("verify").returncode, 0)
+            next(root.rglob(".cargo-ok")).unlink()
+            self.assertNotEqual(invoke("verify").returncode, 0)
+
+
 @unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid(),
                      "requires a non-root Apple Silicon test host")
 class MacWorker(unittest.TestCase):
@@ -79,7 +117,7 @@ class MacWorker(unittest.TestCase):
         tart.write_text("#!" + sys.executable + "\n" + FAKE)
         tart.chmod(0o700)
 
-    def exercise(self, mode, profile="rust", *, bake=False, image=IMAGE, bundle=None):
+    def exercise(self, mode, profile="rust", *, bake=False, image=IMAGE, bundle=None, unpack=False):
         (self.storage / "mode").write_text(mode)
         log = self.storage / "events"
         log.write_text("")
@@ -92,6 +130,8 @@ class MacWorker(unittest.TestCase):
                 ["https://github.com/example/app", NAME, "pool-extra", "8", "16", profile, "10", image])
         if bundle is not None:
             args = ["--extend-rust-image", "ci", image, str(bundle)]
+        if unpack:
+            args.append("--unpack")
         done = subprocess.run(
             ["/bin/bash", "-c", script, "_", *args],
             input=b"sample-stdin\n", env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
@@ -197,7 +237,24 @@ class MacWorker(unittest.TestCase):
         self.assertEqual([cmd[-1] for cmd in commands if "--prepare-image" in str(cmd)],
                          [hashlib.sha256(b"trusted-bundle").hexdigest()])
         self.assertEqual([cmd[1] for cmd in commands if "--prebuilt" in str(cmd)], [probe])
+        self.assertFalse(any("--offline" in str(cmd) for cmd in commands))
         self.assertTrue((self.root / (new + ".json")).exists())
+        self.assertEqual(self.marker.read_bytes(), original.read_bytes())
+
+    def test_offline_extraction_and_clone_check_only_during_image_extension(self):
+        self.assertNotEqual(self.exercise("ok", bake=True, unpack=True)[0].returncode, 0)
+        self.assertEqual(self.exercise("ok", bake=True)[0].returncode, 0)
+        original, = self.root.glob("runski-base-*.json")
+        self.marker.write_bytes(original.read_bytes())
+        self.marker.chmod(0o600)
+        bundle = self.home / "image.tgz"
+        bundle.write_bytes(b"trusted-bundle")
+        bundle.chmod(0o600)
+        done, events = self.exercise("ok", bundle=bundle, unpack=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        new, probe = [cmd[2] for cmd, _ in events if cmd[0] == "clone"]
+        self.assertEqual([(cmd[1], cmd[-1]) for cmd, _ in events if "--offline" in str(cmd)],
+                         [(new, "prepare"), (probe, "verify")])
         self.assertEqual(self.marker.read_bytes(), original.read_bytes())
 
     def test_prepared_requires_opt_in_matching_profile_and_source(self):
