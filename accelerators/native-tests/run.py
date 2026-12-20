@@ -1,10 +1,12 @@
 """Run a complete Cargo workspace's native libtest binaries concurrently."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
 import json
+from itertools import count
+from queue import PriorityQueue
 import os
 from pathlib import Path
 import re
@@ -221,6 +223,29 @@ def checked(raw, selected, ignored, filtered=0):
     require(found == names, "Missing libtest results")
 
 
+class ReadyGroups:
+    """Prioritize work waiting for a slot, without delaying ready binaries."""
+
+    def __init__(self, pool, priority):
+        self.pool = pool
+        self.priority = priority
+        self.pending = PriorityQueue()
+        self.serial = count()
+
+    def submit(self, fn, name, *args):
+        future = Future()
+        self.pending.put((self.priority(name), next(self.serial), future, fn, name, args))
+        self.pool.submit(self._next)
+        return future
+
+    def _next(self):
+        _, _, future, fn, name, args = self.pending.get_nowait()
+        try:
+            future.set_result(fn(name, *args))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+
 class Runner:
     def __init__(self, options):
         self.options = options
@@ -280,14 +305,14 @@ class Runner:
                     self.stop(proc)
                 self.active.discard(proc)
 
-    def run_group(self, name, binary, env, cwd, group, total, split):
+    def run_group(self, name, binary, env, cwd, group, total, suffix):
         selected, ignored = group
         command = [binary, "--color", "never", "--format", "pretty",
                    "--test-threads", str(self.options.test_threads)]
-        if split:
+        if suffix:
             command += ["--exact", "--", *sorted(selected | ignored)]
         start = time.monotonic()
-        result = self.invoke(command, cwd=cwd, env=env, log=name)
+        result = self.invoke(command, cwd=cwd, env=env, log=name + suffix)
         checked(result, selected, ignored, total - len(selected) - len(ignored))
         return {"elapsed_s": round(time.monotonic() - start, 3), "selected": len(selected),
                 "ignored": len(ignored), "started_s": round(start - self.started, 3)}
@@ -312,8 +337,8 @@ class Runner:
                 require(parts and set().union(*parts) == expected and sum(map(len, parts)) == len(expected),
                         f"Incomplete or duplicate shard plan for {name}")
             for i, group in enumerate(groups):
-                label = f"{name} {i+1}/{len(groups)}" if len(groups) > 1 else name
-                work.append(pool.submit(self.run_group, label, binary, env, cwd, group, len(names), len(groups) > 1))
+                suffix = f" {i+1}/{len(groups)}" if len(groups) > 1 else ""
+                work.append(pool.submit(self.run_group, name, binary, env, cwd, group, len(names), suffix))
         return work, selected, ignored
 
     def collect(self, name, scheduled):
@@ -393,7 +418,8 @@ class Runner:
             return (hints.index(key) if key in hints else len(hints), -seconds, name)
 
         scheduled = {}
-        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            pool = ReadyGroups(executor, priority)
             with ThreadPoolExecutor(max_workers=1) as listing:
                 def enqueue(name, artifact, linked):
                     scheduled[name] = listing.submit(self.target, name, artifact, linked, pool)

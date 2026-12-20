@@ -21,6 +21,20 @@ import run
 
 
 class ParserTests(unittest.TestCase):
+    def test_ready_groups_give_longest_waiting_target_the_next_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        output = []
+        gate = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(gate.wait, 3)
+            pending = run.ReadyGroups(executor, lambda name: -{"slow": 50, "fast": 1}[name])
+            jobs = [pending.submit(lambda name, i: output.append((name, i)), key, i)
+                    for i, key in enumerate(["fast", "slow", "slow"])]
+            gate.set()
+            for j in jobs:
+                j.result(timeout=5)
+        self.assertEqual(output, [("slow", 1), ("slow", 2), ("fast", 0)])
+
     def test_feature_only_arguments(self):
         flags = ["--features", "lib/one,lib/two", "--no-default-features", "-F", "", "--features=other"]
         self.assertEqual(run.feature_flags(flags), flags)
