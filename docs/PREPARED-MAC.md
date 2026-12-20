@@ -28,6 +28,49 @@ job, registration or operator token. Preparation prints a private JSON
 receipt only after verification. Keep the base stopped and dedicated to
 cloning. Never promote a used runner disk.
 
+## Optional Rust driver and public crate archives
+
+Select a verified Rust base using the instructions below before extending it.
+On a trusted machine with Python 3.11 or later, prepare the bundle from a
+reviewed Runski checkout. Fetch dependencies for the target platforms into
+a trusted Cargo home using the application's locked manifests. Repeat
+`--lock` for independent workspaces. The builder includes the six driver
+inputs, public crates.io archives whose checksums match the lockfiles,
+and available sparse index entries for all locked public names, including
+dependencies for other targets. It excludes app source,
+lockfiles, extracted crates, compiled targets, private registries and
+Cargo credentials. Missing archives are ordinary cache misses.
+
+```bash
+umask 077
+python3 -IB tools/rust-bundle.py --out "$HOME/rust-bundle.tgz" \
+  --lock /absolute/path/to/Cargo.lock
+shasum -a 256 "$HOME/rust-bundle.tgz"
+```
+
+Transfer only this private archive and the reviewed supervisor to the
+operator Mac, verify the checksum and use an absolute path. The bundle
+contains code that runs inside the image builder. Never accept a bundle
+from a PR, a job artifact or a used VM. Allow capacity for one additional
+guest during assembly. With the same pool and digest used to prepare the
+original image, run the following with the matching supervisor.
+
+```bash
+chmod 600 "$HOME/rust-bundle.tgz"
+"$root/macos-worker.sh" --extend-rust-image "$pool" "$image" "$HOME/rust-bundle.tgz" </dev/null
+```
+
+The command clones the selected stopped base, checks the transfer digest,
+builds and verifies the driver, then checks reuse and archive count on a
+second disposable boot. It emits a new receipt without changing the active
+selection. Select that receipt as described below before the next standby
+starts. Enable `prebuilt: 'true'` and/or `registry-seed: 'true'` in the
+[Rust action](../accelerators/rust/README.md). Pin that action to the same
+builder sources. Each job uses its own clone, and both options fall back
+to normal preparation when unavailable. Rebuild the bundle after changing
+the driver or to refresh the cached crates. Remove the staging archive when
+installation is complete.
+
 ## Switch and revert
 
 Use the exact receipt printed by the previous command. Set the pool identifier
