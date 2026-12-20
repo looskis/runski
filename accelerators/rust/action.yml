@@ -22,6 +22,12 @@ inputs:
   optimize-test-deps:
     description: Use the SQL and cryptography dependency profile in a separate test Cargo home.
     default: 'false'
+  prebuilt:
+    description: Use a matching driver from a trusted disposable image, rebuilding on a miss.
+    default: 'false'
+  registry-seed:
+    description: Use public crate archives from the disposable image with normal online fallback.
+    default: 'false'
   cache:
     description: Dependency cache mode (off, read-only, or read-write).
     default: 'off'
@@ -54,6 +60,8 @@ runs:
         DRIVER_JOBS: ${{ inputs.jobs }}
         DRIVER_LLD: ${{ inputs.lld }}
         DRIVER_DEPS: ${{ inputs.optimize-test-deps }}
+        DRIVER_PREBUILT: ${{ inputs.prebuilt }}
+        DRIVER_REGISTRY_SEED: ${{ inputs.registry-seed }}
       run: bash "$GITHUB_ACTION_PATH/setup.sh"
     - id: restore
       if: steps.setup.outputs.cache-key != ''

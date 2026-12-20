@@ -2,13 +2,13 @@
 set -euo pipefail
 umask 077
 case "$DRIVER_VERSION" in 1.95.0|1.100.0) ;; *) exit 2 ;; esac
-[[ "$DRIVER_PACKAGE" =~ ^[a-zA-Z0-9_-]+$ ]]
-[[ "$DRIVER_CRATE" =~ ^[a-zA-Z0-9_]*$ ]]
+[[ "$DRIVER_PACKAGE" =~ ^[a-zA-Z0-9_-]+$ ]] || exit 2
+[[ "$DRIVER_CRATE" =~ ^[a-zA-Z0-9_]*$ ]] || exit 2
 for n in "$DRIVER_JOBS" "$DRIVER_THREADS"; do
-  [[ "$n" =~ ^[1-9][0-9]{0,2}$ && $n -le 128 ]]
+  [[ "$n" =~ ^[1-9][0-9]{0,2}$ && $n -le 128 ]] || exit 2
 done
-for flag in "$DRIVER_LLD" "$DRIVER_DEPS"; do
-  [[ "$flag" == true || "$flag" == false ]]
+for flag in "$DRIVER_LLD" "$DRIVER_DEPS" "${DRIVER_PREBUILT:-false}" "${DRIVER_REGISTRY_SEED:-false}"; do
+  [[ "$flag" == true || "$flag" == false ]] || exit 2
 done
 case "$(uname -sm)" in 'Darwin arm64'|'Linux aarch64') ;; *) echo 'Requires native ARM64' >&2; exit 1 ;; esac
 
@@ -22,7 +22,9 @@ case "${DRIVER_CACHE:-off}" in
   *) echo 'Invalid Rust cache mode' >&2; exit 2 ;;
 esac
 rustup toolchain install "$DRIVER_VERSION" --profile minimal --component rustc-dev,rustfmt,clippy --no-self-update
-python3 -I -B "$GITHUB_ACTION_PATH/build.py" --version "$DRIVER_VERSION" --out "$out"
+args=(--version "$DRIVER_VERSION" --out "$out")
+if [[ ${DRIVER_PREBUILT:-false} == true ]]; then args+=(--prebuilt); fi
+python3 -I -B "$GITHUB_ACTION_PATH/build.py" "${args[@]}"
 if [[ "$DRIVER_DEPS" == true ]]; then
   mkdir -p "$out/cargo"
   cp "$GITHUB_ACTION_PATH/test-deps.toml" "$out/cargo/config.toml"
@@ -31,6 +33,17 @@ if [[ ${DRIVER_CACHE:-off} != off ]]; then
   key=$(python3 -I -B "$GITHUB_ACTION_PATH/cache.py" key "$out/cargo")
   echo "cache-key=$key" >> "$GITHUB_OUTPUT"
   echo "cargo-home=$out/cargo" >> "$GITHUB_OUTPUT"
+fi
+if [[ ${DRIVER_REGISTRY_SEED:-false} == true && "$DRIVER_DEPS" == false && ${DRIVER_CACHE:-off} == off ]]; then
+  # This is the disposable clone's private copy. Cargo still verifies
+  # lockfile checksums and can fetch crates added since image preparation.
+  seed="$HOME/.local/share/runski/cargo-seed"
+  if [[ -d "$seed/registry" && -f "$seed/.runski-seed" && -O "$seed" && ! -L "$seed" ]]; then
+    echo "CARGO_HOME=$seed" >> "$GITHUB_ENV"
+    echo "Using prepared Cargo registry"
+  else
+    echo "Prepared registry unavailable. Using normal Cargo resolution."
+  fi
 fi
 {
   echo "RUSTUP_TOOLCHAIN=$DRIVER_VERSION"

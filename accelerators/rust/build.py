@@ -3,7 +3,8 @@
 """Build a CPU-only Rust driver for native ARM64 Linux or macOS from local rustc-dev."""
 
 import argparse
-from hashlib import sha256
+from hashlib import file_digest, sha256
+import json
 import os
 from pathlib import Path
 import platform
@@ -14,6 +15,9 @@ import tomllib
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
+INPUTS = ("build.py", "collect.rs", "driver.rs", "merge.rs", "overlap.rs", "wrapper.rs")
+BINARIES = ("rustc-driver", "rustc-wrapper", "runski-cc")
+MANIFEST = "manifest.json"
 
 
 class Pin(NamedTuple):
@@ -172,7 +176,59 @@ def verify(rustc, driver, env):
             raise RuntimeError("stable feature gate or type error diagnostic missing")
 
 
-def build(version, out):
+def image_dir(version):
+    return Path.home() / ".local/share/runski/rust" / version
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def manifest(version, rustc, host, base, binaries):
+    # Do not include the action checkout path. The operator stages the
+    # reviewed sources in a different directory during image assembly.
+    root = rustc.parent.parent
+    compiler = [base / "Cargo.toml", *sorted((base / "src").rglob("*.rs"))]
+    record = {
+        "schema": 1, "version": version, "commit": PINS[version].commit,
+        "host": host, "sysroot": str(root), "rustc": digest(rustc),
+        "libraries": {p.name: digest(p) for p in (root / "lib").glob("librustc_driver-*")},
+        "compiler": {str(path.relative_to(base)): digest(path) for path in compiler},
+        "inputs": {name: digest(HERE / name) for name in INPUTS},
+        "binaries": {name: digest(binaries / name) for name in BINARIES},
+    }
+    return json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf8")
+
+
+def reuse(image, dest, version, rustc, host, base):
+    """Check a trusted image's local files, copying only into a fresh job directory."""
+    try:
+        if image.resolve(strict=True) != image or not image.is_dir():
+            return False
+        meta = image.stat()
+        if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+            return False
+        for name in (*BINARIES, MANIFEST):
+            path = image / name
+            if path.is_symlink() or not path.is_file():
+                return False
+            meta = path.stat()
+            if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+                return False
+        for name in BINARIES:
+            shutil.copyfile(image / name, dest / name)
+            (dest / name).chmod(0o700)
+        # Verify the copies that will run. Never link a job's writable
+        # files back to the prepared driver or execute a path in the image.
+        expected = manifest(version, rustc, host, base, dest)
+        with (image / MANIFEST).open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except (OSError, RuntimeError):
+        return False
+
+
+def build(version, out, *, prebuilt=False, prepare_image=False):
     if not out.is_absolute():
         raise ValueError("--out must be an absolute directory")
     env = environment()
@@ -181,7 +237,19 @@ def build(version, out):
     base = root / "lib/rustlib/rustc-src/rust/compiler/rustc_monomorphize"
     if not base.is_dir():
         raise ValueError(f"install rustup component add --toolchain {version} rustc-dev")
-    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    image = image_dir(version) if prebuilt else None
+    if image and out.resolve().is_relative_to(image):
+        raise ValueError("use a job output directory separate from the prepared driver")
+    out.mkdir(mode=0o700, parents=True, exist_ok=not prepare_image)
+    if image:
+        with tempfile.TemporaryDirectory(dir=out, prefix=".reuse-") as tmp:
+            tmp = Path(tmp)
+            if reuse(image, tmp, version, rustc, host, base):
+                for name in BINARIES:
+                    (tmp / name).replace(out / name)
+                print(f"Reused verified Runski Rust driver {version} ({host})", flush=True)
+                return
+        print("Prepared driver unavailable or changed. Building from source.", flush=True)
     with tempfile.TemporaryDirectory(dir=out, prefix=".build-") as tmp:
         tmp = Path(tmp)
         main = prepare(base, tmp / "src", PINS[version])
@@ -205,17 +273,29 @@ def build(version, out):
                check=True, env=dict(env, RUNSKI_BUILT_SYSROOT=str(root), RUNSKI_BUILT_HOST=host))
         os.link(wrapper, tmp / "runski-cc")
         verify(rustc, driver, env)
-        for name in ("rustc-driver", "runski-cc", "rustc-wrapper"):
+        for name in BINARIES:
+            (tmp / name).chmod(0o700)
             (tmp / name).replace(out / name)
+        if prepare_image:
+            (out / MANIFEST).write_bytes(manifest(version, rustc, host, base, out))
+            (out / MANIFEST).chmod(0o600)
         print(f"Verified {version} and installed in {out}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True, choices=PINS)
-    parser.add_argument("--out", required=True, type=Path)
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--out", type=Path)
+    destination.add_argument("--prepare-image", action="store_true",
+                             help="Build and verify a driver in a clean, trusted base image")
+    parser.add_argument("--prebuilt", action="store_true",
+                        help="Reuse an exact image match, falling back to the source build")
     args = parser.parse_args()
+    if args.prepare_image and args.prebuilt:
+        parser.error("--prepare-image always builds from source")
     try:
-        build(args.version, args.out)
+        build(args.version, image_dir(args.version) if args.prepare_image else args.out,
+              prebuilt=args.prebuilt, prepare_image=args.prepare_image)
     except (ValueError, RuntimeError, OSError, sp.SubprocessError) as exc:
         parser.exit(1, f"{exc}\n")

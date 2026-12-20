@@ -58,6 +58,62 @@ RUSTUP_TOOLCHAIN="$version" RUSTC_WRAPPER="$out/rustc-wrapper" \
   against the original traversal, then checks the merge plan against
   rustc's original loop. This slower mode is for validation.
 
+## Optional driver in a disposable image
+
+To move compiler setup out of individual CI jobs, run the following once
+from the reviewed action directory while assembling a clean base image.
+Use the same guest account and installed toolchain path as the eventual
+runner. The version directory must be new.
+
+```sh
+version=1.95.0
+rustup toolchain install "$version" --profile minimal --component rustc-dev,rustfmt,clippy --no-self-update
+python3 -IB build.py --version "$version" --prepare-image
+```
+
+This builds the driver, runs the regular output and diagnostic checks, and
+writes the binaries and manifest under
+`$HOME/.local/share/runski/rust/$version`. Enable `prebuilt: 'true'` on the
+Rust action in a disposable clone. The default is `'false'`. This setting is
+independent of the dependency cache.
+
+The job checks the compiler version, host, revision, sysroot, compiler and
+driver files, Rust sources, and builder inputs. On an exact match it uses
+verified job-local copies of all three executables. A missing or mismatched
+image triggers the regular source build with the same validation. To check
+the hit path in a fresh clone, look for `Reused verified Runski Rust driver`
+after running the following with the same version.
+
+```sh
+python3 -IB build.py --version "$version" --prebuilt --out "$(mktemp -d)"
+```
+
+The manifest detects changes relative to the prepared image. Image provenance
+depends on the trusted build and storage process. Keep the stopped base private
+and clone it for each job. Never seed it from a used runner or accept a
+manifest and binaries from a project checkout or cache restore.
+
+## Optional Cargo registry in a disposable image
+
+Use `registry-seed: 'true'` with a
+[prepared guest](../../docs/PREPARED-MAC.md) to reuse the public crates.io
+index and crate archives. It can be enabled independently of the driver.
+
+```yaml
+- uses: looskis/runski/accelerators/rust@REVIEWED_SHA
+  with:
+    package: sample-lib
+    toolchain: '1.95.0'
+    prebuilt: 'true'
+    registry-seed: 'true'
+```
+
+Each clone uses its own copy at `$HOME/.local/share/runski/cargo-seed`.
+Cargo can download missing crates normally. If the seed is unavailable,
+the action keeps the normal Cargo home. The default is `'false'`. Enabling
+`optimize-test-deps` or the persistent dependency cache takes precedence
+and uses a separate job-local Cargo home.
+
 ## Persistent dependency cache
 
 This is opt-in for test jobs in private repositories. Use an isolated
