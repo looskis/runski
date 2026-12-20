@@ -11,14 +11,19 @@ from urllib.parse import urlsplit
 
 TRIPLE = "x86_64-unknown-linux-gnu"
 TOOLS = r"""ARG BUILDARCH
-RUN case "$BUILDARCH" in \
-      arm64) host=aarch64; apt-get update -qq \
-        && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
-        && rm -rf /var/lib/apt/lists/* ;; \
+RUN set -eu; \
+    case "$BUILDARCH" in \
+      arm64) host=aarch64; \
+        (apt-get update -qq \
+         && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
+         && rm -rf /var/lib/apt/lists/*) & apt_pid=$! ;; \
       amd64) host=x86_64 ;; \
       *) exit 1 ;; \
-    esac \
- && rustup target add x86_64-unknown-linux-gnu \
+    esac; \
+    status=0; \
+    rustup target add x86_64-unknown-linux-gnu || status=$?; \
+    if [ "$BUILDARCH" = arm64 ]; then wait "$apt_pid" || status=$?; fi; \
+    test "$status" -eq 0 \
  && rustc -vV | grep -Fx "host: $host-unknown-linux-gnu" \
  && command -v x86_64-linux-gnu-gcc && command -v x86_64-linux-gnu-ar
 ENV CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
