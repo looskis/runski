@@ -6,6 +6,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -90,6 +91,46 @@ class MacWorker(unittest.TestCase):
         self.assertNotIn(b"sample-stdin", done.stdout + done.stderr)
         events = [json.loads(line) for line in log.read_text().splitlines()]
         return done, events
+
+    def standby(self, *, activate):
+        (self.storage / "mode").write_text("ok")
+        log = self.storage / "events"
+        log.write_text("")
+        args = ["https://github.com/example/app", NAME, "mac-vm", "8", "16", "rust", "10", IMAGE]
+        with subprocess.Popen(["/bin/bash", str(WORKER), *args, "--standby"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"}) as worker:
+            try:
+                for _ in range(160):
+                    if "brew --version" in log.read_text() or worker.poll() is not None:
+                        break
+                    time.sleep(.05)
+                # Preparation can finish without registration input.
+                time.sleep(.25)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertIn("brew --version", str(events))
+                self.assertIsNone(worker.poll())
+                self.assertFalse(any(cmd[:2] == ["exec", "-i"] or size for cmd, size in events))
+                stdout, stderr = worker.communicate(b"sample-stdin\n" if activate else b"", timeout=10)
+                self.assertEqual(worker.returncode, 0, stderr)
+                self.assertEqual(stdout, b"RUNSKI_MACOS_CLEAN=1\n")
+                self.assertNotIn(b"sample-stdin", stdout + stderr)
+            finally:
+                if worker.poll() is None:
+                    worker.terminate()
+                    worker.wait(timeout=10)
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len([cmd for cmd, _ in events if cmd[:2] == ["exec", "-i"]]), int(activate))
+        self.assertEqual(len([cmd for cmd, _ in events if "exec ./run.sh" in str(cmd)]), int(activate))
+        self.assertEqual([size for _, size in events if size], [len(b"sample-stdin\n")] if activate else [])
+        self.assertEqual(events[-1][0], ["delete", "runski-" + NAME])
+        self.assertFalse((self.vms / ("runski-" + NAME)).exists())
+
+    def test_standby_waits_for_activation_before_registration(self):
+        self.standby(activate=True)
+
+    def test_standby_eof_removes_unregistered_guest(self):
+        self.standby(activate=False)
 
     def test_prepare_verifies_unregistered_child_before_publishing(self):
         done, events = self.exercise("ok", bake=True)

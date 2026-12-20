@@ -52,3 +52,40 @@ The local macOS coordinator watches for a completed supervisor after the
 initial provisioning interval. It still checks the cleanup acknowledgement
 and remote registration before replacement. The pool retains its configured
 capacity. A single slot runs one VM job at a time.
+
+## Optional standby for a single job slot
+
+A local Mac pool can prepare its next VM while the current job runs. Enable
+this only on hosts that have room for two booted macOS guests, including the
+extra guest's memory, storage and startup activity. Both guests use the pool's
+configured CPU and memory settings. There is still only one job slot. The
+default waits for teardown before booting the next VM.
+
+Install the matching supervisor and coordinator together. For the example
+pool above, add the following option to the coordinator invocation.
+
+```bash
+python3 -I -B tools/fleet.py "$HOME/.runski-fleet/apps/mac-ci.json" \
+    --local --serve --retire-expired --prewarm-macos
+```
+
+When generating LaunchAgents, pass `--retire-expired --prewarm-macos mac-ci`
+to `tools/local-agents.py`. Keep any existing reboot-recovery and publisher
+settings. Switch the pool only after its current job completes.
+
+1. A confirmed busy, online runner with the expected lease label can start
+   one fresh Tart clone under a private `.standby` reservation. It boots
+   from the configured base and prepares the runner without a checkout,
+   registration token or work listener. Discovery publishes active slots only.
+2. The coordinator waits for the old supervisor's cleanup acknowledgement
+   and for a fresh GitHub inventory without the previous registration. It
+   checks the standby reservation and promotes that exact child using its
+   original pipe. Only then can the new VM register and accept a job.
+3. When the coordinator stops, an unpromoted guest is discarded. Closing
+   the empty registration pipe cancels a waiting guest. A same-boot orphan
+   reservation requires inspection before restart. After a verified host
+   reboot, the optional reboot recovery path archives an old standby record
+   separately. It never claims the old guest or grants it registration.
+
+To return to serial boot, drain the job and remove the opt-in flag from the
+pool's launch arguments. A prepared image can still be used without standby.
