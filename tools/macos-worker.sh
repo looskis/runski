@@ -164,12 +164,34 @@ mv "$stage/cargo" "$area/cargo-seed"
 mkdir -p "$area/cargo-seed/registry/cache"
 mv "$stage/driver" "$area/rust/1.95.0-source"
 python3 -IB "$area/rust/1.95.0-source/build.py" --version 1.95.0 --prepare-image
+# Flush the new files and directory entries before the hypervisor stops
+# this VM. The second boot below must find the exact same manifest.
+test -s "$area/rust/1.95.0/manifest.json"
+sync
+shasum -a 256 "$area/rust/1.95.0/manifest.json"
+sync
 """
-verify_rust = guest + r"""
+verify_rust = tools + r"""
+verify_tools
 area="$HOME/.local/share/runski"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-[[ ! -e "$runner" && ! -L "$runner" ]] || exit 1
+shasum -a 256 "$area/rust/1.95.0/manifest.json"
+# Validate the stopped image's own files first, then exercise the normal
+# job-local copy path. A successful rebuild is not proof of a cache hit.
+python3 -IB - "$area/rust/1.95.0-source/build.py" <<'CHECK'
+import json, runpy, sys
+driver = runpy.run_path(sys.argv[1])
+version = "1.95.0"
+image = driver["image_dir"](version)
+rustc, host = driver["toolchain"](version, driver["environment"]())
+base = rustc.parent.parent / "lib/rustlib/rustc-src/rust/compiler/rustc_monomorphize"
+expected = json.loads((image / driver["MANIFEST"]).read_bytes())
+observed = json.loads(driver["manifest"](version, rustc, host, base, image))
+if observed != expected:
+    raise SystemExit("Driver image mismatch in " + ", ".join(
+        k for k in observed if observed[k] != expected.get(k)))
+CHECK
 python3 -IB "$area/rust/1.95.0-source/build.py" --version 1.95.0 --prebuilt --out "$out" |
     tee "$out/reuse.log"
 grep -q 'Reused verified Runski Rust driver' "$out/reuse.log"
