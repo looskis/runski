@@ -80,13 +80,24 @@ def matches(repo, sha, path, digest, token):
 
 
 def jobs(env):
+    return job_plan(env, studio_first=False)[0]
+
+
+def job_plan(env, *, studio_first):
     plan = parse(env["QUEUE_PLAN"], 8192)
     valid(1 <= len(plan) <= 32)
     checks = {}
     result = {}
+    idle_only = set()
+    fields = {"pool", "studio", "hosted", "pin"}
+    if studio_first:
+        fields.add("wait")
     for name, spec in plan.items():
         valid(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,47}", name))
-        valid(isinstance(spec, dict) and set(spec) <= {"pool", "studio", "hosted", "pin"})
+        valid(isinstance(spec, dict) and set(spec) <= fields)
+        valid(type(spec.get("wait", True)) is bool)
+        if not spec.get("wait", True):
+            idle_only.add(name)
         valid(re.fullmatch(POOL, spec["pool"]))
         valid(all(type(spec[k]) is int and 1 <= spec[k] <= 86400 for k in ("studio", "hosted")))
         enabled = True
@@ -100,7 +111,7 @@ def jobs(env):
                                        *pair, env["QUEUE_TOKEN"])
             enabled = checks[pair]
         result[name] = (spec["pool"] if enabled else None, spec["studio"], spec["hosted"])
-    return result
+    return result, idle_only
 
 
 def schedule(tasks, pools, age, limit):
