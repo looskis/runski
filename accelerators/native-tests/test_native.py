@@ -91,6 +91,15 @@ class ParserTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "did not finish"):
                 run.discover(meta, stream(), lambda k, *_: ready.append(k))
 
+            end = {"reason": "build-finished", "success": True}
+            missing = [json.dumps(item) for item in (artifact, end)]
+            with self.assertRaisesRegex(ValueError, "Missing runtime executable"):
+                run.discover(meta, missing, lambda *_: self.fail("ran a stale binary"))
+            missing.insert(1, json.dumps(dict(artifact, target=exe, profile={"test": False},
+                                              executable=str(path))))
+            with self.assertRaisesRegex(ValueError, "Missing integration binary"):
+                run.discover(meta, missing, lambda *_: self.fail("ran a stale binary"))
+
     def test_custom_harness(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Cargo.toml"
@@ -118,6 +127,7 @@ class ParserTests(unittest.TestCase):
             binaries, _ = discover(dict(artifact, profile={"test": False}), artifact, end)
             self.assertEqual(list(binaries), ["tiny/example/sample"])
             for records in ([artifact, artifact, end], [end], [artifact], [artifact, dict(end, success=False)],
+                            [artifact, dict(end, success=False), end],
                             [dict(artifact, executable=None), end]):
                 with self.assertRaises(ValueError):
                     discover(*records)

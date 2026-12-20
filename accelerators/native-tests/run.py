@@ -121,7 +121,8 @@ def discover(metadata, output, ready=None):
         data = json.loads(line)
         require(not finished, "Unexpected Cargo output after build-finished")
         if data["reason"] == "build-finished":
-            finished = data["success"] is True
+            require(data["success"] is True, "Cargo did not finish a test build")
+            finished = True
         elif data["reason"] == "build-script-executed":
             linked.extend(data.get("linked_paths", []))
         elif data["reason"] == "compiler-artifact" and not data["profile"]["test"]:
@@ -129,6 +130,9 @@ def discover(metadata, output, ready=None):
             # executable on disk is insufficient evidence of a current build.
             pkg_id = data["package_id"]
             if ready and data.get("executable") and data["target"]["kind"] == ["bin"] and pkg_id in required_bins:
+                executable = Path(data["executable"]).resolve(strict=True)
+                require(executable.is_file() and os.access(executable, os.X_OK),
+                        f"Missing integration binary: {executable}")
                 required_bins[pkg_id].discard(data["target"]["name"])
                 if not required_bins[pkg_id]:
                     for name in pending.pop(pkg_id, []):
@@ -149,6 +153,7 @@ def discover(metadata, output, ready=None):
                 else:
                     ready(name, binaries[name], tuple(linked))
     require(finished and binaries, "Cargo did not finish a test build")
+    require(not pending, "Missing runtime executable for integration tests")
     missing = expected.difference(binaries)
     require(not missing, f"Missing Cargo test targets: {sorted(missing)}")
     return binaries, linked
