@@ -90,10 +90,32 @@ class SetupTests(unittest.TestCase):
     def test_private_job_cargo_home_takes_precedence(self):
         (self.seed / "registry").mkdir(parents=True)
         (self.seed / ".runski-seed").touch()
+        (self.seed / "registry/example.crate").write_bytes(b"public")
+        (self.seed / "credentials.toml").write_text("excluded")
+        (self.seed / "config.toml").write_text("excluded")
         for settings in (dict(DRIVER_DEPS="true"), dict(DRIVER_CACHE="read-only")):
             home = self.setup_action(DRIVER_REGISTRY_SEED="true", **settings)
             self.assertEqual(home.name, "cargo")
             self.assertEqual(home.parent.parent, self.root)
+            self.assertFalse((home / "credentials.toml").exists())
+            if "DRIVER_DEPS" in settings:
+                self.assertEqual((home / "config.toml").read_bytes(), (build.HERE / "test-deps.toml").read_bytes())
+            else:
+                self.assertFalse((home / "config.toml").exists())
+            archive = home / "registry/example.crate"
+            self.assertEqual(archive.read_bytes(), b"public")
+            archive.write_bytes(b"private job edit")
+            self.assertEqual((self.seed / "registry/example.crate").read_bytes(), b"public")
+
+    def test_combined_settings_and_no_seed_without_opt_in(self):
+        (self.seed / "registry").mkdir(parents=True)
+        (self.seed / ".runski-seed").touch()
+        (self.seed / "registry/example.crate").touch()
+        home = self.setup_action(DRIVER_DEPS="true")
+        self.assertFalse((home / "registry").exists())
+        home = self.setup_action(DRIVER_REGISTRY_SEED="true", DRIVER_DEPS="true", DRIVER_CACHE="read-write")
+        self.assertTrue((home / "registry/example.crate").exists())
+        self.assertTrue((home / "config.toml").is_file())
 
 
 class PrebuiltTests(unittest.TestCase):

@@ -77,6 +77,70 @@ and the regular file to 0600. Links, malformed versions and insecure
 permissions stop provisioning. Remove the pin to restore the default for
 new workers. No running guest or runner label is changed.
 
+### Prepare the Rust driver and public crates
+
+Optionally add a bundle to a pinned Rust pool running 1.95.0 or 1.100.0.
+This moves driver compilation and public dependency preparation into
+guest startup, before registration. It adds work to VM replacement.
+Measure both job duration and queue time.
+
+Build the bundle on a trusted machine with Python 3.11 or later from a
+reviewed Runski checkout. Use the same revision for the Rust accelerator.
+Populate a private Cargo home from the application's trusted lockfiles
+first. Include Linux dependencies even if preparing on another platform.
+Repeat `--lock` for additional workspaces.
+
+```bash
+umask 077
+python3 -IB tools/rust-bundle.py --out "$HOME/rust-bundle.tgz" \
+  --lock /absolute/path/to/Cargo.lock
+shasum -a 256 "$HOME/rust-bundle.tgz"
+```
+
+The archive includes six reviewed driver inputs, checksummed public
+crate archives and available crates.io index metadata. It contains no
+application checkout, extracted host package tree or host Cargo config.
+Missing crates can still be downloaded normally. Never install a PR
+artifact, a used VM's files or a job cache as an operator bundle.
+
+On the operator Mac, verify the transferred archive against the digest
+recorded at creation and use the same private directory and pool name
+as the toolchain pin. For example, with `expected` set to the trusted
+digest and the toolchain pin installed for `build`, run the following.
+
+```bash
+set -eu
+umask 077
+dir="$HOME/.local/share/runski/prewarm"
+cd "$HOME"
+printf '%s  rust-bundle.tgz\n' "$expected" | shasum -a 256 -c -
+tmp=$(mktemp "$dir/.archive.XXXXXXXX")
+install -m 600 rust-bundle.tgz "$tmp"
+mv "$tmp" "$dir/rust-bundle-$expected.tgz"
+tmp=$(mktemp "$dir/.selector.XXXXXXXX")
+printf '%s\n' "$expected" > "$tmp"
+mv "$tmp" "$dir/build.rust-bundle"
+```
+
+The optional second line of the selector is `unpack`. This runs offline
+`cargo info` for each exact version as the guest's job user to unpack
+public archives before registration. If an exact version is unavailable
+to offline lookup, its archive remains available for the locked build.
+Omit that line for a faster archive-only bootstrap. Multiple pools may
+use separate selector files pointing to the same digest. The selector
+and bundle must be private, operator-owned regular files with no links.
+
+The host verifies the digest of a private copy before starting the VM.
+The unregistered guest verifies it again, builds and tests the driver
+as `ciworker`, and makes the public registry available both to ordinary
+Cargo commands and to the [Rust accelerator](../accelerators/rust/README.md).
+Use `prebuilt: 'true'` to request the driver and `registry-seed: 'true'`
+for the accelerator's prepared registry path. The job still validates
+driver and toolchain identity. An absent selector keeps normal provisioning.
+A selected but unreadable, mismatched or malformed bundle fails closed
+before registration. To roll back, remove only the pool's `.rust-bundle`
+selector. Keep its toolchain pin to continue prewarming the compiler.
+
 ## Browser and Redis jobs
 
 Use `--profile web` (or `"profile": "web"` in a Linux fleet pool) to add

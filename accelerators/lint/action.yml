@@ -23,8 +23,11 @@ inputs:
     description: Crate directory name under target/doc, with underscores.
     required: true
   jobs:
-    description: Maximum parallel Cargo jobs per profile.
+    description: Maximum parallel Cargo jobs per command.
     default: '6'
+  release-jobs:
+    description: Optional Cargo job limit for release Clippy only. Defaults to jobs.
+    default: ''
 runs:
   using: composite
   steps:
@@ -38,4 +41,5 @@ runs:
         LINT_POLICY_SHA256: ${{ inputs.policy-sha256 }}
         LINT_CRATE: ${{ inputs.crate }}
         LINT_JOBS: ${{ inputs.jobs }}
+        LINT_RELEASE_JOBS: ${{ inputs.release-jobs }}
       run: nice -n 3 python3 -I -B "$GITHUB_ACTION_PATH/schedule.py"

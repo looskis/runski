@@ -111,8 +111,11 @@ index and crate archives. It can be enabled independently of the driver.
 Each clone uses its own copy at `$HOME/.local/share/runski/cargo-seed`.
 Cargo can download missing crates normally. If the seed is unavailable,
 the action keeps the normal Cargo home. The default is `'false'`. Enabling
-`optimize-test-deps` or the persistent dependency cache takes precedence
-and uses a separate job-local Cargo home.
+`optimize-test-deps` or the persistent dependency cache keeps a separate
+job-local Cargo home. The setup step copies only the prepared registry
+into that home before cache restore. Cargo configuration and credentials
+are never taken from the seed. Benchmark this separately from a warm
+target cache, since copying an unpacked source tree can add overhead.
 
 ## Persistent dependency cache
 

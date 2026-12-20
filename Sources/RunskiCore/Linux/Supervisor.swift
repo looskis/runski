@@ -35,6 +35,58 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+# A CLI toolchain pin enables an optional, operator-owned per-pool bundle.
+# The supervisor runs with an empty environment and a temporary HOME.
+seed=
+if [[ $profile == rust && $# == 10 && $name =~ ^[a-z0-9][a-z0-9-]{0,23}\.[a-f0-9]{20}$ ]]; then
+    seed=$(/usr/bin/python3 -IB - "$name" "${10}" "$lab/seed.tgz" <<'SELECT_SEED'
+import hashlib, os, pwd, re, stat, sys
+
+name, version, output = sys.argv[1:]
+pool = name.split(".")[0]
+uid = os.getuid()
+flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+
+def check(ok):
+    if not ok:
+        raise SystemExit("Invalid Rust prewarm pin or bundle")
+
+def private(path):
+    fd = os.open(path, flags | os.O_NONBLOCK, dir_fd=directory)
+    meta = os.fstat(fd)
+    check(stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and meta.st_nlink == 1
+          and not meta.st_mode & 0o077)
+    return os.fdopen(fd, "rb")
+
+directory = None
+try:
+    for component in (pwd.getpwuid(uid).pw_dir, ".local", "share", "runski", "prewarm"):
+        child = os.open(component, flags | os.O_DIRECTORY, dir_fd=directory)
+        meta = os.fstat(child)
+        check(meta.st_uid == uid and not meta.st_mode & (0o077 if component == "prewarm" else 0o022))
+        if directory is not None:
+            os.close(directory)
+        directory = child
+    selector = private(pool + ".rust-bundle")
+except FileNotFoundError:
+    sys.exit(0)
+
+with selector:
+    match = re.fullmatch(rb"([a-f0-9]{64})(\nunpack)?\n?", selector.read(80))
+    check(match)
+expected = match[1].decode("ascii")
+with private(pool + ".rust-toolchain") as pin:
+    check(version in ("1.95.0", "1.100.0") and pin.read(33) in (version.encode(), (version + "\n").encode()))
+with private("rust-bundle-" + expected + ".tgz") as source, open(output, "xb") as destination:
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(1048576), b""):
+        digest.update(block)
+        destination.write(block)
+    check(digest.hexdigest() == expected)
+print(expected + (" unpack" if match[2] else " archives"))
+SELECT_SEED
+)
+fi
 fetch() {
     local url=$1 file=$2 sha=$3 tmp="$lab/download"
     if [[ ! -f "$cache/$file" ]]; then
@@ -135,6 +187,57 @@ RUST
 fi
 # shellcheck disable=SC2016
 worker() { guest sudo -n -u ciworker -H bash -ec 'umask go-w; cd /opt/actions-runner; export PATH="$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/bin:$PATH"; exec "$@"' _ "$@"; }
+if [[ -n $seed ]]; then
+    # No host mount, source checkout, token or root shell in this step.
+    # shellcheck disable=SC2016
+    worker bash -ec 'umask 077; cat > "$HOME/seed.tgz"' <"$lab/seed.tgz"
+    worker bash -se -- "${10}" "${seed% *}" "${seed#* }" <<'PREPARE_RUST'
+set -euo pipefail
+umask 077
+cd "$HOME"
+echo "$2  seed.tgz" | sha256sum -c -
+area="$HOME/.local/share/runski"
+mkdir -p "$area"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"; rm -f "$HOME/seed.tgz"' EXIT
+tar --no-same-owner --no-same-permissions -xzf seed.tgz -C "$stage"
+python3 -IB "$stage/driver/build.py" --version "$1" --prepare-image
+mv "$stage/cargo" "$area/cargo-seed"
+cd "$area/cargo-seed"
+export CARGO_HOME="$PWD"
+python3 -IB - "$3" "$(rustup which --toolchain "$1" cargo)" <<'PREPARE_REGISTRY'
+from pathlib import Path
+import re, subprocess, sys
+
+mode, cargo = sys.argv[1:]
+registry = "index.crates.io-1949cf8c6b5b557f"
+packages = sorted((Path("registry/cache") / registry).glob("*.crate"))
+if len(packages) != int(Path(".runski-seed").read_text()):
+    raise SystemExit("Incomplete public crate archive set")
+count = 0
+if mode == "unpack":
+    for package in packages:
+        match = re.fullmatch(r"([a-zA-Z0-9_-]+?)-(\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?)", package.stem)
+        if not match:
+            raise SystemExit("Unexpected crate archive name")
+        result = subprocess.run([cargo, "info", "--offline", "--registry", "crates-io",
+                                 "@".join(match.groups())], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+        if result.returncode == 101 and b"could not find" in result.stderr:
+            continue  # Keep locked, yanked versions as archives for Cargo.
+        result.check_returncode()
+        path = Path("registry/src") / registry / package.stem
+        if not all((path / f).is_file() for f in ("Cargo.toml", ".cargo-ok")):
+            raise SystemExit("Incomplete Cargo extraction")
+        count += 1
+print(f"Prepared {len(packages)} public crate archives, unpacked {count}")
+PREPARE_REGISTRY
+# Plain Cargo jobs use the default home. Copy only the registry, keeping
+# rustup's tools and any action-specific Cargo settings separate.
+mkdir -p "$HOME/.cargo/registry"
+cp -a --reflink=auto registry/. "$HOME/.cargo/registry/"
+PREPARE_RUST
+fi
 # shellcheck disable=SC2016
 printf '%s\n' "$registration" | worker bash -ec '
     IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN
