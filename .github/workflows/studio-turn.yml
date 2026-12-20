@@ -14,6 +14,10 @@ on:
       serial:
         type: boolean
         default: false
+      slim-initial:
+        description: Use GitHub's ubuntu-slim runner for the first capacity check.
+        type: boolean
+        default: false
       handoff-seconds:
         description: Seconds to allow for worker registration after a serial predecessor finishes.
         type: string
@@ -71,7 +75,8 @@ jobs:
     concurrency:
       group: runski-admission-${{ inputs.group }}
       queue: max
-    runs-on: ubuntu-latest
+    # Only allow fixed hosted labels for the job that reads the discovery key.
+    runs-on: ${{ inputs.slim-initial && inputs.attempt == 1 && 'ubuntu-slim' || 'ubuntu-latest' }}
     timeout-minutes: 3
     continue-on-error: true
     environment:
