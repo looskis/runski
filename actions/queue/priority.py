@@ -50,7 +50,19 @@ def spread(tasks, free, pair=None, idle_only=frozenset()):
     return routes, dict(demand), delay
 
 
-def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None):
+def wait_limit(env):
+    raw = env.get("QUEUE_LIMIT", "600")
+    plan.valid(re.fullmatch(r"[0-9]{1,3}", raw) and int(raw) <= CEILING)
+    return int(raw)
+
+
+def handoff_seconds(env):
+    raw = env.get("QUEUE_HANDOFF_SECONDS", "0")
+    plan.valid(re.fullmatch(r"[0-9]{1,2}", raw) and int(raw) <= 60)
+    return int(raw)
+
+
+def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, handoff=0):
     """The time limit is shared by every pass, including time already queued."""
     budget = max(0, deadline - now)
     if budget <= plan.STARTUP or attempt >= PASSES:
@@ -60,7 +72,11 @@ def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None):
     # the remaining budget, earlier retries reserve time for a fresh job.
     pauses_left = PASSES - attempt
     remaining = budget - min(LAST_DISPATCH, max(plan.STARTUP, budget // 3))
-    if older or eta == plan.UNKNOWN:
+    if older and handoff:
+        # Keep polling this run outside the admission lock. A fixed recheck
+        # can dispatch a selector just before the old worker is replaced.
+        seconds = remaining
+    elif older or eta == plan.UNKNOWN:
         seconds = RECHECK if older else 60
     else:
         seconds = min(RECHECK, max(45, eta - max(0, now - ts) + plan.REPORT_MARGIN))
@@ -94,13 +110,25 @@ def ticket(value):
 def pause(env):
     """Wait outside the admission lock and wake early if the prior run finishes."""
     wake, deadline, _, older = ticket(env["QUEUE_TICKET"])
+    handoff = handoff_seconds(env)
+    caller_start = deadline - wait_limit(env) if handoff else None
     now = int(time.time())
     plan.valid(deadline <= now + CEILING + 15)
     print(f"::notice::Waiting up to {max(0, wake - now)}s outside the admission lock.", flush=True)
     while now < wake:
-        if older and not query("Predecessor", lambda: order.running(env, older)):
-            print("::notice::Previous workflow completed. Rechecking signed capacity.")
-            break
+        if older:
+            active, finished = query("Predecessor", lambda: order.predecessor(env, older, caller_start))
+            if not active:
+                # Count time already spent polling toward the handoff. The
+                # timestamp only schedules a refresh, never authorizes a job.
+                now = int(time.time())
+                if handoff and finished is not None:
+                    delay = min(wake - now, handoff - max(0, now - finished))
+                    if delay > 0:
+                        print(f"::notice::Waiting {delay}s for the replacement worker report.", flush=True)
+                        time.sleep(delay)
+                print("::notice::Previous workflow cleared. Rechecking signed capacity.")
+                break
         now = int(time.time())
         time.sleep(max(0, min(POLL if older else RECHECK, wake - now)))
         now = int(time.time())
@@ -125,11 +153,10 @@ def query(stage, read):
 
 
 def allocate(env):
-    raw = env.get("QUEUE_LIMIT", "600")
     step = env.get("QUEUE_PASS", "1")
-    plan.valid(re.fullmatch(r"[0-9]{1,3}", raw) and 0 <= int(raw) <= CEILING)
     plan.valid(re.fullmatch(r"[1-6]", step) and env["QUEUE_SERIAL"] in ("true", "false"))
-    limit, attempt = int(raw), int(step)
+    limit, attempt = wait_limit(env), int(step)
+    handoff = handoff_seconds(env)
     now = int(time.time())
     ts, pools = plan.forecast(env["QUEUE_FORECAST"], env["GITHUB_REPOSITORY"], env["QUEUE_KEY"], now, 0)
     began, older = query("Workflow order", lambda: order.position(env, int(time.time())))
@@ -138,10 +165,10 @@ def allocate(env):
         _, original, last, _ = ticket(env["QUEUE_TICKET"])
         plan.valid(original == deadline and ts >= last)
         # The previous run may finish before the environment refreshes.
-        if ts == last:
+        if ts == last and not older:
             return retry(older, 45, int(time.time()), deadline, attempt, ts)
     if older:
-        return retry(older, 0, int(time.time()), deadline, attempt, ts)
+        return retry(older, 0, int(time.time()), deadline, attempt, ts, handoff=handoff)
     tasks, idle_only = plan.job_plan(env, studio_first=True)
     pair = admit.share_option(env, tasks)
     claims = query("Reservations", lambda: reservations.reservations(env, int(time.time())))

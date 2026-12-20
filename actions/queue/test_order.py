@@ -114,15 +114,31 @@ class Order(unittest.TestCase):
             self.assertFalse(order._abandoned(old, ENV["GITHUB_REPOSITORY"], "stub", NOW))
         with patch.object(order.time, "time", return_value=NOW):
             self.read.side_effect = [old, old, dict(total_count=0, jobs=[])]
-            self.assertFalse(order.running(ENV, 9))
+            self.assertEqual(order.predecessor(ENV, 9), (False, None))
 
     def test_poll_exact_predecessor(self):
         self.read.side_effect = [run(5, status="queued"), run(5, status="completed", conclusion="cancelled"), run(3)]
-        self.assertTrue(order.running(ENV, 5))
-        self.assertFalse(order.running(ENV, 5))
+        self.assertEqual(order.predecessor(ENV, 5), (True, None))
+        self.assertEqual(order.predecessor(ENV, 5), (False, None))
         with self.assertRaises(ValueError):
-            order.running(ENV, 5)
+            order.predecessor(ENV, 5)
         self.assertEqual(self.read.call_args.args[-1], "runs/5")
+
+    def test_only_completed_predecessors_supply_a_handoff_timestamp(self):
+        self.read.side_effect = [run(5, updated_at=stamp(9)),
+                                 run(5, status="completed", conclusion="failure", updated_at=stamp(7)),
+                                 run(5, status="completed", updated_at="invalid")]
+        self.assertEqual(order.predecessor(ENV, 5), (True, None))
+        self.assertEqual(order.predecessor(ENV, 5, NOW), (False, NOW - 7))
+        with self.assertRaises(ValueError):
+            order.predecessor(ENV, 5, NOW)
+
+    def test_newer_rerun_of_predecessor_cannot_block_the_waiter(self):
+        self.read.side_effect = [run(5, age=600, run_attempt=2, run_started_at=stamp(age))
+                                 for age in (70, 60, 5)]
+        self.assertEqual(order.predecessor(ENV, 5, NOW-60), (True, None))
+        self.assertEqual(order.predecessor(ENV, 5, NOW-60), (True, None))
+        self.assertEqual(order.predecessor(ENV, 5, NOW-60), (False, None))
 
     def test_malformed_inputs_never_make_a_request(self):
         for update in [dict(GITHUB_REPOSITORY="../bad"), dict(GITHUB_RUN_ID="4/../../"),
@@ -131,7 +147,7 @@ class Order(unittest.TestCase):
                 order.position(dict(ENV, **update), NOW)
         for invalid in (True, "5", -1, 0, None):
             with self.assertRaises(ValueError):
-                order.running(ENV, invalid)
+                order.predecessor(ENV, invalid)
         self.read.assert_not_called()
 
 
@@ -140,7 +156,7 @@ class Transport(unittest.TestCase):
     def test_fixed_endpoint_and_redacted_failures(self, opener):
         request = opener.return_value.open
         request.return_value = io.BytesIO(json.dumps(run()).encode())
-        self.assertTrue(order.running(dict(ENV, GITHUB_API_URL="https://invalid.invalid"), 41))
+        self.assertEqual(order.predecessor(dict(ENV, GITHUB_API_URL="https://invalid.invalid"), 41), (True, None))
         arg = request.call_args.args[0]
         self.assertEqual(arg.full_url, "https://api.github.com/repos/example/project/actions/runs/41")
         self.assertEqual(arg.get_method(), "GET")
@@ -149,12 +165,12 @@ class Transport(unittest.TestCase):
         for raw in (b"[0]", b"not-json", b"x"*(order.MAX_BYTES+1)):
             with self.assertRaises(ValueError):
                 request.return_value = io.BytesIO(raw)
-                order.running(ENV, 41)
+                order.predecessor(ENV, 41)
         for failure in (HTTPError("private", 403, ENV["QUEUE_TOKEN"], {}, io.BytesIO(b"private")),
                         TimeoutError("private")):
             request.side_effect = failure
             with self.assertRaisesRegex(ValueError, "^Workflow queue unavailable$"):
-                order.running(ENV, 41)
+                order.predecessor(ENV, 41)
 
 
 if __name__ == "__main__":

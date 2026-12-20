@@ -14,6 +14,10 @@ on:
       serial:
         type: boolean
         default: false
+      handoff-seconds:
+        description: Seconds to allow for worker registration after a serial predecessor finishes.
+        type: string
+        default: '0'
       max-wait:
         type: string
         default: '600'
@@ -50,9 +54,11 @@ jobs:
       ready: ${{ steps.wait.outputs.ready }}
     steps:
       - id: wait
-        uses: looskis/runski/actions/wait-turn@4c5de4ac41c483fcd41654da8b8f7b067015a62c
+        uses: looskis/runski/actions/wait-turn@7103517cce596e642e18747c973b4fd26fe889e2
         with:
           ticket: ${{ inputs.ticket }}
+          handoff-seconds: ${{ inputs.handoff-seconds }}
+          max-wait: ${{ inputs.max-wait }}
 
   select:
     needs: pause
@@ -76,7 +82,7 @@ jobs:
       retry: ${{ steps.admission.outputs.retry }}
     steps:
       - id: admission
-        uses: looskis/runski/actions/reserve@4c5de4ac41c483fcd41654da8b8f7b067015a62c
+        uses: looskis/runski/actions/reserve@7103517cce596e642e18747c973b4fd26fe889e2
         with:
           plan: ${{ inputs.plan }}
           share: ${{ inputs.share }}
@@ -85,5 +91,6 @@ jobs:
           max-wait: ${{ inputs.max-wait }}
           pass: ${{ inputs.attempt }}
           ticket: ${{ inputs.ticket }}
+          handoff-seconds: ${{ inputs.handoff-seconds }}
           discovery-key: ${{ secrets.discovery-key }}
           forecast: ${{ vars.RUNSKI_FORECAST || '{}' }}
