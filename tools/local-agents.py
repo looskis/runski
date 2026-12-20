@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 fleet = runpy.run_path(str(HERE / "fleet.py"))
 
 
-def definitions(configs, home, user, retire=False, recover=False, forecast=False, durations=None):
+def definitions(configs, home, user, retire=False, recover=False, forecast=False, durations=None, prewarm_macos=None):
     """Emit a local agent per pool and a single set of publishers per repository."""
     if durations is not None and (not forecast or not durations.is_absolute()):
         raise ValueError("--durations requires --forecast and an absolute JSON file path")
@@ -54,8 +54,14 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
             args.append("--recover-after-reboot")
         if retire:
             args.append("--retire-expired")
+        if cfg["pool"] == prewarm_macos:
+            if not retire or cfg["platform"] != "macos" or cfg["hosts"][0]["slots"] != 1:
+                raise ValueError("Prewarming requires one local macOS slot and --retire-expired")
+            args.append("--prewarm-macos")
         yield agent("pool." + cfg["pool"], "fleet.py", args)
 
+    if prewarm_macos is not None and prewarm_macos not in pools:
+        raise ValueError("Unknown macOS prewarm pool")
     for key, repo in publishers.items():
         yield agent("discovery." + key.replace("/", "."), "publish-capacity.py",
                     [repo, "--serve"], {"RUNSKI_BIN": str(binary / "runski")})
@@ -88,6 +94,8 @@ def main():
     parser.add_argument("--forecast", action="store_true",
                         help="Also publish per-pool availability forecasts for each repository")
     parser.add_argument("--durations", type=Path, help="Absolute path to forecast job durations JSON")
+    parser.add_argument("--prewarm-macos", metavar="POOL",
+                        help="Prepare a fresh, unregistered guest for this single-slot Mac pool")
     args = parser.parse_args()
     os.umask(0o077)
     if os.getuid() == 0:
@@ -95,7 +103,7 @@ def main():
     home = Path.home()
     user = pwd.getpwuid(os.getuid()).pw_name
     agents = list(definitions(args.configs, home, user, args.retire_expired, args.recover_after_reboot,
-                              args.forecast, args.durations))
+                              args.forecast, args.durations, args.prewarm_macos))
     logs = home / ".runski-fleet" / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in [logs.parent, logs]:

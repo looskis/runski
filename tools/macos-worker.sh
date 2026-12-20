@@ -4,9 +4,12 @@
 set -eu
 umask 077
 exec /usr/bin/python3 -I -B - "$@" 3<&0 <<'PY'
+import array
+import fcntl
 import json
 import os
 import secrets
+import select
 import stat
 from pathlib import Path
 import platform
@@ -14,6 +17,7 @@ import re
 import signal
 import subprocess
 import sys
+import termios
 import time
 
 
@@ -23,6 +27,10 @@ def require(condition):
 
 
 require(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid() != 0)
+standby = len(sys.argv) == 10 and sys.argv[-1] == "--standby"
+if standby:
+    sys.argv.pop()
+    require(stat.S_ISFIFO(os.fstat(3).st_mode))
 baking = len(sys.argv) == 4 and sys.argv[1] == "--prepare-image"
 if baking:
     os.close(3)
@@ -261,6 +269,19 @@ def build_image():
         raise
 
 
+def await_registration(process):
+    # The coordinator holds the write end but sends no bytes until the old
+    # guest is gone. EOF cancels this unused guest without running config.sh.
+    # Leave the line in the pipe for the same single-use guest registration.
+    deadline = time.monotonic() + int(lifetime) * 60
+    while process.poll() is None and time.monotonic() < deadline:
+        if select.select([3], [], [], 2)[0]:
+            waiting = array.array("i", [0])
+            fcntl.ioctl(3, termios.FIONREAD, waiting, True)
+            return waiting[0] > 0
+    raise RuntimeError("Unregistered guest expired or stopped")
+
+
 def supervise():
     process = None
     signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
@@ -274,6 +295,10 @@ def supervise():
         process = start_vm(vm)
         kind = "stock" if source == image else "prepared"
         control("exec", vm, "/bin/bash", "-c", prepare, "_", profile, kind, timeout=1200)
+        if standby:
+            if not await_registration(process):
+                return 0
+            require(process.poll() is None and source == prepared_source())
         control("exec", "-i", vm, "/bin/bash", "-c", register, "_", repo, name, ",".join(labels),
                 timeout=180, stdin=3)
         os.close(3)

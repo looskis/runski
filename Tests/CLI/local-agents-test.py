@@ -49,6 +49,30 @@ class LocalAgents(unittest.TestCase):
             self.assertIn(option, pool)
         self.assertNotIn("--recover-after-reboot", publisher)
 
+    def test_prewarm_only_applies_to_the_named_mac_pool(self):
+        linux = self.pool("build")
+        mac = self.pool("native")
+        data = json.loads(mac.read_text())
+        data.update(platform="macos", image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64)
+        mac.write_text(json.dumps(data))
+
+        def render(name, retire=True):
+            return list(AGENTS["definitions"]([linux, mac], self.home, "test",
+                                              retire=retire, forecast=True, prewarm_macos=name))
+        plain = render(None)
+        ready = render("native")
+        self.assertEqual(len(ready), 4)
+        self.assertEqual(ready[1]["ProgramArguments"], plain[1]["ProgramArguments"] + ["--prewarm-macos"])
+        for i in (0, 2, 3):
+            self.assertEqual(plain[i], ready[i])
+        for invalid, retire in [("build", True), ("missing", True), ("native", False)]:
+            with self.assertRaises(ValueError):
+                render(invalid, retire)
+        data["hosts"][0]["slots"] = 2
+        mac.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            render("native")
+
     def test_forecasts_are_opt_in_and_leave_all_existing_agents_unchanged(self):
         paths = [self.pool("one"), self.pool("two"), self.pool("three", "Example/Other")]
         plain = self.generate(*paths)

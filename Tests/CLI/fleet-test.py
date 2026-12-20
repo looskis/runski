@@ -347,6 +347,210 @@ class Fleet(unittest.TestCase):
         self.launch.assert_not_called()
 
 
+class Prewarm(unittest.TestCase):
+    clean = b"RUNSKI_MACOS_CLEAN=1\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = fleet.config(dict(example(), platform="macos", hosts=[dict(alias="localhost", slots=1)],
+                                     image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64))
+        self.cfg.update(local=True, prewarm_macos=True, retire_expired=True)
+        self.children, self.writes, self.requests, self.kills = [], [], [], []
+        self.tick = 0
+        self.after = {}
+        self.bad_marker = False
+        self.addCleanup(patch.stopall)
+        patch.object(fleet, "api", side_effect=self.token).start()
+        patch.object(fleet, "registrations", side_effect=self.rows).start()
+        patch.object(fleet.subprocess, "Popen", side_effect=self.launch).start()
+        patch.object(fleet.os, "killpg", side_effect=self.kill).start()
+        patch.object(fleet.time, "monotonic", side_effect=lambda: self.tick * 15).start()
+        patch.object(fleet, "wait_for_refresh", side_effect=lambda stop, delay, watch: stop.wait(delay)).start()
+        for name in ("stderr", "stdout"):
+            patch.object(sys, name, io.StringIO()).start()
+
+    def token(self, repo, path, method, query):
+        self.assertEqual((repo, path, method, query), ("example/app", "/registration-token", "POST", ".token"))
+        self.requests.append(self.tick)
+        return f"example-{self.tick}".encode()
+
+    def launch(self, argv, **kwargs):
+        name = argv[2]
+        warm = argv[-1] == "--standby"
+        path = self.root / (name + (".standby" if warm else ".active"))
+        self.assertEqual(path.read_text(), "example/app localhost\n")
+        self.assertEqual(len(list(self.root.glob("*.active"))), 1)
+        self.assertNotIn("example-", str(kwargs) + str(argv))
+        proc = FakeChild(None, b"" if self.bad_marker and warm else self.clean)
+        proc.name, proc.warm, proc.pid = name, warm, 1000 + len(self.children)
+        proc.labels = [dict(name=x) for x in ["runski-macos-arm64", *argv[3].split(",")]]
+        self.children.append(proc)
+        test = self
+
+        class Pipe(io.BytesIO):
+            def write(self, data):
+                active = [p.stem for p in test.root.glob("*.active")]
+                test.assertEqual(active, [name])
+                test.assertFalse(list(test.root.glob("*.standby")))
+                test.assertFalse(list(test.root.glob("*.retired")))
+                test.writes.append((test.tick, name, data))
+                return super().write(data)
+
+        proc.stdin = Pipe()
+        return proc
+
+    def kill(self, pid, signum):
+        self.kills.append((self.tick, pid))
+        self.children[pid - 1000].result = 130
+
+    def rows(self, *_):
+        if not self.children or self.tick >= 4:
+            return {}
+        first = self.children[0]
+        return {first.name: dict(name=first.name, id=7, status="online", os="macOS",
+                                 busy=self.tick >= 2, labels=first.labels)}
+
+    def is_set(self):
+        return self.tick >= self.limit
+
+    def wait(self, seconds):
+        if self.tick in self.after:
+            self.after[self.tick]()
+        self.tick += 1
+        return self.is_set()
+
+    def serve(self, ticks):
+        self.limit = ticks
+        return fleet.run(self.cfg, self.root, False, self)
+
+    def test_promotion_requires_previous_cleanup_and_fresh_absence(self):
+        def inventory(*args):
+            if self.tick == 4:
+                first = self.children[0]
+                self.assertTrue((self.root / (first.name + ".retired")).is_file())
+                return {first.name: dict(busy=False, status="offline")}
+            if self.tick == 5:
+                raise OSError("inventory unavailable")
+            return self.rows(*args)
+
+        self.after[3] = lambda: setattr(self.children[0], "result", 0)
+        with patch.object(fleet, "registrations", side_effect=inventory):
+            self.assertEqual(self.serve(7), 130)
+        first, prepared = self.children
+        self.assertNotEqual(first.name, prepared.name)
+        self.assertTrue(prepared.warm)
+        self.assertEqual(self.requests, [0, 6])
+        self.assertEqual(self.writes, [(0, first.name, b"example-0\n"), (6, prepared.name, b"example-6\n")])
+        self.assertEqual(self.kills, [(7, prepared.pid)])
+        self.assertTrue((self.root / (prepared.name + ".retired")).is_file())
+
+    def test_clean_standby_failure_falls_back_once(self):
+        self.after[2] = lambda: setattr(self.children[1], "result", 1)
+        self.after[3] = lambda: setattr(self.children[0], "result", 0)
+        self.serve(5)
+        self.assertEqual([c.warm for c in self.children], [False, True, False])
+        self.assertEqual(self.requests, [0, 4])
+        self.assertTrue(self.children[1].stdin.closed)
+        self.assertEqual(self.kills, [(5, self.children[2].pid)])
+
+    def test_standby_cleanup_uncertain_leaves_active_job_alone(self):
+        self.bad_marker = True
+        self.after[2] = lambda: setattr(self.children[1], "result", 1)
+        self.after[3] = lambda: setattr(self.children[0], "result", 0)
+        with self.assertRaisesRegex(RuntimeError, "standby cleanup"):
+            self.serve(6)
+        self.assertEqual(self.tick, 4)
+        self.assertFalse(self.kills)
+        self.assertEqual(self.requests, [0])
+        self.assertTrue((self.root / (self.children[1].name + ".standby")).is_file())
+        with self.assertRaisesRegex(ValueError, "unfinished standby"):
+            with fleet.locked(self.root, "ci"):
+                self.fail("adopted orphan")
+
+    def test_shutdown_unregistered_standby(self):
+        self.serve(4)
+        self.assertEqual(self.requests, [0])
+        self.assertEqual(len(self.children), 2)
+        self.assertTrue(all(c.stdin.closed for c in self.children))
+        self.assertFalse(list(self.root.glob("*.standby")))
+        self.assertEqual([p.stem for p in self.root.glob("*.retired")], [self.children[0].name])
+
+    def test_active_cleanup_unconfirmed_never_promotes(self):
+        self.after[3] = lambda: setattr(self.children[0], "result", -9)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed VM cleanup"):
+            self.serve(6)
+        self.assertEqual(self.requests, [0])
+        self.assertEqual(self.kills, [(4, self.children[1].pid)])
+        self.assertTrue((self.root / (self.children[0].name + ".active")).is_file())
+        self.assertFalse(list(self.root.glob("*.standby")))
+
+    def test_no_registration_on_late_stop(self):
+        self.after[3] = lambda: setattr(self.children[0], "result", 0)
+
+        def shutdown(*args):
+            if self.tick == 4:
+                self.limit = 4
+            return self.token(*args)
+
+        with patch.object(fleet, "api", side_effect=shutdown):
+            self.serve(6)
+        self.assertEqual(self.requests, [0, 4])
+        self.assertEqual(len(self.writes), 1)
+        self.assertTrue(self.children[1].stdin.closed)
+        self.assertFalse(list(self.root.glob("*.standby")))
+
+    def test_preparation_failure_leaves_active_job_running(self):
+        def launch(argv, **kwargs):
+            if argv[-1] == "--standby":
+                raise OSError("command unavailable")
+            return self.launch(argv, **kwargs)
+
+        self.after[3] = lambda: setattr(self.children[0], "result", 0)
+        with patch.object(fleet.subprocess, "Popen", side_effect=launch):
+            self.serve(5)
+        self.assertEqual([c.warm for c in self.children], [False, False])
+        self.assertEqual(self.requests, [0, 4])
+        self.assertFalse(list(self.root.glob("*.standby")))
+        self.assertEqual(self.kills, [(5, self.children[1].pid)])
+
+    def test_wrong_busy_identity_never_creates_guest(self):
+        def inventory(*args):
+            rows = self.rows(*args)
+            for row in rows.values():
+                if row["busy"]:
+                    row["labels"] = []
+            return rows
+
+        with patch.object(fleet, "registrations", side_effect=inventory):
+            self.serve(4)
+        self.assertEqual(len(self.children), 1)
+        self.assertEqual(self.requests, [0])
+
+    def test_changed_standby_marker_never_receives_token(self):
+        def stale():
+            self.children[0].result = 0
+            next(self.root.glob("*.standby")).write_text("other/repo localhost\n")
+
+        self.after[3] = stale
+        with self.assertRaisesRegex(ValueError, "changed standby"):
+            self.serve(6)
+        self.assertEqual(self.requests, [0])
+        self.assertEqual(len(self.writes), 1)
+        self.assertTrue(list(self.root.glob("*.standby")))
+
+    def test_only_local_single_slot_macos_serve_with_expiry(self):
+        for overrides in [dict(platform="linux"), dict(retire_expired=False), dict(local=False),
+                          dict(hosts=[dict(alias="localhost", slots=2)]), dict(ssh_config="/tmp/config")]:
+            with self.subTest(settings=overrides), self.assertRaisesRegex(ValueError, "--prewarm-macos"):
+                fleet.run(dict(self.cfg, **overrides), self.root, False, self)
+        with self.assertRaisesRegex(ValueError, "--prewarm-macos"):
+            fleet.run(self.cfg, self.root, True, self)
+        self.assertFalse(self.children)
+        self.assertFalse(self.requests)
+
+
 class RebootRecovery(unittest.TestCase):
     first = "ci." + "a" * 20
     second = "ci." + "b" * 20
@@ -397,6 +601,22 @@ class RebootRecovery(unittest.TestCase):
         self.assertEqual(self.recover(), prior)
         self.boot(2)
         self.assertEqual(self.recover(), prior)
+
+    def test_standby_reboot_record_has_no_registration_authority(self):
+        self.cfg["platform"] = "macos"
+        self.recover()
+        standby = self.lease(self.second, "standby")
+        with self.assertRaisesRegex(ValueError, "unfinished standby"):
+            self.recover()
+        self.lease(self.first)
+        self.boot(1, host="b" * 64)
+        with self.assertRaises(ValueError):
+            self.recover()
+        self.boot(1)
+        self.assertEqual(self.recover(), {self.first})
+        self.assertTrue(standby.with_suffix(".prior-standby").is_file())
+        self.assertFalse(standby.exists())
+        self.assertEqual(self.recover(), {self.first})
 
     def test_same_boot_active_and_unproven_restarts_fail_closed(self):
         active = self.lease(self.first)

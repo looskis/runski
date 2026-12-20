@@ -118,26 +118,31 @@ def recover_local(root, cfg):
         old_id = uuid.UUID(previous["boot"])
         require(old_id.int and str(old_id) == previous["boot"], f"invalid boot identifier in {marker}")
     changed = previous is not None and previous["boot"] != boot
-    prior = set()
+    prior, seen = set(), set()
     moved = []
-    for suffix in ("prior", "active", "retired"):
+    for suffix in ("prior", "prior-standby", "active", "retired", "standby"):
         for path in root.glob(prefix + "*." + suffix):
             info = private_file(path)
+            standby = suffix in ("standby", "prior-standby")
             require(previous and re.fullmatch(re.escape(prefix) + r"[a-f0-9]{20}", path.stem)
-                    and path.read_text() == cfg["repository"] + " localhost\n" and path.stem not in prior,
+                    and path.read_text() == cfg["repository"] + " localhost\n" and path.stem not in seen
+                    and (not standby or cfg["platform"] == "macos"),
                     f"inspect local reservation {path}")
-            if suffix != "prior" and not changed:
+            seen.add(path.stem)
+            archived = suffix in ("prior", "prior-standby")
+            if not archived and not changed:
                 continue
             # Also reject any newer lease from an older script run during this boot.
             require(info.st_mtime < started and getattr(info, "st_birthtime", 0) < started,
                     f"inspect current-boot reservation {path}")
-            prior.add(path.stem)
-            if suffix != "prior":
-                moved.append(path)
+            if not standby:
+                prior.add(path.stem)
+            if not archived:
+                moved.append((path, ".prior-standby" if standby else ".prior"))
     # Validate the complete set before renaming anything. After an interruption,
     # .prior files survive and the old marker remains until the last rename.
-    for path in moved:
-        path.rename(path.with_suffix(".prior"))
+    for path, suffix in moved:
+        path.rename(path.with_suffix(suffix))
     if changed or previous is None:
         record_boot(root, cfg, host, boot)
     if moved:
@@ -176,6 +181,8 @@ def locked(root, pool, cfg=None):
         if cfg and cfg.get("recover_after_reboot"):
             require(cfg["pool"] == pool, "recovery pool mismatch")
             prior = recover_local(root, cfg)
+        # Only the process holding the original pipe may promote a standby.
+        require(not any(root.glob(pool + ".*.standby")), f"inspect unfinished standby under {root}")
         require(not any(root.glob(pool + ".*.active")), f"inspect unfinished reservations under {root}")
         yield prior
 
@@ -225,11 +232,11 @@ class Expiry:
     offline: float = None
     platform: str = "linux"
 
-    def matches(self, row):
+    def matches(self, row, *, busy=False):
         return (isinstance(row, dict) and row.get("name") == self.name
                 and type(row.get("id")) is int and row["id"] > 0
                 and (self.runner_id is None or self.runner_id == row["id"])
-                and row.get("busy") is False and isinstance(row.get("os"), str)
+                and row.get("busy") is busy and isinstance(row.get("os"), str)
                 and row["os"].lower() == self.platform
                 and isinstance(row.get("labels"), list)
                 and all(isinstance(label, dict) for label in row["labels"])
@@ -315,6 +322,19 @@ class LocalOutput(threading.Thread):
         self.clean = tail == self.marker
 
 
+def registration_token(cfg):
+    token = api(cfg["repository"], "/registration-token", "POST", ".token")
+    require(token and token != b"null" and not re.search(rb"\s", token), "registration token unavailable")
+    return token
+
+
+def check_prewarm(cfg, once):
+    require(not once and cfg.get("local") and cfg.get("retire_expired") and not cfg.get("ssh_config")
+            and cfg["platform"] == "macos" and len(cfg["hosts"]) == 1
+            and cfg["hosts"][0]["alias"] == "localhost" and cfg["hosts"][0]["slots"] == 1,
+            "--prewarm-macos requires --local --serve --retire-expired and exactly one macOS slot")
+
+
 @dataclass
 class Slot:
     host: dict
@@ -326,6 +346,7 @@ class Slot:
     notified: bool = False
     expiry: Expiry = None
     output: LocalOutput = None
+    standby_stat: object = None
 
     def reconcile(self, runners, records=None):
         if self.expiry:
@@ -357,11 +378,16 @@ class Slot:
         self.failures = min(6, self.failures + 1)
         self.ready = time.monotonic() + min(300, 10 * 2 ** (self.failures - 1))
 
-    def start(self, cfg, prefix, root):
-        token = api(cfg["repository"], "/registration-token", "POST", ".token")
-        require(token and token != b"null" and not re.search(rb"\s", token), "registration token unavailable")
+    def start(self, cfg, prefix, root, *, standby=False):
+        if standby:
+            check_prewarm(cfg, False)
+            require(not any(root.glob(prefix + "*.standby")), "inspect previous standby")
+        else:
+            token = registration_token(cfg)
         self.name = prefix + secrets.token_hex(10)
-        self.lease = root / (self.name + ".active")
+        self.lease = root / (self.name + (".standby" if standby else ".active"))
+        if standby:
+            require(not any(root.glob(self.name + ".*")), "conflicting standby identity")
         self.notified = False
         if cfg.get("retire_expired"):
             label = "runski-lease-" + secrets.token_hex(12)
@@ -371,13 +397,21 @@ class Slot:
         # Write before spawning. On a crash a subsequent invocation must stop for reconciliation.
         with self.lease.open("x") as f:
             f.write(cfg["repository"] + " " + self.host["alias"] + "\n")
+            if standby:
+                os.fchmod(f.fileno(), 0o600)
+                f.flush()
+                os.fsync(f.fileno())
+                self.standby_stat = os.fstat(f.fileno())
         clean_env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
         if cfg.get("local"):
             clean_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         else:
             clean_env.update({k: os.environ[k] for k in ("PATH", "SSH_AUTH_SOCK") if k in os.environ})
+        argv = command(cfg, self.host, self.name)
+        if standby:
+            argv.append("--standby")
         try:
-            self.proc = subprocess.Popen(command(cfg, self.host, self.name), env=clean_env,
+            self.proc = subprocess.Popen(argv, env=clean_env,
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError:
@@ -387,6 +421,12 @@ class Slot:
         if cfg.get("local"):
             self.output = LocalOutput(self.proc.stdout, cfg)
             self.output.start()
+        if standby:
+            print(f"{self.host['alias']}: preparing standby {self.name}", flush=True)
+        else:
+            self.register(token)
+
+    def register(self, token):
         try:
             with self.proc.stdin as stream:
                 stream.write(token + b"\n")
@@ -394,7 +434,42 @@ class Slot:
             pass  # Inspect the child exit on the next pass.
         print(f"{self.host['alias']}: started {self.name}", flush=True)
 
+    def verify_standby(self):
+        info = private_file(self.lease)
+        require(self.lease.name == self.name + ".standby" and os.path.samestat(info, self.standby_stat)
+                and info.st_mtime_ns == self.standby_stat.st_mtime_ns
+                and self.lease.read_text() == self.expiry.repo + " localhost\n",
+                f"inspect changed standby lease {self.lease}")
+
+    def promote(self, cfg, stop):
+        def check_reservations():
+            self.verify_standby()
+            root, prefix = self.lease.parent, cfg["pool"] + "."
+            require(list(root.glob(prefix + "*.standby")) == [self.lease]
+                    and not any(root.glob(prefix + "*.active"))
+                    and not any(root.glob(prefix + "*.retired")), "unexpected pool reservation")
+
+        check_reservations()
+        if stop.is_set() or self.proc.poll() is not None:
+            return False
+        token = registration_token(cfg)
+        check_reservations()
+        if stop.is_set() or self.proc.poll() is not None:
+            return False
+        # The forecast's lease age and expiry both start at admission. A
+        # crash after the rename leaves the ordinary active reservation.
+        path = self.lease.with_suffix(".active")
+        require(not os.path.lexists(path), f"inspect existing reservation {path}")
+        self.lease = self.lease.rename(path)
+        self.standby_stat = None
+        os.utime(self.lease, follow_symlinks=False)
+        self.expiry.earliest = time.monotonic() + cfg["lifetime"] * 60
+        self.register(token)
+        return True
+
     def finish(self, code, once):
+        if self.standby_stat:
+            self.proc.stdin.close()
         if self.output:
             self.output.join(timeout=5)
             clean = code >= 0 and self.output.clean
@@ -408,6 +483,11 @@ class Slot:
         self.proc = None
         if not clean:
             raise RuntimeError(f"{self.name}: unconfirmed VM cleanup. Inspect {self.lease}")
+        if self.standby_stat:
+            self.verify_standby()
+            self.lease.unlink()
+            print(f"{self.name}: unregistered standby exited {code}", flush=True)
+            return code
         if code != 124 or (self.expiry and time.monotonic() < self.expiry.earliest):
             self.expiry = None
         if once:
@@ -442,7 +522,7 @@ def stop_local(slots, once):
             code = s.proc.wait()
         try:
             s.finish(code, once)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             print(f"{s.name}: verify teardown before clearing {s.lease}", file=sys.stderr)
 
 
@@ -463,6 +543,12 @@ def wait_for_refresh(stop, seconds, watch=()):
 
 def run(cfg, root, once, stop, prior=frozenset()):
     prefix = cfg["pool"] + "."
+    prewarm = cfg.get("prewarm_macos", False)
+    if prewarm:
+        check_prewarm(cfg, once)
+    require(not any(root.glob(prefix + "*.standby")), f"inspect unfinished standby under {root}")
+    standby = None
+    standby_failed = False
     slots = [Slot(h) for i in range(max(h["slots"] for h in cfg["hosts"]))
              for h in cfg["hosts"] if i < h["slots"]]
     # A supervisor can finish before receiving a job. Its VM is gone but
@@ -479,6 +565,16 @@ def run(cfg, root, once, stop, prior=frozenset()):
     failed = False
     try:
         while not stop.is_set():
+            if standby:
+                code = standby.proc.poll()
+                if code is not None:
+                    try:
+                        standby.finish(code, False)
+                    except (OSError, RuntimeError, ValueError):
+                        # Never interrupt a real job just to reconcile a spare.
+                        standby_failed = True
+                        print(f"Verify standby cleanup before clearing {standby.lease}", file=sys.stderr)
+                    standby = None
             for s in slots:
                 code = s.proc.poll() if s.proc else None
                 if code is None:
@@ -490,6 +586,8 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 else:
                     s.failures = 0
             active = {s.name for s in slots if s.proc}
+            if not active and standby_failed:
+                raise RuntimeError("Unconfirmed standby cleanup. Inspect the pool before restarting.")
             if once and all(s.name for s in slots):
                 if not active:
                     return int(failed)
@@ -510,6 +608,12 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 print("Runner inventory unavailable. Pausing new starts.", file=sys.stderr)
                 stop.wait(30)
                 continue
+            # A busy observation consumes the active registration's expiry
+            # proof below. It can therefore trigger at most one preparation.
+            owner = slots[0]
+            prepare = (prewarm and not standby and not standby_failed and owner.proc and owner.expiry
+                       and owner.expiry.matches(records.get(owner.name), busy=True)
+                       and records[owner.name].get("status") == "online")
             for s in slots:
                 s.reconcile(runners, records)
             retired = {s.retired.stem for s in slots if s.retired}
@@ -525,15 +629,32 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 print("Waiting for prior pool registrations to clear.", file=sys.stderr)
                 stop.wait(30)
                 continue
+            if prepare and not stop.is_set() and owner.proc.poll() is None:
+                standby = Slot(owner.host)
+                try:
+                    standby.start(cfg, prefix, root, standby=True)
+                except (OSError, RuntimeError, ValueError):
+                    if standby.proc:
+                        stop_local([standby], False)
+                    standby_failed = any(root.glob(prefix + "*.standby"))
+                    standby = None
+                    print("Standby preparation unavailable. Leaving the active guest alone.", file=sys.stderr)
             # Booting or offline children consume a slot and an idle reservation.
             needed = target - sum(not runners.get(name, False) for name in active)
-            for s in slots:
+            for index, s in enumerate(slots):
                 if stop.is_set() or needed <= 0:
                     break
                 if s.proc or s.retired or s.ready > time.monotonic():
                     continue
                 try:
-                    s.start(cfg, prefix, root)
+                    if standby:
+                        # The former active guest has confirmed cleanup, and
+                        # this fresh inventory no longer lists its registration.
+                        if not standby.promote(cfg, stop):
+                            continue
+                        slots[index], standby = standby, None
+                    else:
+                        s.start(cfg, prefix, root)
                 except (OSError, subprocess.SubprocessError):
                     if once:
                         raise
@@ -545,11 +666,15 @@ def run(cfg, root, once, stop, prior=frozenset()):
             # fresh registration reconciliation at the top of the loop.
             # Keep the first provisioning interval even if a new supervisor
             # exits immediately, so repeated short launches cannot spin.
-            watch = ()
+            watch = []
             if not once and cfg.get("local") and cfg["platform"] == "macos":
-                watch = (s for s in slots if s.name in active)
+                watch = [s for s in slots if s.name in active]
+                if standby:
+                    watch.append(standby)
             wait_for_refresh(stop, 2 if once else 15, watch)
     finally:
+        if standby:
+            slots.append(standby)
         if cfg.get("local"):
             stop_local(slots, once)
         for s in slots:
@@ -578,6 +703,8 @@ def main():
         mode.add_argument("--" + name, action="store_true")
     parser.add_argument("--retire-expired", action="store_true",
                         help="In serve mode, remove verified offline registrations of this process's expired idle VMs")
+    parser.add_argument("--prewarm-macos", action="store_true",
+                        help="Prepare an unregistered standby for one local macOS slot during a busy job")
     parser.add_argument("--recover-after-reboot", action="store_true",
                         help="Resume local pools after a verified host reboot without removing old runners")
     args = parser.parse_args()
@@ -594,6 +721,9 @@ def main():
         cfg["recover_after_reboot"] = True
     if args.retire_expired:
         cfg["retire_expired"] = True
+    if args.prewarm_macos:
+        check_prewarm(cfg, not args.serve)
+        cfg["prewarm_macos"] = True
     if args.ssh_config is not None:
         require(args.ssh_config.is_absolute() and args.ssh_config.is_file(),
                 "--ssh-config requires an absolute path to a file")
