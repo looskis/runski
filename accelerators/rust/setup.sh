@@ -34,12 +34,18 @@ if [[ ${DRIVER_CACHE:-off} != off ]]; then
   echo "cache-key=$key" >> "$GITHUB_OUTPUT"
   echo "cargo-home=$out/cargo" >> "$GITHUB_OUTPUT"
 fi
-if [[ ${DRIVER_REGISTRY_SEED:-false} == true && "$DRIVER_DEPS" == false && ${DRIVER_CACHE:-off} == off ]]; then
+if [[ ${DRIVER_REGISTRY_SEED:-false} == true ]]; then
   # This is the disposable clone's private copy. Cargo still verifies
   # lockfile checksums and can fetch crates added since image preparation.
   seed="$HOME/.local/share/runski/cargo-seed"
-  if [[ -d "$seed/registry" && -f "$seed/.runski-seed" && -O "$seed" && ! -L "$seed" ]]; then
-    echo "CARGO_HOME=$seed" >> "$GITHUB_ENV"
+  if [[ -d "$seed/registry" && ! -L "$seed/registry" && -f "$seed/.runski-seed" && -O "$seed" && ! -L "$seed" ]]; then
+    if [[ "$DRIVER_DEPS" == true || ${DRIVER_CACHE:-off} != off ]]; then
+      # Use the job's own Cargo configuration and stable cache paths.
+      # Never import credentials or config files from the seed directory.
+      cp -R "$seed/registry" "$out/cargo/"
+    else
+      echo "CARGO_HOME=$seed" >> "$GITHUB_ENV"
+    fi
     echo "Using prepared Cargo registry"
   else
     echo "Prepared registry unavailable. Using normal Cargo resolution."

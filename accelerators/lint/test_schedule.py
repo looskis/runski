@@ -75,6 +75,10 @@ class ScheduleTests(unittest.TestCase):
                 with patch.dict(os.environ, {key: "1"}), self.assertRaises(ValueError):
                     schedule.main()
             run.assert_not_called()
+            for invalid in ("0", "-1", "1.5", "2 3", "4\n"):
+                with patch.dict(os.environ, LINT_RELEASE_JOBS=invalid), self.assertRaisesRegex(ValueError, "release-jobs"):
+                    schedule.main()
+            run.assert_not_called()
             with self.assertRaisesRegex(RuntimeError, "rustdoc"):
                 schedule.main()
             run.reset_mock()
@@ -91,6 +95,17 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(env["CLIPPY_CONF_DIR"], str(Path.cwd()))
                 if "doc" in call.args[0]:
                     self.assertEqual(env["RUSTDOCFLAGS"], "-D warnings")
+
+            for override in ("", "2"):
+                run.reset_mock()
+                with patch.dict(os.environ, LINT_RELEASE_JOBS=override):
+                    schedule.main()
+                self.assertEqual(run.call_count, 4)
+                self.assertCountEqual([call.args[0] for call in run.call_args_list],
+                                      schedule.commands(GATE, "checks", "probe.py").values())
+                for call in run.call_args_list:
+                    expected = (override or "3") if "--release" in call.args[0] else "3"
+                    self.assertEqual(call.kwargs["env"]["CARGO_BUILD_JOBS"], expected)
 
 
 if __name__ == "__main__":

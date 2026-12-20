@@ -54,8 +54,11 @@ def main():
     env = os.environ
     if env.get("PYTHONOPTIMIZE") or not __debug__:
         raise ValueError("Policy checks require Python assertions")
-    if not re.fullmatch(r"[1-9][0-9]*", env["LINT_JOBS"]):
-        raise ValueError("jobs must be a positive integer")
+    jobs = env["LINT_JOBS"]
+    release_jobs = env.get("LINT_RELEASE_JOBS") or jobs
+    for label, value in (("jobs", jobs), ("release-jobs", release_jobs)):
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            raise ValueError(f"{label} must be a positive integer")
     if not re.fullmatch(r"[a-zA-Z_]\w*", env["LINT_CRATE"]):
         raise ValueError("Expected a rustdoc crate name")
     policy = env["LINT_POLICY"]
@@ -66,13 +69,12 @@ def main():
     steps = commands(script, env["LINT_FUNCTION"], policy)
     root = Path.cwd()
     target = root / "target"
-    settings = dict(env, CLIPPY_CONF_DIR=str(root), CARGO_TARGET_DIR=str(target),
-                    CARGO_BUILD_JOBS=env["LINT_JOBS"])
+    settings = dict(env, CLIPPY_CONF_DIR=str(root), CARGO_TARGET_DIR=str(target))
 
     def run(key):
         if key == "policy":
             reviewed(policy, env["LINT_POLICY_SHA256"])
-        child = dict(settings)
+        child = dict(settings, CARGO_BUILD_JOBS=release_jobs if key == "release" else jobs)
         if key == "docs":
             child["RUSTDOCFLAGS"] = "-D warnings"
         print(f"Starting {key}", flush=True)

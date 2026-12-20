@@ -40,8 +40,15 @@ and `target/doc/<crate>/index.html` must exist.
 
 `working-directory` defaults to the checkout. Both file paths are relative
 to that workspace. The action sets `CLIPPY_CONF_DIR` to the workspace root,
-uses its `target` directory, and runs with niceness increased by 3. Allow
-up to twice `jobs` simultaneous Cargo workers. Include architecture and
-toolchain in any target cache key.
+uses its `target` directory, and runs with niceness increased by 3. Include
+architecture and toolchain in any target cache key.
+
+By default both Clippy profiles use `jobs` Cargo workers each. If rustdoc
+keeps running long after release Clippy finishes, try moving some of that
+capacity to the development profile. Set `jobs: '8'` and `release-jobs: '4'`
+to allow eight workers for development Clippy and the subsequent rustdoc
+command, and four for release Clippy. The peak stays at twelve, the same
+as the six-per-profile default. The policy probe runs last with `jobs`.
+Measure the impact on all concurrent builds before keeping the override.
 
 Run tests with `python3 -B -m unittest discover -s accelerators/lint`.
