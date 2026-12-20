@@ -32,6 +32,9 @@ standby = len(sys.argv) == 10 and sys.argv[-1] == "--standby"
 if standby:
     sys.argv.pop()
     require(stat.S_ISFIFO(os.fstat(3).st_mode))
+unpack = len(sys.argv) == 6 and sys.argv[1] == "--extend-rust-image" and sys.argv[-1] == "--unpack"
+if unpack:
+    sys.argv.pop()
 extend = len(sys.argv) == 5 and sys.argv[1] == "--extend-rust-image"
 baking = extend or (len(sys.argv) == 4 and sys.argv[1] == "--prepare-image")
 if baking:
@@ -202,6 +205,55 @@ count=$(find "$area/cargo-seed/registry/cache" -type f -name '*.crate' | wc -l)
 echo "Verified $expected public crates"
 """
 
+# Let the pinned Cargo unpack its own cache offline. Do not import a host
+# source tree, execute a crate's build script, or synthesize cache markers.
+warm_registry = guest + r"""
+export CARGO_HOME="$HOME/.local/share/runski/cargo-seed"
+cd "$CARGO_HOME"
+python3 -IB - "$1" "$(rustup which --toolchain 1.95.0 cargo)" <<'UNPACK'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+mode, cargo = sys.argv[1:]
+root = Path("registry")
+cache = root / "cache/index.crates.io-1949cf8c6b5b557f"
+packages = sorted(cache.glob("*.crate"))
+if len(packages) != int(Path(".runski-seed").read_text()):
+    raise SystemExit("Incomplete public crate archive set")
+index = Path(".runski-unpacked")
+ready = set() if mode == "prepare" else set(index.read_text().splitlines())
+if not ready.issubset({p.name for p in packages}):
+    raise SystemExit("Unrecognized entry in prepared crate list")
+for archive in packages:
+    match = re.fullmatch(r"([a-zA-Z0-9_-]+?)-(\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?)", archive.stem)
+    if not match:
+        raise SystemExit("Unexpected crate file name")
+    if mode == "prepare":
+        # A yanked version can still be in a reviewed lockfile. Leave its
+        # verified archive to the locked build without selecting a substitute.
+        result = subprocess.run([cargo, "info", "--offline", "--registry", "crates-io",
+                                 "@".join(match.groups())], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+        if result.returncode == 101 and b"could not find" in result.stderr:
+            continue
+        result.check_returncode()
+        ready.add(archive.name)
+    if archive.name not in ready:
+        continue
+    source = root / "src" / cache.name / archive.stem
+    if not all((source / name).is_file() for name in ("Cargo.toml", ".cargo-ok")):
+        raise SystemExit("Incomplete Cargo extraction")
+if not ready:
+    raise SystemExit("No crates could be unpacked")
+if mode == "prepare":
+    index.write_text("\n".join(sorted(ready)) + "\n")
+print(f"Verified {len(ready)} unpacked crates, {len(packages)-len(ready)} archive-only")
+UNPACK
+if [[ $1 == prepare ]]; then sync; fi
+"""
+
 prepare = tools + r"""
 mkdir "$runner"
 cd "$runner"
@@ -322,6 +374,9 @@ def build_image():
                 subprocess.run([tart, "exec", base, "/bin/bash", "-c", install_rust,
                                 "_", digest.hexdigest()], env=env, timeout=900, check=True,
                                stdin=subprocess.DEVNULL)
+                if unpack:
+                    subprocess.run([tart, "exec", base, "/bin/bash", "-c", warm_registry, "_", "prepare"],
+                                   env=env, timeout=900, check=True, stdin=subprocess.DEVNULL)
             else:
                 subprocess.run([tart, "exec", base, "/bin/bash", "-c", bake],
                                env=env, timeout=2400, check=True, stdin=subprocess.DEVNULL)
@@ -338,6 +393,9 @@ def build_image():
                 if extend:
                     subprocess.run([tart, "exec", vm, "/bin/bash", "-c", verify_rust],
                                    env=env, timeout=180, check=True, stdin=subprocess.DEVNULL)
+                    if unpack:
+                        subprocess.run([tart, "exec", vm, "/bin/bash", "-c", warm_registry, "_", "verify"],
+                                       env=env, timeout=180, check=True, stdin=subprocess.DEVNULL)
                 control("exec", vm, "/bin/bash", "-c", prepare, "_", "rust", "prepared", timeout=300)
             finally:
                 stop_vm(vm, process)

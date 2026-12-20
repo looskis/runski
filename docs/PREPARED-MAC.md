@@ -60,6 +60,17 @@ chmod 600 "$HOME/rust-bundle.tgz"
 "$root/macos-worker.sh" --extend-rust-image "$pool" "$image" "$HOME/rust-bundle.tgz" </dev/null
 ```
 
+Append `--unpack` before the input redirection to unpack the public
+archives on the build guest. Cargo 1.95 runs `cargo info --offline` once
+per exact locked version in the seed directory. This takes additional
+image storage and preparation time. It runs no package builds. A second
+guest checks the recorded set of extracted manifests and Cargo's
+completion markers. If Cargo cannot find a particular version offline
+(for example, a yanked version in a lockfile), its verified archive
+remains available to the locked build. The command reports that count
+and fails if no archives could be unpacked. The ordinary job can still
+go online to resolve new dependencies.
+
 The command clones the selected stopped base, checks the transfer digest,
 builds and verifies the driver, then checks reuse and archive count on a
 second disposable boot. It emits a new receipt without changing the active
