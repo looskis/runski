@@ -4,7 +4,10 @@
 set -eu
 umask 077
 exec /usr/bin/python3 -I -B - "$@" 3<&0 <<'PY'
+import json
 import os
+import secrets
+import stat
 from pathlib import Path
 import platform
 import re
@@ -19,9 +22,17 @@ def require(condition):
         raise SystemExit("Invalid macOS worker configuration or host")
 
 
-require(len(sys.argv) == 9 and not os.isatty(3) and os.getuid() != 0)
-require(platform.system() == "Darwin" and platform.machine() == "arm64")
-repo, name, extra, cpus, memory, profile, lifetime, image = sys.argv[1:]
+require(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid() != 0)
+baking = len(sys.argv) == 4 and sys.argv[1] == "--prepare-image"
+if baking:
+    os.close(3)
+    pool, image = sys.argv[2:]
+    name = pool + "." + secrets.token_hex(10)
+    repo, extra, cpus, memory, profile, lifetime = "https://github.com/local/prepare", "", "6", "12", "rust", "30"
+else:
+    require(len(sys.argv) == 9 and not os.isatty(3))
+    repo, name, extra, cpus, memory, profile, lifetime, image = sys.argv[1:]
+    pool = name.split(".", 1)[0]
 require(re.fullmatch(r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo)
         and repo.split("/")[-1] not in {".", ".."})
 require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}\.[0-9a-f]{20}", name))
@@ -65,20 +76,23 @@ unset SSH_AUTH_SOCK
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 runner="$HOME/.runski-runner"
 """
-prepare = guest + r"""
+tools = guest + r"""
 brew --version
 xcodebuild -version
 python3 --version
 git --version
-mkdir "$runner"
-cd "$runner"
+[[ ! -e "$runner" && ! -L "$runner" ]]
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+runner_sha=7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962
+runner_url=https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-osx-arm64-2.339.1.tar.gz
+bundle="$HOME/.runski-image"
 fetch() {
     curl --proto '=https' --proto-redir '=https' --max-time 600 --retry 2 -fsSL "$1" -o "$2"
     printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c -
 }
-if [[ $1 == rust ]]; then
+rust_tools() {
     if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
-        HOMEBREW_NO_AUTO_UPDATE=1 brew install python
+        brew install python
         hash -r
         python3 -c 'import tomllib'
     fi
@@ -90,12 +104,51 @@ if [[ $1 == rust ]]; then
         rm rustup-init
     fi
     rustup --version
+}
+verify_tools() {
+    export PATH="/opt/homebrew/opt/node@24/bin:$PATH"
+    [[ $(node -p 'process.versions.node.split(".")[0]') == 24 ]]
+    npm --version
+    dpkg-deb --version
+    rg --version
+    xcrun --sdk iphoneos --show-sdk-version
+    python3 -c 'import tomllib'
+    rustc +1.95.0 -V
+    cargo +1.95.0 clippy --version
+    rustfmt +1.95.0 --version
+    rustup component list --toolchain 1.95.0 --installed | grep -E '^rustc-dev(-|$)'
+    rustup target list --toolchain 1.95.0 --installed | grep -Fx aarch64-apple-ios
+    [[ -f "$bundle/runner.tgz" && ! -L "$bundle/runner.tgz" ]]
+    printf '%s  %s\n' "$runner_sha" "$bundle/runner.tgz" | shasum -a 256 -c -
+}
+"""
+
+# Only the pristine build receives this script. No runner registration, jobs,
+# repository contents or host directories are present in the prepared image.
+bake = tools + r"""
+mkdir "$bundle"
+cd "$bundle"
+rust_tools
+brew install dpkg ripgrep node@24
+rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy,rustc-dev \
+       --target aarch64-apple-ios --no-self-update
+fetch "$runner_url" runner.tgz "$runner_sha"
+verify_tools
+"""
+
+prepare = tools + r"""
+mkdir "$runner"
+cd "$runner"
+if [[ $2 == prepared ]]; then
+    verify_tools
+    tar -xzf "$bundle/runner.tgz"
+else
+    if [[ $1 == rust ]]; then rust_tools; fi
+    fetch "$runner_url" runner.tgz "$runner_sha"
+    tar -xzf runner.tgz
+    rm runner.tgz
 fi
-fetch https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-osx-arm64-2.339.1.tar.gz \
-      runner.tgz 7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962
-tar -xzf runner.tgz
-rm runner.tgz
-[[ -x ./config.sh && -x ./run.sh ]]
+[[ -x ./config.sh && -x ./run.sh && ! -e .runner && ! -e .credentials ]]
 """
 register = guest + r"""
 cd "$runner"
@@ -114,28 +167,113 @@ def interrupted(*_):
     raise SystemExit(130)
 
 
+def prepared_source():
+    # Select only a local, operator-owned base matching this exact incoming
+    # registry pin. Pool configuration still requires the original digest.
+    marker = root / ("prepared-" + pool + ".json")
+    if profile != "rust" or not os.path.lexists(marker):
+        return image
+    require(marker.resolve() == marker and not root.stat().st_mode & 0o022
+            and root.stat().st_uid == os.getuid())
+    with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+        st = os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and
+                not st.st_mode & 0o077 and st.st_size < 1024 and st.st_nlink == 1)
+        data = json.load(f)
+    require(isinstance(data, dict) and set(data) == {"pool", "source", "base"}
+            and data["pool"] == pool and isinstance(data["base"], str)
+            and re.fullmatch(r"runski-base-[0-9a-f]{24}", data["base"]))
+    if data["source"] != image:
+        return image
+    directory = storage / "vms" / data["base"]
+    require(directory.is_dir() and directory.resolve() == directory
+            and directory.stat().st_uid == os.getuid() and not directory.stat().st_mode & 0o022)
+    return data["base"]
+
+
+def stop_vm(name, process, *, clean_shutdown=False):
+    if process and process.poll() is None:
+        try:
+            limit = 60 if clean_shutdown else 10
+            control("stop", name, "--timeout", str(limit), timeout=limit + 20, check=clean_shutdown)
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=15)
+            if clean_shutdown:
+                raise
+
+
+def start_vm(name):
+    process = subprocess.Popen([tart, "run", "--no-graphics", "--no-audio", "--no-clipboard",
+                                "--no-usb-accessories", name], stdin=subprocess.DEVNULL, **quiet)
+    try:
+        deadline = time.monotonic() + 300
+        while process.poll() is None and time.monotonic() < deadline:
+            try:
+                if control("exec", name, "/usr/bin/true", timeout=10, check=False).returncode == 0:
+                    return process
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(1)
+        raise RuntimeError("Guest agent unavailable")
+    except BaseException:
+        stop_vm(name, process)
+        raise
+
+
+def build_image():
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupted)
+    base = "runski-base-" + secrets.token_hex(12)
+    require(not os.path.lexists(storage / "vms" / base))
+    print("Preparing", base, flush=True)
+    control("clone", image, base, timeout=1800)
+    try:
+        control("set", base, "--cpu", cpus, "--memory", str(int(memory) * 1024))
+        process = start_vm(base)
+        try:
+            subprocess.run([tart, "exec", base, "/bin/bash", "-c", bake],
+                           env=env, timeout=2400, check=True, stdin=subprocess.DEVNULL)
+        finally:
+            stop_vm(base, process, clean_shutdown=True)
+        # Validate a second boot. This unregistered probe alone extracts
+        # the runner. The base stays stopped and clean for future clones.
+        control("clone", base, vm, timeout=1800)
+        try:
+            process = start_vm(vm)
+            try:
+                control("exec", vm, "/bin/bash", "-c", prepare, "_", "rust", "prepared", timeout=300)
+            finally:
+                stop_vm(vm, process)
+        finally:
+            control("delete", vm)
+        require(not os.path.lexists(disk))
+        receipt = root / (base + ".json")
+        with receipt.open("x") as f:
+            json.dump(dict(pool=pool, source=image, base=base), f)
+            f.flush()
+            os.fsync(f.fileno())
+        print("Verified", receipt, flush=True)
+        return 0
+    except BaseException:
+        control("delete", base, check=False)
+        raise
+
+
 def supervise():
     process = None
     signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
     for sig in signals:
         signal.signal(sig, interrupted)
     # Never overwrite an existing clone or delete one after a failed clone attempt.
-    control("clone", image, vm, timeout=1800)
+    source = prepared_source()
+    control("clone", source, vm, timeout=1800)
     try:
         control("set", vm, "--cpu", cpus, "--memory", str(int(memory) * 1024))
-        process = subprocess.Popen([tart, "run", "--no-graphics", "--no-audio", "--no-clipboard",
-                                    "--no-usb-accessories", vm], stdin=subprocess.DEVNULL, **quiet)
-        deadline = time.monotonic() + 300
-        while process.poll() is None and time.monotonic() < deadline:
-            try:
-                if control("exec", vm, "/usr/bin/true", timeout=10, check=False).returncode == 0:
-                    break
-            except subprocess.TimeoutExpired:
-                pass
-            time.sleep(2)
-        else:
-            raise RuntimeError("Guest agent unavailable")
-        control("exec", vm, "/bin/bash", "-c", prepare, "_", profile, timeout=1200)
+        process = start_vm(vm)
+        kind = "stock" if source == image else "prepared"
+        control("exec", vm, "/bin/bash", "-c", prepare, "_", profile, kind, timeout=1200)
         control("exec", "-i", vm, "/bin/bash", "-c", register, "_", repo, name, ",".join(labels),
                 timeout=180, stdin=3)
         os.close(3)
@@ -147,13 +285,7 @@ def supervise():
     finally:
         for sig in signals:
             signal.signal(sig, signal.SIG_IGN)
-        if process and process.poll() is None:
-            try:
-                control("stop", vm, "--timeout", "10", timeout=30, check=False)
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=15)
+        stop_vm(vm, process)
         control("delete", vm)
         if os.path.lexists(disk):
             raise RuntimeError("Clone still exists")
@@ -161,8 +293,8 @@ def supervise():
 
 
 try:
-    sys.exit(supervise())
-except (OSError, RuntimeError, subprocess.SubprocessError):
+    sys.exit(build_image() if baking else supervise())
+except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
     # A guest failure is never proof of lease expiry. Do not relay guest output.
     sys.exit(1)
 PY

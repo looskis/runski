@@ -17,15 +17,17 @@ CEILING = 600
 PASSES = 6
 POLL = 15
 RECHECK = 135
+LAST_DISPATCH = plan.STARTUP + plan.REPORT_MARGIN
 
 
-def spread(tasks, free, pair=None):
+def spread(tasks, free, pair=None, idle_only=frozenset()):
     """Use separate guests when possible and the reviewed pair only when needed."""
-    demand = Counter(pool for pool, _, _ in tasks.values() if pool)
-    plan.valid(all(pool in free for pool in demand))
+    plan.valid(all(pool in free for pool, _, _ in tasks.values() if pool))
+    demand = Counter(pool for name, (pool, _, _) in tasks.items() if pool and name not in idle_only)
     sharing = False
     if pair:
         a, b, _ = pair
+        plan.valid(a not in idle_only and b not in idle_only)
         pool = tasks[a][0]
         if free[pool].count(0) < demand[pool]:
             demand[pool] -= 1
@@ -35,13 +37,20 @@ def spread(tasks, free, pair=None):
         if len(free[pool]) < count:
             raise ValueError("impossible pool request")
         delay = max(delay, sorted(free[pool])[count-1])
-    routes = {key: bool(pool) for key, (pool, _, _) in tasks.items()}
+    routes = {key: bool(pool) and key not in idle_only for key, (pool, _, _) in tasks.items()}
+    # A short companion job can use spare idle capacity or start on its
+    # hosted runner alongside the main job. Never displace a waiting job.
+    for name in sorted(idle_only, key=lambda k: (-tasks[k][2], k)):
+        pool = tasks[name][0]
+        if pool and demand[pool] < free[pool].count(0):
+            routes[name] = True
+            demand[pool] += 1
     if pair:
         routes["shared"] = sharing
     return routes, dict(demand), delay
 
 
-def retry(older, eta, now, deadline, attempt, ts):
+def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None):
     """The time limit is shared by every pass, including time already queued."""
     budget = max(0, deadline - now)
     if budget <= plan.STARTUP or attempt >= PASSES:
@@ -50,12 +59,23 @@ def retry(older, eta, now, deadline, attempt, ts):
     # Don't sleep while holding the reservation lock. Last pause uses
     # the remaining budget, earlier retries reserve time for a fresh job.
     pauses_left = PASSES - attempt
-    remaining = budget - plan.STARTUP
+    remaining = budget - min(LAST_DISPATCH, max(plan.STARTUP, budget // 3))
     if older or eta == plan.UNKNOWN:
         seconds = RECHECK if older else 60
     else:
         seconds = min(RECHECK, max(45, eta - max(0, now - ts) + plan.REPORT_MARGIN))
-    seconds = min(remaining, max(seconds, remaining - RECHECK * (pauses_left - 1)))
+    if not older and eta != plan.UNKNOWN and expected is not None:
+        estimate = max(0, eta - max(0, now - ts))
+        if attempt == 1 and estimate + plan.REPORT_MARGIN < 45:
+            seconds = max(25, estimate + plan.REPORT_MARGIN)
+        if attempt <= 2 and estimate > max(RECHECK, expected + plan.REPORT_MARGIN):
+            # A full job estimate can outlive a short build. Include time
+            # already spent starting the pause and next hosted selector.
+            used = now - began if began is not None else 0
+            cap = 60 if attempt == 1 else max(45, min(75, RECHECK - used))
+            seconds = min(seconds, cap)
+    # Leave room in the last passes for a worker which stays busy.
+    seconds = min(remaining, max(seconds, remaining - 180 * (pauses_left - 1)))
     wake = now + seconds
     reason = f"earlier run {older}" if older else "worker replenishment"
     print(f"::notice::Waiting for {reason}, up to {seconds}s this pass. {budget}s left in total.")
@@ -122,17 +142,19 @@ def allocate(env):
             return retry(older, 45, int(time.time()), deadline, attempt, ts)
     if older:
         return retry(older, 0, int(time.time()), deadline, attempt, ts)
-    tasks = plan.jobs(env)
+    tasks, idle_only = plan.job_plan(env, studio_first=True)
     pair = admit.share_option(env, tasks)
     claims = query("Reservations", lambda: reservations.reservations(env, int(time.time())))
     now = int(time.time())
     plan.valid(-15 <= now - ts <= plan.MAX_AGE)
     free = admit.available(pools, claims)
-    routes, counts, eta = spread(tasks, free, pair)
-    if not counts:
+    routes, counts, eta = spread(tasks, free, pair, idle_only)
+    if not counts or (limit and now >= deadline):
         return {}
-    if eta or (limit and now >= deadline):
-        return retry(0, eta, now, deadline, attempt, ts)
+    if eta:
+        expected = max(duration for key, (pool, duration, _) in tasks.items()
+                       if pool and key not in idle_only)
+        return retry(0, eta, now, deadline, attempt, ts, expected, began)
     return admit.propose(env, counts, routes, now)
 
 

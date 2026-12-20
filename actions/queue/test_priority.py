@@ -121,6 +121,85 @@ class Priority(unittest.TestCase):
         self.assertEqual(counts["big"],2)
         self.assertEqual(delay,0)
 
+    def test_idle_only_companion_does_not_delay_a_ready_worker(self):
+        tasks = {"build": {"pool": "big", "studio": 230, "hosted": 500},
+                 "lint": {"pool": "small", "studio": 10, "hosted": 40, "wait": False}}
+        env = dict(self.env, QUEUE_PLAN=json.dumps(tasks))
+        for eta, reserved in ((0, False), (0, True), (1, False), (p.plan.UNKNOWN, False)):
+            self.claims.return_value = [{"counts": {"small": 1}}] if reserved else []
+            decision = p.allocate(dict(env, QUEUE_FORECAST=report({"big": [0], "small": [eta]})))
+            self.assertEqual(json.loads(decision["candidate"]), {"build": True, "lint": eta == 0 and not reserved})
+            self.assertIn("receipt", decision)
+        self.sleep.assert_not_called()
+        # A missing pool is still a configuration error. Neither a partial
+        # report nor an older caller can be ignored to claim the big worker.
+        with self.assertRaises(ValueError):
+            p.allocate(dict(env, QUEUE_FORECAST=report({"big": [0]})))
+        self.order.return_value = (NOW, 99)
+        decision = p.allocate(dict(env, QUEUE_FORECAST=report({"big": [0], "small": [0]})))
+        self.assertEqual(p.ticket(decision["retry"])[3], 99)
+
+    def test_idle_only_preserves_demand_and_prefers_longer_hosted_tail(self):
+        tasks = dict(TASKS, info=(None, 30, 30))
+        for slots, expected in [([0], {"tests"}), ([0, 0, 5], {"tests", "image"})]:
+            routes, counts, eta = p.spread(tasks, {"big": slots}, idle_only={"lint", "image", "info"})
+            self.assertEqual(eta, 0)
+            self.assertEqual({job for job, chosen in routes.items() if chosen}, expected)
+            self.assertEqual(counts, {"big": len(expected)})
+        with self.assertRaises(ValueError):
+            p.spread(tasks, {"big": [0, 0]}, PAIR, {"image"})
+
+    def test_idle_only_can_use_no_studio_slots(self):
+        job = {"pool": "big", "studio": 7, "hosted": 12, "wait": False}
+        raw = json.dumps({"lint": job})
+        self.assertEqual(self.allocate([5], QUEUE_PLAN=raw), {})
+        self.order.return_value = (NOW - 601, 0)
+        self.assertEqual(self.allocate([0], QUEUE_PLAN=raw), {})
+        self.assertIn("candidate", self.allocate([0], QUEUE_PLAN=raw, QUEUE_LIMIT="0"))
+        with self.assertRaises(ValueError):
+            p.plan.jobs({"QUEUE_PLAN": raw})  # Not accepted by duration-based routing.
+        for bad in ("false", 0, None):
+            with self.assertRaises(ValueError):
+                self.allocate([0], QUEUE_PLAN=json.dumps({"lint": dict(job, wait=bad)}))
+
+    def test_long_forecast_rechecks_early_but_never_promises_a_slot(self):
+        # The publisher expects a long job. The guest could already be
+        # close to finishing. Always require a new, verified idle report.
+        first = self.allocate([402])
+        self.assertEqual(p.ticket(first["retry"])[:2], [NOW + 60, NOW + 600])
+        self.advance(60)
+        later = dict(self.env, QUEUE_PASS="2", QUEUE_TICKET=first["retry"])
+        same = p.allocate(dict(later, QUEUE_FORECAST=report({"big": [0]}, NOW)))
+        self.assertEqual(list(same), ["retry"])
+        still_busy = self.allocate([342], QUEUE_PASS="2", QUEUE_TICKET=first["retry"])
+        self.assertEqual(p.ticket(still_busy["retry"])[:2], [NOW + 135, NOW + 600])
+        self.assertIn("candidate", self.allocate([0], QUEUE_PASS="2", QUEUE_TICKET=first["retry"]))
+        self.sleep.assert_not_called()
+
+    def test_early_retry_preserves_deadline_and_bound(self):
+        current = ""
+        for i in range(1, p.PASSES):
+            response = self.allocate([402], QUEUE_PASS=str(i), QUEUE_TICKET=current)
+            current = response["retry"]
+            wake, deadline, _, _ = p.ticket(current)
+            self.assertEqual(deadline, NOW + 600)
+            self.assertLessEqual(wake, deadline - p.plan.STARTUP)
+            p.pause({"QUEUE_TICKET": current})
+        self.assertEqual(self.clock.return_value, NOW + 600 - p.LAST_DISPATCH)
+        self.assertEqual(self.allocate([402], QUEUE_PASS=str(p.PASSES), QUEUE_TICKET=current), {})
+        self.assertIn("candidate", self.allocate([0], QUEUE_PASS=str(p.PASSES), QUEUE_TICKET=current))
+
+    def test_recheck_accounts_for_dispatch_and_short_guest_turnover(self):
+        quick = self.allocate([5])
+        self.assertEqual(p.ticket(quick["retry"])[0], NOW + 25)
+        early = self.allocate([402])
+        self.advance(72)
+        again = self.allocate([330], QUEUE_PASS="2", QUEUE_TICKET=early["retry"])
+        self.assertEqual(p.ticket(again["retry"])[0], NOW + 135)
+        self.advance(75)
+        nxt = self.allocate([255], QUEUE_PASS="3", QUEUE_TICKET=again["retry"])
+        self.assertEqual(p.ticket(nxt["retry"])[0], NOW + 282)
+
     def test_reject_bad_ticket_invalid_limits_and_offline_forecast(self):
         for raw in ["-1","601","inf","0.1"]:
             with self.assertRaises(ValueError):

@@ -50,7 +50,7 @@ jobs:
       ready: ${{ steps.wait.outputs.ready }}
     steps:
       - id: wait
-        uses: looskis/runski/actions/wait-turn@96cc3f5310b1d59179b67f053f2585cad6d700a6
+        uses: looskis/runski/actions/wait-turn@4c5de4ac41c483fcd41654da8b8f7b067015a62c
         with:
           ticket: ${{ inputs.ticket }}
 
@@ -76,7 +76,7 @@ jobs:
       retry: ${{ steps.admission.outputs.retry }}
     steps:
       - id: admission
-        uses: looskis/runski/actions/reserve@96cc3f5310b1d59179b67f053f2585cad6d700a6
+        uses: looskis/runski/actions/reserve@4c5de4ac41c483fcd41654da8b8f7b067015a62c
         with:
           plan: ${{ inputs.plan }}
           share: ${{ inputs.share }}

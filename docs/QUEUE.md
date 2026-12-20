@@ -134,11 +134,18 @@ with:
 - **Independent jobs.** Leave `serial` off for other workflows. They
   prefer their own idle pools and wait for capacity independently. Name
   the same admission group in workflows sharing any worker pool.
-- **Worker allocation.** The planner requires idle slots for every
-  compatible job in the plan. A reviewed pair can run together on one
+- **Worker allocation.** By default the planner requires idle slots for
+  every compatible job in the plan. A reviewed pair can run together on one
   guest when necessary. A changed input pin continues to select the
   original runner for that job. A count of zero seconds in a valid
   report is the only positive evidence of an idle slot.
+- **Short companion jobs.** In a Studio-first plan, set `"wait": false`
+  on a job that should use a spare idle slot or start on its original
+  runner alongside the main job. For example, a lint job can use
+  `{"pool":"checks","studio":12,"hosted":40,"wait":false}`.
+  The planner reserves required slots first, then gives spare slots to
+  companions in descending order of hosted duration. Both jobs still run.
+  Keep both members of a shared pair on the default wait policy.
 - **Wait budget.** The default is 600 seconds from the start of the run.
   Set a decimal value from 0 through 600 in the caller's repository
   variable. Zero disables waiting and tries the current allocation once.
@@ -148,6 +155,15 @@ with:
   Actions read. Waiting uses GitHub-hosted minutes. Neither GitHub's
   dispatch overhead nor the time a job spends queued after assignment
   is under the selector's control.
+- **Early recheck.** If a known busy estimate exceeds both 135 seconds
+  and the longest required job's Studio duration plus 17 seconds, the
+  first two waits are capped at 60 and 75 seconds respectively. The
+  second also accounts for time spent starting the hosted jobs. A known
+  short wait can trigger a first recheck after just 25 seconds. The
+  selector leaves time for dispatch before the final deadline. This
+  helps when a pool's forecast overestimates a shorter build. It can
+  spend one retry earlier and leave a longer wait later in a busy queue.
+  Every admission still requires a fresh signed report and reservation.
 - **Fallback.** A stale or invalid report, an unsupported configuration,
   or an API error that persists after retries sends work to the caller's
   original runners. Capacity forecasts are never used as promises that

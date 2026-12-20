@@ -205,6 +205,67 @@ class Fleet(unittest.TestCase):
         self.assertEqual(fleet.run(self.cfg, self.root, False, Stop(4)), 130)
         self.assertEqual(self.launch.call_count, 1)
 
+    def test_local_mac_exit_wakes_only_after_teardown_and_registration_clear(self):
+        cfg = fleet.config(dict(example(), platform="macos", hosts=[dict(alias="localhost", slots=1)],
+                                image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64))
+        cfg["local"] = True
+        clean = b"RUNSKI_MACOS_CLEAN=1\n"
+
+        class Clock:
+            now = 0
+            done = False
+
+            def is_set(self):
+                return self.done or self.now >= 60
+
+            def wait(self, seconds):
+                self.now += seconds
+                if self.now >= 15.1:
+                    first.result = 0
+                return self.is_set()
+
+        for lingering in (False, True):
+            with self.subTest(lingering=lingering):
+                clock = Clock()
+                first = FakeChild(None, clean)
+                reads, launches = [], []
+
+                def inventory(repo, prefix):
+                    reads.append(clock.now)
+                    if lingering and len(reads) == 3:
+                        return {launches[0][1]: False}
+                    return {}
+
+                def launch(argv, **kwargs):
+                    launches.append((clock.now, argv[2]))
+                    if len(launches) == 1:
+                        return first
+                    clock.done = True
+                    return FakeChild(0, clean)
+
+                self.inventory.side_effect, self.launch.side_effect = inventory, launch
+                with patch.object(fleet.time, "monotonic", side_effect=lambda: clock.now):
+                    self.assertEqual(fleet.run(cfg, self.root, False, clock), 130)
+                # The first exit is 100ms into the next 15s inventory period.
+                # Check GitHub once on exit and keep the lease if the name remains.
+                self.assertEqual(reads, [0, 15, 15.25] + ([30.25] if lingering else []))
+                self.assertEqual([at for at, _ in launches], [0, reads[-1]])
+                self.assertNotEqual(launches[0][1], launches[1][1])
+                self.assertEqual([p.stem for p in self.root.glob("*.retired")], [launches[1][1]])
+                (self.root / (launches[1][1] + ".retired")).unlink()
+
+    def test_local_mac_missing_cleanup_marker_stops_before_replacement(self):
+        cfg = fleet.config(dict(example(), platform="macos", hosts=[dict(alias="localhost", slots=1)],
+                                image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64))
+        cfg["local"] = True
+        self.launch.side_effect = [FakeChild(0, b"")]
+        stop = Stop(2)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            fleet.run(cfg, self.root, False, stop)
+        self.assertEqual(stop.tick, 1)  # An immediate exit still observes the first interval.
+        self.assertEqual(self.inventory.call_count, 1)
+        self.assertEqual(len(list(self.root.glob("*.active"))), 1)
+
     def test_backoff_and_inventory_failure(self):
         self.launch.side_effect = lambda *a, **k: FakeChild(0, b"RUNSKI_CLEAN_1\n")
         cfg = fleet.config(dict(example(), hosts=[dict(alias="mac", slots=1)]))

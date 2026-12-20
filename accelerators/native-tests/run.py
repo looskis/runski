@@ -1,9 +1,12 @@
 """Run a complete Cargo workspace's native libtest binaries concurrently."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from hashlib import sha256
 import json
+from itertools import count
+from queue import PriorityQueue
 import os
 from pathlib import Path
 import re
@@ -12,6 +15,10 @@ import signal
 import subprocess
 import sys
 import time
+
+# -I omits the action directory from the module search path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from planner import history_from_path, plan
 
 
 def require(condition, message):
@@ -93,27 +100,43 @@ def enabled(target, package, nodes, names):
     return True
 
 
-def discover(metadata, output):
+def discover(metadata, output, ready=None):
     packages = {p["id"]: p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
     require(len(packages) == len(metadata["workspace_members"]), "Missing workspace package")
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     names = {p["id"]: p["name"] for p in metadata["packages"]}
-    expected = set()
+    expected, required_bins = set(), {}
     for package in packages.values():
         check_harness(Path(package["manifest_path"]))
         for target in package["targets"]:
             if "custom-build" not in target["kind"] and enabled(target, package, nodes, names):
                 expected.add(identity(package, target))
+                if target["kind"] == ["bin"]:
+                    required_bins.setdefault(package["id"], set()).add(target["name"])
 
     binaries, paths, linked = {}, set(), []
     finished = False
-    for line in output.splitlines():
+    pending = {}
+    for line in output.splitlines() if isinstance(output, str) else output:
         data = json.loads(line)
         require(not finished, "Unexpected Cargo output after build-finished")
         if data["reason"] == "build-finished":
-            finished = data["success"] is True
+            require(data["success"] is True, "Cargo did not finish a test build")
+            finished = True
         elif data["reason"] == "build-script-executed":
             linked.extend(data.get("linked_paths", []))
+        elif data["reason"] == "compiler-artifact" and not data["profile"]["test"]:
+            # Integration tests use CARGO_BIN_EXE_* at runtime. A cached
+            # executable on disk is insufficient evidence of a current build.
+            pkg_id = data["package_id"]
+            if ready and data.get("executable") and data["target"]["kind"] == ["bin"] and pkg_id in required_bins:
+                executable = Path(data["executable"]).resolve(strict=True)
+                require(executable.is_file() and os.access(executable, os.X_OK),
+                        f"Missing integration binary: {executable}")
+                required_bins[pkg_id].discard(data["target"]["name"])
+                if not required_bins[pkg_id]:
+                    for name in pending.pop(pkg_id, []):
+                        ready(name, binaries[name], tuple(linked))
         elif data["reason"] == "compiler-artifact" and data["profile"]["test"]:
             pkg = packages[data["package_id"]]
             name = identity(pkg, data["target"])
@@ -123,7 +146,14 @@ def discover(metadata, output):
             require(os.access(binary, os.X_OK) and binary.is_file(), f"Not executable: {binary}")
             binaries[name] = (binary, pkg)
             paths.add(binary)
+            if ready:
+                require(name in expected, f"Unexpected Cargo test target {name}")
+                if data["target"]["kind"] in (["test"], ["bench"]) and required_bins.get(pkg["id"]):
+                    pending.setdefault(pkg["id"], []).append(name)
+                else:
+                    ready(name, binaries[name], tuple(linked))
     require(finished and binaries, "Cargo did not finish a test build")
+    require(not pending, "Missing runtime executable for integration tests")
     missing = expected.difference(binaries)
     require(not missing, f"Missing Cargo test targets: {sorted(missing)}")
     return binaries, linked
@@ -178,10 +208,11 @@ def listed(raw):
     return names
 
 
-def checked(raw, selected, ignored):
+def checked(raw, selected, ignored, filtered=0):
     summary = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
-                         r"0 measured; 0 filtered out; finished in .+$", raw, re.MULTILINE)
-    require(summary == [(str(len(selected)), str(len(ignored)))], "Missing or inconsistent test summary")
+                         r"0 measured; (\d+) filtered out; finished in .+$", raw, re.MULTILINE)
+    require(summary == [(str(len(selected)), str(len(ignored)), str(filtered))],
+            "Missing or inconsistent test summary")
     found = set()
     names = selected | ignored
     for line in raw.splitlines():
@@ -197,10 +228,34 @@ def checked(raw, selected, ignored):
     require(found == names, "Missing libtest results")
 
 
+class ReadyGroups:
+    """Prioritize work waiting for a slot, without delaying ready binaries."""
+
+    def __init__(self, pool, priority):
+        self.pool = pool
+        self.priority = priority
+        self.pending = PriorityQueue()
+        self.serial = count()
+
+    def submit(self, fn, name, *args):
+        future = Future()
+        self.pending.put((self.priority(name), next(self.serial), future, fn, name, args))
+        self.pool.submit(self._next)
+        return future
+
+    def _next(self):
+        _, _, future, fn, name, args = self.pending.get_nowait()
+        try:
+            future.set_result(fn(name, *args))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+
 class Runner:
     def __init__(self, options):
         self.options = options
         self.active = set()
+        self.history = history_from_path(getattr(options, "history", None))
         self.cancelled = 0
 
     def cancel(self, signum, _frame):
@@ -239,29 +294,74 @@ class Runner:
                 raise subprocess.CalledProcessError(proc.returncode, args)
             return raw
 
-    def target(self, name):
+    def build_lines(self, args):
+        """Read only Cargo's machine stream. Always reap Cargo on parse errors."""
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              start_new_session=True) as proc:
+            self.active.add(proc)
+            try:
+                if self.cancelled:
+                    raise InterruptedError("Cancelled")
+                yield from proc.stdout
+                if proc.wait():
+                    raise subprocess.CalledProcessError(proc.returncode, args)
+            finally:
+                if proc.poll() is None:
+                    self.stop(proc)
+                self.active.discard(proc)
+
+    def run_group(self, name, binary, env, cwd, group, total, suffix):
+        selected, ignored = group
+        command = [binary, "--color", "never", "--format", "pretty",
+                   "--test-threads", str(self.options.test_threads)]
+        if suffix:
+            command += ["--exact", "--", *sorted(selected | ignored)]
         start = time.monotonic()
+        result = self.invoke(command, cwd=cwd, env=env, log=name + suffix)
+        checked(result, selected, ignored, total - len(selected) - len(ignored))
+        return {"elapsed_s": round(time.monotonic() - start, 3), "selected": len(selected),
+                "ignored": len(ignored), "started_s": round(start - self.started, 3)}
+
+    def target(self, name, artifact, linked, pool):
+        # Listing is serialized separately from the bounded execution pool.
+        # A slow test must not hold a worker slot while awaiting its siblings.
+        binary, pkg = artifact
+        env = runtime_env(binary, pkg, linked, self.libdir, self.options.test_threads)
+        cwd = str(Path(pkg["manifest_path"]).parent)
+        print(f"[{name}] listing", flush=True)
+        names = listed(self.invoke([binary, "--list", "--color", "never"], cwd=cwd, env=env))
+        ignored = listed(self.invoke([binary, "--list", "--ignored", "--color", "never"], cwd=cwd, env=env))
+        require(ignored <= names, "Ignore list outside target inventory")
+        selected = names - ignored
+        work = []
+        if not self.options.inventory_only:
+            key = name.rsplit("/", 1)[-1].replace("-", "_")
+            count = self.options.shards if key in self.split or name in self.split else 1
+            groups = plan(name, selected, ignored, shards=count, history=self.history)
+            for expected, parts in ((selected, [x for x, _ in groups]), (ignored, [x for _, x in groups])):
+                require(parts and set().union(*parts) == expected and sum(map(len, parts)) == len(expected),
+                        f"Incomplete or duplicate shard plan for {name}")
+            for i, group in enumerate(groups):
+                suffix = f" {i+1}/{len(groups)}" if len(groups) > 1 else ""
+                work.append(pool.submit(self.run_group, name, binary, env, cwd, group, len(names), suffix))
+        return work, selected, ignored
+
+    def collect(self, name, scheduled):
         info = {"id": name, "exit": 1}
         try:
-            binary, pkg = self.binaries[name]
-            env = runtime_env(binary, pkg, self.linked, self.libdir, self.options.test_threads)
-            cwd = str(Path(pkg["manifest_path"]).parent)
-            print(f"[{name}] listing", flush=True)
-            names = listed(self.invoke([binary, "--list", "--color", "never"], cwd=cwd, env=env))
-            ignored = listed(self.invoke([binary, "--list", "--ignored", "--color", "never"], cwd=cwd, env=env))
-            require(ignored <= names, "Ignore list outside target inventory")
-            selected = names - ignored
-            if not self.options.inventory_only:
-                result = self.invoke([binary, "--color", "never", "--format", "pretty",
-                                      "--test-threads", str(self.options.test_threads)], cwd=cwd, env=env, log=name)
-                checked(result, selected, ignored)
+            work, selected, ignored = scheduled.result()
+            times = [f.result() for f in work]
+            if times:
+                start = min(t["started_s"] for t in times)
+                end = max(t["started_s"] + t["elapsed_s"] for t in times)
+                info.update(started_s=start, elapsed_s=round(end-start, 3), shards=times)
             info.update(exit=0, selected=len(selected), ignored=len(ignored),
                         passed=0 if self.options.inventory_only else len(selected))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             info["error"] = str(exc)
             print(f"[{name}] {exc}", file=sys.stderr, flush=True)
             selected, ignored = set(), set()
-        info["elapsed_s"] = round(time.monotonic() - start, 3)
+        info.setdefault("elapsed_s", 0)
         print(f"[{name}] exit={info['exit']} elapsed_s={info['elapsed_s']}", flush=True)
         return info, selected, ignored
 
@@ -311,19 +411,36 @@ class Runner:
         self.libdir = Path(libdir)
         metadata = json.loads(self.invoke(["cargo", "metadata", "--locked", "--format-version", "1",
                                           "--filter-platform", host, *args.cargo]))
-        output = self.invoke(["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run",
-                              "--message-format", "json-render-diagnostics", *args.cargo])
-        self.binaries, self.linked = discover(metadata, output)
-        build = round(time.monotonic() - start, 3)
+        command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run",
+                   "--message-format", "json-render-diagnostics", *args.cargo]
+        self.started = start
+        self.split = {s if '/' in s else s.replace("-", "_") for s in args.split}
         hints = [hint.replace("-", "_") for hint in args.first]
 
         def priority(name):
             key = name.rsplit("/", 1)[-1].replace("-", "_")
-            return (hints.index(key) if key in hints else len(hints), name)
+            seconds = self.history.get("targets", {}).get(name, 0)
+            return (hints.index(key) if key in hints else len(hints), -seconds, name)
 
-        print(f"Built {len(self.binaries)} test targets in {build}s. Starting up to {args.jobs} at once.", flush=True)
-        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            rows = list(pool.map(self.target, sorted(self.binaries, key=priority)))
+        scheduled = {}
+        with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            pool = ReadyGroups(executor, priority)
+            with ThreadPoolExecutor(max_workers=1) as listing:
+                def enqueue(name, artifact, linked):
+                    scheduled[name] = listing.submit(self.target, name, artifact, linked, pool)
+
+                if args.overlap and not args.inventory_only:
+                    with closing(self.build_lines(command)) as lines:
+                        binaries, linked = discover(metadata, lines, enqueue)
+                else:
+                    binaries, linked = discover(metadata, self.invoke(command))
+                build = round(time.monotonic() - start, 3)
+                order = sorted(binaries, key=priority)
+                for name in order:
+                    if name not in scheduled:
+                        enqueue(name, binaries[name], linked)
+                print(f"Built {len(order)} test targets in {build}s. Concurrency: {args.jobs}.", flush=True)
+            rows = [self.collect(name, scheduled[name]) for name in order]
         code = self.cancelled or int(any(row["exit"] for row, _, _ in rows))
         report = dict(exit=code, targets=[row for row, _, _ in rows], build_s=build,
                       inventory_only=args.inventory_only)
@@ -353,6 +470,10 @@ def main():
     parser.add_argument("--alongside", type=Path)
     parser.add_argument("--first", action="append", default=[])
     parser.add_argument("--cargo-json")
+    parser.add_argument("--history", type=Path)
+    parser.add_argument("--split", action="append", default=[])
+    parser.add_argument("--shards", type=limit, default=1)
+    parser.add_argument("--overlap", action="store_true")
     parser.add_argument("cargo", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.cargo_json is not None:

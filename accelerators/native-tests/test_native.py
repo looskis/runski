@@ -21,6 +21,20 @@ import run
 
 
 class ParserTests(unittest.TestCase):
+    def test_ready_groups_give_longest_waiting_target_the_next_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        output = []
+        gate = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(gate.wait, 3)
+            pending = run.ReadyGroups(executor, lambda name: -{"slow": 50, "fast": 1}[name])
+            jobs = [pending.submit(lambda name, i: output.append((name, i)), key, i)
+                    for i, key in enumerate(["fast", "slow", "slow"])]
+            gate.set()
+            for j in jobs:
+                j.result(timeout=5)
+        self.assertEqual(output, [("slow", 1), ("slow", 2), ("fast", 0)])
+
     def test_feature_only_arguments(self):
         flags = ["--features", "lib/one,lib/two", "--no-default-features", "-F", "", "--features=other"]
         self.assertEqual(run.feature_flags(flags), flags)
@@ -49,6 +63,43 @@ class ParserTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 run.checked(raw, {"suite::case"}, {"live"})
 
+    def test_shard_summary_must_report_only_expected_filtered_cases(self):
+        raw = "test a ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1s"
+        run.checked(raw, {"a"}, set(), 3)
+        for bad in [raw.replace("3 filtered", "0 filtered"), raw.replace("a ...", "b ...")]:
+            with self.assertRaises(ValueError):
+                run.checked(bad, {"a"}, set(), 3)
+
+    def test_stream_uses_current_binary_not_stale_disk_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Cargo.toml"
+            path.write_text('[package]\nname = "tiny"')
+            target = {"kind": ["test"], "name": "checks"}
+            exe = {"kind": ["bin"], "name": "tiny"}
+            pkg = {"targets": [target, exe], "id": "tiny@1", "name": "tiny", "manifest_path": str(path)}
+            meta = {"packages": [pkg], "workspace_members": [pkg["id"]],
+                    "resolve": {"nodes": [{"id": pkg["id"], "features": []}]}}
+            artifact = {"reason": "compiler-artifact", "profile": {"test": True}, "target": target,
+                        "package_id": pkg["id"], "executable": sys.executable}
+            ready = []
+            def stream():
+                yield json.dumps(artifact)
+                self.assertFalse(ready)
+                yield json.dumps(dict(artifact, target=exe, profile={"test": False}))
+                self.assertEqual(ready, ["tiny/test/checks"])
+                yield json.dumps({"reason": "build-finished", "success": False})
+            with self.assertRaisesRegex(ValueError, "did not finish"):
+                run.discover(meta, stream(), lambda k, *_: ready.append(k))
+
+            end = {"reason": "build-finished", "success": True}
+            missing = [json.dumps(item) for item in (artifact, end)]
+            with self.assertRaisesRegex(ValueError, "Missing runtime executable"):
+                run.discover(meta, missing, lambda *_: self.fail("ran a stale binary"))
+            missing.insert(1, json.dumps(dict(artifact, target=exe, profile={"test": False},
+                                              executable=str(path))))
+            with self.assertRaisesRegex(ValueError, "Missing integration binary"):
+                run.discover(meta, missing, lambda *_: self.fail("ran a stale binary"))
+
     def test_custom_harness(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Cargo.toml"
@@ -76,6 +127,7 @@ class ParserTests(unittest.TestCase):
             binaries, _ = discover(dict(artifact, profile={"test": False}), artifact, end)
             self.assertEqual(list(binaries), ["tiny/example/sample"])
             for records in ([artifact, artifact, end], [end], [artifact], [artifact, dict(end, success=False)],
+                            [artifact, dict(end, success=False), end],
                             [dict(artifact, executable=None), end]):
                 with self.assertRaises(ValueError):
                     discover(*records)
@@ -124,13 +176,18 @@ class ParserTests(unittest.TestCase):
         self.assertFalse(run.enabled(target, package, nodes, names))
 
     def test_cancellation_and_order(self):
-        opts = argparse.Namespace(cargo=[], first=["later"], jobs=2, inventory_only=False, alongside=None)
+        opts = argparse.Namespace(cargo=[], first=["later"], jobs=2, inventory_only=False, alongside=None, split=[], overlap=False)
         runner = run.Runner(opts)
         together = threading.Barrier(2, timeout=3)
 
-        def target(name):
+        def group(name):
             together.wait()
-            return {"id": name, "exit": int(name == "p/test/later")}, {"case"}, set()
+            if name.endswith("later"):
+                raise ValueError("test failure")
+            return {"started_s": 0, "elapsed_s": 1}
+
+        def target(name, artifact, linked, pool):
+            return [pool.submit(group, name)], {"case"}, set()
 
         with patch.object(runner, "invoke", side_effect=["host\n/a/b/c/d\n", "{}", ""]), \
              patch.object(run, "discover", return_value=({"p/test/first": None, "p/test/later": None}, [])), \
@@ -194,6 +251,26 @@ class Integration(unittest.TestCase):
         failed = self.launch("failed", ok=False)
         self.assertNotIn("inventory", failed)
         self.assertEqual(len(failed["targets"]), 3)
+
+    def test_pipeline_preserves_exact_inventory_and_propagates_shard_failure(self):
+        target = "tiny/test/check"
+        (self.cwd / "times.json").write_text(json.dumps({
+            "targets": {target: 120}, "cases": {target + "::context": 60}}))
+        args = ["--", "--features", "tiny/extra"]
+        base = self.launch("serial", *args)
+        args = ["--overlap", "--history", "times.json", "--split", "check", "--shards", "3", *args]
+        miss = self.launch("other", *["other/test/check" if x == "check" else x for x in args])
+        self.assertEqual(len(next(row["shards"] for row in miss["targets"] if row["id"] == target)), 1)
+        args[args.index("check")] = target
+        result = self.launch("parallel", *args)
+        self.assertEqual(result["inventory"], base["inventory"])
+        jobs = next(row["shards"] for row in result["targets"] if row["id"] == target)
+        self.assertEqual(sorted((j["selected"], j["ignored"]) for j in jobs), [(1, 0), (1, 1)])
+        with (self.app / "tests/check.rs").open("a") as f:
+            f.write("#[test] fn failing() { panic!() }")
+        failed = self.launch("failing", *args, ok=False)
+        self.assertNotIn("inventory", failed)
+        self.assertNotEqual(failed["exit"], 0)
 
     def test_only_target_requires_feature(self):
         (self.cwd / "Cargo.toml").write_text('[workspace]\nmembers=["app", "tool"]\nresolver="2"\n')

@@ -13,6 +13,18 @@ inputs:
   first:
     description: Target names to start first, one per line in priority order.
     default: ''
+  history:
+    description: Optional JSON file with target and case duration hints in seconds.
+    default: ''
+  split:
+    description: Newline-separated names of independent libtest targets eligible for sharding.
+    default: ''
+  shards:
+    description: Maximum shards per eligible target. Requires timing hints.
+    default: '1'
+  overlap:
+    description: Run ready test binaries while Cargo finishes compiling other targets.
+    default: 'false'
   alongside:
     description: Optional trusted executable script, relative to working-directory.
     default: ''
@@ -30,6 +42,10 @@ runs:
       env:
         NATIVE_JOBS: ${{ inputs.jobs }}
         NATIVE_THREADS: ${{ inputs.test-threads }}
+        NATIVE_HISTORY: ${{ inputs.history }}
+        NATIVE_SPLIT: ${{ inputs.split }}
+        NATIVE_SHARDS: ${{ inputs.shards }}
+        NATIVE_OVERLAP: ${{ inputs.overlap }}
         NATIVE_FIRST: ${{ inputs.first }}
         NATIVE_ALONGSIDE: ${{ inputs.alongside }}
         NATIVE_CARGO: ${{ inputs.cargo-args }}
@@ -41,4 +57,10 @@ runs:
         while IFS= read -r target; do
           if [[ -n "$target" ]]; then args+=(--first "$target"); fi
         done <<< "$NATIVE_FIRST"
+        args+=(--shards "$NATIVE_SHARDS")
+        if [[ "$NATIVE_OVERLAP" == true ]]; then args+=(--overlap); fi
+        if [[ -n "$NATIVE_HISTORY" ]]; then args+=(--history "$NATIVE_HISTORY"); fi
+        while IFS= read -r target; do
+          if [[ -n "$target" ]]; then args+=(--split "$target"); fi
+        done <<< "$NATIVE_SPLIT"
         python3 -I -B "$GITHUB_ACTION_PATH/run.py" "${args[@]}" --cargo-json "$NATIVE_CARGO"

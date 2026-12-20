@@ -28,7 +28,7 @@ wrapper and Cargo build parallelism in advance. Use the normal workspace
 root, or set `working-directory` to the root of a separate Cargo workspace.
 The optional `first` list accepts target names in expected longest-first
 order. Dashes and underscores compare equally. Unmatched hints do nothing.
-All discovered test executables run once. A pool of three binaries at four
+Every discovered executable runs once unless explicitly partitioned below. A pool of three binaries at four
 threads each can execute twelve tests at a time, in addition to any threads
 the tests create themselves.
 
@@ -38,6 +38,55 @@ completion even on Cargo failure. The script runs directly, with no shell
 interpolation or arguments. It inherits the job environment. Use an
 independent build tree, avoid modifying shared inputs, and handle failures
 inside the script. A failure in either branch fails the action.
+
+## Optional scheduling
+
+For example, to split only the integration target named below, add these
+inputs under `with`. The CLI equivalents are `--overlap`, `--history PATH`,
+`--split ID` (repeatable), and `--shards N`.
+
+```yaml
+overlap: 'true'
+history: ci/native-times.json
+split: example/test/process_contract
+shards: '3'
+```
+
+The history file contains reviewed durations in seconds. Use target IDs
+from the report and optional case IDs from the inventory. For instance:
+
+```json
+{
+  "targets": {"example/test/process_contract": 120, "example/lib/example": 31},
+  "cases": {"example/test/process_contract::retry_budget": 60}
+}
+```
+
+Use the elapsed time from a complete unpartitioned run for each target.
+Give known long cases their own estimates. The scheduler gives explicit
+`first` entries precedence over historical times when work is waiting.
+A missing, invalid or stale estimate never removes a test. To change the
+hints, edit the file after comparing successful runs on comparable machines.
+
+`split` is a newline-separated list. A bare target name matches every
+target with that name, treating dashes and underscores as equivalent.
+Prefer full package/kind/name IDs to limit the opt-in to one target.
+The planner caps groups at the smaller of `shards`, runnable cases, and
+one group per 20 seconds of estimated work rounded up. It assigns long
+cases first and balances remaining work across groups. Without timing
+evidence, or when exact filters are too large, the target runs whole.
+Each group consumes one of the shared `jobs` slots. Use this only when
+cases tolerate concurrent copies of the same executable. Shards run the
+same live inventory with exact filters, including every ignored case
+once in the accounting. A changed status, duplicate, missing case, or
+unexpected number of filtered cases fails the run.
+
+`overlap` starts listing and running binaries as Cargo reports them.
+Integration tests wait for Cargo to report the package's enabled
+application binaries too. An unsuccessful or incomplete build fails the
+job even if some tests have already passed. Use this mode only if tests
+can run while unrelated artifacts are still being built. Inventory-only
+mode always waits for the complete build.
 
 ## CLI and reports
 
@@ -52,13 +101,15 @@ Use a new report filename in an existing directory. The report provides
 `exit`, wall time `elapsed_s`, Cargo and test time `tests_s`, and optional
 `alongside` status and duration. On a successful build, `build_s` includes
 discovery. Each row in `targets` has a stable package/kind/target ID, exit
-code and duration including discovery within that binary. On success it
-includes selected, passed and ignored counts. Timings overlap.
+code and elapsed time from the first group starting to the last group
+finishing. `shards` lists each process's start offset, run time and case
+counts. With overlap enabled a start offset can be less than `build_s`.
+Target timings include any queue gaps between groups and can overlap.
 
 The runner enumerates each binary's full list and its ignored subset using
 libtest list mode before executing default tests. It reconciles names,
 statuses and totals, including zero-test targets. It rejects missing or
-repeated results, unexpected skips, filtered cases, inconsistent summaries
+repeated results, unexpected skips, incorrect filter counts, inconsistent summaries
 and nonzero exits. Ignored cases are only listed. Failed tests leave their
 siblings running. Interruption cancels active process groups.
 
@@ -73,7 +124,7 @@ features and toolchain, check the digest, and compare actual passing IDs.
 ## Boundaries
 
 - The runner expects standard libtest output, as exercised with Rust 1.95.
-  Custom harnesses, benchmark cases and test filtering are unsupported.
+  Custom harnesses, benchmark cases and user-supplied test filters are unsupported.
   Python before 3.11 conservatively rejects manifests that mention harness
   settings or escaped Unicode keys. Cargo controls feature-gated targets.
 - Use native builds with no target runner or cross-target configuration.
@@ -84,6 +135,6 @@ features and toolchain, check the digest, and compare actual passing IDs.
 - As with Cargo's all-targets build, schedule doctests separately if required.
   Validate a new workspace with a serial baseline before adopting this plan.
 
-Run the tests with `python3 -I -B accelerators/native-tests/test_native.py`.
+Run `python3 -I -B -m unittest discover -s accelerators/native-tests`.
 The integration cases use a temporary offline Rust workspace with no
 dependencies and automatically skip when the Rust toolchain is unavailable.
