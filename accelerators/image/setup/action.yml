@@ -1,0 +1,14 @@
+name: 'runski: prepare a disposable ARM64 image builder'
+description: Pull pinned BuildKit and install amd64 emulation concurrently in a one-job Linux ARM64 guest.
+outputs:
+  image:
+    description: Pinned BuildKit reference to pass to setup-buildx-action.
+    value: ${{ steps.prepare.outputs.image }}
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      shell: bash
+      env:
+        RUNSKI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: bash "$GITHUB_ACTION_PATH/prepare.sh"

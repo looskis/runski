@@ -37,6 +37,31 @@ The generated Dockerfile goes to Buildx on stdin with the context's
 action loads the image locally, verifies its platform and never pushes an
 image. Keep application smoke checks in the workflow, including on hits.
 
+## Start a fresh ARM64 builder
+
+In a **disposable, self-hosted Linux ARM64 VM** with the default local
+Docker daemon, use the optional setup action before Buildx. It runs the
+pinned binfmt installer with Docker privileges to register amd64 execution
+inside the VM. It pulls the pinned BuildKit image concurrently, falling
+back from the mirror to Docker Hub with the same digest. Both operations
+must succeed. Use this only on a dedicated one-job guest. It changes kernel
+binfmt registration and does not undo it on a persistent host.
+
+```yaml
+- uses: looskis/runski/accelerators/image/setup@REVIEWED_COMMIT_SHA
+  id: prepare
+- uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+  with:
+    driver-opts: image=${{ steps.prepare.outputs.image }}
+    buildkitd-config-inline: |
+      [registry."docker.io"]
+        mirrors = ["mirror.gcr.io"]
+```
+
+The generated Rust stage also installs the GNU cross tools and Rust target
+in parallel on ARM64. It waits for both and checks the native compiler and
+target tools before Cargo runs. This does not require a populated layer cache.
+
 ## Share the guest with Rust lint
 
 On a large disposable worker, add these inputs to the image action to run
