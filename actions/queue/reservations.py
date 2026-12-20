@@ -63,8 +63,8 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def read_page(repo, token, page):
-    url = f"https://api.github.com/repos/{repo}/actions/artifacts?per_page=100&page={page}"
+def read_page(repo, token, page, size=100):
+    url = f"https://api.github.com/repos/{repo}/actions/artifacts?per_page={size}&page={page}"
     request = Request(url, headers={"Authorization": "Bearer " + token,
                                     "Accept": "application/vnd.github+json",
                                     "User-Agent": "runski-queue"})
@@ -102,14 +102,20 @@ def reservations(env, now, include_self=False):
                 and isinstance(data.get("artifacts"), list))
         if total is None:
             total = data["total_count"]
-        require(0 <= total and total == data["total_count"]
-                and len(data["artifacts"]) == min(100, total - len(seen)))
+        require(0 <= total and total == data["total_count"])
+        count = len(data["artifacts"])
+        expected_rows = min(100, total - len(seen))
+        # The total can exceed the number of visible artifacts. Require a
+        # complete second read of the same prefix and a long old tail
+        # before accepting a shorter first page.
+        short = page == 1 and OLD_TAIL <= count < expected_rows
+        require(count == expected_rows or short)
         for row in data["artifacts"]:
             require(isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
                     and row["id"] not in seen and isinstance(row.get("name"), str))
             # Upload IDs descend. Timestamps can be slightly out of order,
             # so one old artifact cannot be used as the stopping condition.
-            if total > 100:
+            if total > 100 or short:
                 require(last_id is None or row["id"] < last_id)
                 last_id = row["id"]
                 age = now - creation_time(row)
@@ -138,6 +144,11 @@ def reservations(env, now, include_self=False):
                 continue
             if hmac.compare_digest(name, expected):
                 claims[name] = dict(run=run, attempt=attempt, ts=ts, counts=counts, name=name)
+        if short:
+            require(old_tail >= OLD_TAIL)
+            head = read_page(repo, token, 1, size=count)
+            require(isinstance(head, dict) and type(head.get("total_count")) is int
+                    and head["total_count"] == total and head.get("artifacts") == data["artifacts"])
         if len(seen) == total or old_tail >= OLD_TAIL:
             return sorted(claims.values(), key=lambda c: (c["ts"], c["run"], c["attempt"], c["name"]))
     raise ValueError("Reservation traffic exceeds the safe read window")

@@ -109,6 +109,37 @@ class Reservations(unittest.TestCase):
         with self.assertRaises(ValueError):
             r.reservations(ENV, NOW)
 
+    def test_short_history_requires_the_same_full_head_and_an_old_tail(self):
+        rows = [artifact(321, 1000), artifact(901, 999)]
+        rows.extend(dict(id=998-i, name="old", created_at=timestamp(600+i)) for i in range(57))
+        history = page(*rows, total=60)
+        self.read.return_value = history
+        self.assertEqual([c["run"] for c in r.reservations(ENV, NOW)], [321])
+        self.assertEqual(self.read.call_count, 2)
+        self.read.assert_called_with(ENV["GITHUB_REPOSITORY"], ENV["QUEUE_TOKEN"], 1, size=59)
+        self.assertEqual([c["run"] for c in r.reservations(ENV, NOW, include_self=True)], [321, 901])
+        for changed in (page(*rows, total=61), page(*rows[:-1], total=60), None,
+                        page(artifact(322, 1001), *rows[1:], total=60)):
+            self.read.side_effect = [history, changed]
+            with self.assertRaises(ValueError):
+                r.reservations(ENV, NOW)
+
+    def test_short_page_cannot_hide_recent_or_unordered_entries(self):
+        rows = [dict(id=100-i, name="old", created_at=timestamp(600+i)) for i in range(30)]
+        for short in (rows[:19], rows[:11]+[dict(rows[11], created_at=timestamp(5))]+rows[12:],
+                      rows[:-1]+[dict(rows[-1], id=105)], rows[:-1]+[rows[0]],
+                      rows[:-1]+[dict(rows[-1], created_at="bad")]):
+            self.read.side_effect = [page(*short, total=60)]
+            with self.assertRaises(ValueError):
+                r.reservations(ENV, NOW)
+
+    def test_short_later_page_still_fails(self):
+        first = [dict(id=200-i, name="new", created_at=timestamp(1)) for i in range(100)]
+        last = [dict(id=100-i, name="old", created_at=timestamp(600)) for i in range(29)]
+        self.read.side_effect = [page(*first, total=130), page(*last, total=130)]
+        with self.assertRaises(ValueError):
+            r.reservations(ENV, NOW)
+
     def test_repo_identity(self):
         self.read.return_value = page(artifact(101, 1, workflow_run=dict(id=101, repository_id=17, head_repository_id=17)))
         self.assertEqual(r.reservations(dict(ENV, GITHUB_REPOSITORY_ID="83"), NOW), [])
