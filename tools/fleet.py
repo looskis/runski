@@ -446,6 +446,21 @@ def stop_local(slots, once):
             print(f"{s.name}: verify teardown before clearing {s.lease}", file=sys.stderr)
 
 
+def wait_for_refresh(stop, seconds, watch=()):
+    """Wake on a local supervisor exit without polling GitHub more often while it runs."""
+    children = [slot.proc for slot in watch if slot.proc]
+    if not children:
+        stop.wait(seconds)
+        return
+    deadline = time.monotonic() + seconds
+    while not stop.is_set():
+        if any(child.poll() is not None for child in children):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stop.wait(min(0.25, remaining)):
+            return
+
+
 def run(cfg, root, once, stop, prior=frozenset()):
     prefix = cfg["pool"] + "."
     slots = [Slot(h) for i in range(max(h["slots"] for h in cfg["hosts"]))
@@ -526,7 +541,14 @@ def run(cfg, root, once, stop, prior=frozenset()):
                     print("Provisioning unavailable. Backing off.", file=sys.stderr)
                     break
                 needed -= 1
-            stop.wait(2 if once else 15)
+            # A finished guest can free its slot only through finish() and
+            # fresh registration reconciliation at the top of the loop.
+            # Keep the first provisioning interval even if a new supervisor
+            # exits immediately, so repeated short launches cannot spin.
+            watch = ()
+            if not once and cfg.get("local") and cfg["platform"] == "macos":
+                watch = (s for s in slots if s.name in active)
+            wait_for_refresh(stop, 2 if once else 15, watch)
     finally:
         if cfg.get("local"):
             stop_local(slots, once)

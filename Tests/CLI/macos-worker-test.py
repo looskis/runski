@@ -25,19 +25,24 @@ data = sys.stdin.buffer.read()
 with (home / "events").open("a") as f:
     print(json.dumps([args, len(data)]), file=f)
 assert "sample-stdin" not in str(args) + str(os.environ)
-print("RUNSKI_MACOS_CLEAN=1")
-print("sample-stdin", file=sys.stderr)
+if data:
+    print("RUNSKI_MACOS_CLEAN=1")
+    print("sample-stdin", file=sys.stderr)
 if args[0] == "clone":
     (home / "vms" / args[-1]).mkdir()
 if args[0] == "run":
-    while not (home / "stop").exists():
+    while not (home / ("stop-" + args[-1])).exists():
         time.sleep(.02)
 if args[0] == "stop":
-    (home / "stop").touch()
-if args[0] == "delete" and mode != "leftover":
+    (home / ("stop-" + args[1])).touch()
+if args[0] == "delete" and mode != "leftover" and not (mode == "probe-leftover" and args[1].startswith("runski-ci.")):
     (home / "vms" / args[-1]).rmdir()
 if args[:2] == ["exec", "-i"]:
     assert data == b"sample-stdin\n"
+if args[0] == "exec" and mode == "bake-failure" and args[1].startswith("runski-base-") and "/bin/bash" in args:
+    sys.exit(2)
+if args[0] == "exec" and mode == "probe-failure" and args[-1] == "prepared":
+    sys.exit(2)
 if args[0] == "exec" and "brew --version" in str(args) and mode == "preflight":
     sys.exit(2)
 if args[0] == "exec" and "exec ./run.sh" in str(args):
@@ -51,28 +56,140 @@ if args[0] == "exec" and "exec ./run.sh" in str(args):
 @unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64" and os.getuid(),
                      "requires a non-root Apple Silicon test host")
 class MacWorker(unittest.TestCase):
-    def exercise(self, mode, profile="rust"):
-        with tempfile.TemporaryDirectory() as home:
-            root = Path(home) / ".local/share/runski"
-            storage = root / "tart"
-            storage.mkdir(parents=True, mode=0o700)
-            (storage / "vms").mkdir()
-            (storage / "mode").write_text(mode)
-            tart = root / "tart.app/Contents/MacOS/tart"
-            tart.parent.mkdir(parents=True)
-            tart.write_text("#!" + sys.executable + "\n" + FAKE)
-            tart.chmod(0o700)
-            script = WORKER.read_text()
-            if mode == "timeout":
-                script = script.replace("timeout=int(lifetime) * 60", "timeout=0.5")
-            done = subprocess.run(
-                ["/bin/bash", "-c", script, "_", "https://github.com/example/app", NAME,
-                 "pool-extra", "8", "16", profile, "10", IMAGE],
-                input=b"sample-stdin\n", env={"HOME": home, "PATH": "/usr/bin:/bin"},
-                timeout=10, capture_output=True)
-            self.assertNotIn(b"sample-stdin", done.stdout + done.stderr)
-            events = [json.loads(line) for line in (storage / "events").read_text().splitlines()]
-            return done, events
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.root = self.home / ".local/share/runski"
+        self.storage = self.root / "tart"
+        self.storage.mkdir(parents=True, mode=0o700)
+        self.root.chmod(0o700)
+        self.vms = self.storage / "vms"
+        self.vms.mkdir()
+        self.marker = self.root / "prepared-ci.json"
+        tart = self.root / "tart.app/Contents/MacOS/tart"
+        tart.parent.mkdir(parents=True)
+        tart.write_text("#!" + sys.executable + "\n" + FAKE)
+        tart.chmod(0o700)
+
+    def exercise(self, mode, profile="rust", *, bake=False, image=IMAGE):
+        (self.storage / "mode").write_text(mode)
+        log = self.storage / "events"
+        log.write_text("")
+        for stop in self.storage.glob("stop-*"):
+            stop.unlink()
+        script = WORKER.read_text()
+        if mode == "timeout":
+            script = script.replace("timeout=int(lifetime) * 60", "timeout=0.5")
+        args = (["--prepare-image", "ci", image] if bake else
+                ["https://github.com/example/app", NAME, "pool-extra", "8", "16", profile, "10", image])
+        done = subprocess.run(
+            ["/bin/bash", "-c", script, "_", *args],
+            input=b"sample-stdin\n", env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+            timeout=15, capture_output=True)
+        self.assertNotIn(b"sample-stdin", done.stdout + done.stderr)
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        return done, events
+
+    def test_prepare_verifies_unregistered_child_before_publishing(self):
+        done, events = self.exercise("ok", bake=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(all(size == 0 for _, size in events))
+        commands = [cmd for cmd, _ in events]
+        self.assertFalse(any(cmd[:2] == ["exec", "-i"] or "exec ./run.sh" in str(cmd) for cmd in commands))
+        base, child = [cmd[-1] for cmd in commands if cmd[0] == "clone"]
+        self.assertRegex(base, r"^runski-base-[0-9a-f]{24}$")
+        self.assertRegex(child, r"^runski-ci\.[0-9a-f]{20}$")
+        lifecycle = [cmd for cmd in commands if cmd[0] in ("clone", "stop", "delete")]
+        self.assertEqual(lifecycle, [["clone", IMAGE, base], ["stop", base, "--timeout", "60"],
+                                     ["clone", base, child], ["stop", child, "--timeout", "10"],
+                                     ["delete", child]])
+        install, verify = [cmd for cmd in commands if cmd[0] == "exec" and "/bin/bash" in cmd]
+        self.assertEqual(install[1], base)
+        self.assertIn("rustup toolchain install", install[4])
+        self.assertNotIn('mkdir "$runner"', install[4])
+        self.assertEqual(verify[1], child)
+        self.assertEqual(verify[-2:], ["rust", "prepared"])
+        self.assertIn('tar -xzf "$bundle/runner.tgz"', verify[4])
+        self.assertEqual(list(self.vms.iterdir()), [self.vms / base])
+        receipt = self.root / (base + ".json")
+        self.assertEqual(json.loads(receipt.read_text()), {"pool": "ci", "source": IMAGE, "base": base})
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.marker.exists())
+
+    def test_prepared_requires_opt_in_matching_profile_and_source(self):
+        done, _ = self.exercise("ok", bake=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        receipt, = self.root.glob("runski-base-*.json")
+        base = receipt.stem
+        for profile, image, enabled, expected in [
+                ("rust", IMAGE, False, IMAGE),
+                ("rust", IMAGE, True, base),
+                ("base", IMAGE, True, IMAGE),
+                ("rust", IMAGE[:-1] + "0", True, IMAGE[:-1] + "0"),
+                ("rust", IMAGE, False, IMAGE)]:
+            with self.subTest(profile=profile, image=image, enabled=enabled):
+                if enabled:
+                    self.marker.write_bytes(receipt.read_bytes())
+                    self.marker.chmod(0o600)
+                elif self.marker.exists():
+                    self.marker.unlink()
+                done, events = self.exercise("ok", profile, image=image)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(events[0][0], ["clone", expected, "runski-" + NAME])
+                pair, = [cmd[-2:] for cmd, _ in events if cmd[0] == "exec" and "brew --version" in str(cmd)]
+                self.assertEqual(pair, [profile, "prepared" if expected == base else "stock"])
+                self.assertEqual([cmd[:2] for cmd, n in events if n], [["exec", "-i"]])
+                self.assertEqual(list(self.vms.iterdir()), [self.vms / base])
+
+    def test_invalid_prepared_descriptor_never_runs_a_guest(self):
+        base = "runski-base-" + "a" * 24
+        (self.vms / base).mkdir(mode=0o700)
+        good = {"pool": "ci", "source": IMAGE, "base": base}
+        for value, perm in [(good, 0o644), (dict(good, pool="wrong"), 0o600),
+                            (dict(good, base="../" + base), 0o600),
+                            (dict(good, base="runski-base-" + "b" * 24), 0o600),
+                            (dict(good, extra="bad"), 0o600), ([], 0o600)]:
+            with self.subTest(value=value, perm=perm):
+                self.marker.write_text(json.dumps(value))
+                self.marker.chmod(perm)
+                done, events = self.exercise("ok")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(done.stdout, b"")
+                self.assertEqual(events, [])
+        self.marker.unlink()
+        receipt = self.root / "target.json"
+        receipt.write_text(json.dumps(good))
+        receipt.chmod(0o600)
+        self.marker.symlink_to(receipt)
+        done, events = self.exercise("ok")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(events, [])
+
+    def test_failed_prepare_discards_only_its_own_guests(self):
+        other = self.vms / "unrelated"
+        other.mkdir()
+        for mode, removed in (("bake-failure", 1), ("probe-failure", 2)):
+            with self.subTest(mode=mode):
+                done, events = self.exercise(mode, bake=True)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertNotIn(b"Verified", done.stdout)
+                self.assertTrue(all(size == 0 for _, size in events))
+                clones = [cmd[-1] for cmd, _ in events if cmd[0] == "clone"]
+                self.assertEqual(len(clones), removed)
+                self.assertEqual([cmd[1] for cmd, _ in events if cmd[0] == "delete"], clones[::-1])
+                self.assertEqual(list(self.vms.iterdir()), [other])
+                self.assertFalse(list(self.root.glob("runski-base-*.json")))
+
+    def test_unremoved_verification_guest_prevents_publication(self):
+        done, events = self.exercise("probe-leftover", bake=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn(b"Verified", done.stdout)
+        self.assertFalse(list(self.root.glob("runski-base-*.json")))
+        self.assertTrue(all(size == 0 for _, size in events))
+        base, child = [cmd[-1] for cmd, _ in events if cmd[0] == "clone"]
+        self.assertFalse((self.vms / base).exists())
+        self.assertTrue((self.vms / child).is_dir())
 
     def test_guest_only_and_one_job(self):
         for profile in ("base", "rust"):

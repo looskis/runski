@@ -55,7 +55,8 @@ Use the repository's [signed picker](../actions/pick-runner/README.md)
 for hosted fallback. Signed discovery reports aggregate platform counts.
 Give every worker in that repository's macOS pool the same capabilities and
 keep persistent host runners in a separate repository. The Rust profile
-checks rustup. Install the project's toolchain and components in the job.
+checks rustup. Install the project's toolchain and components in the job
+or use a [verified local image](PREPARED-MAC.md) for repeatable builds.
 Choose a thread count within the VM CPU allocation.
 
 ## Isolation and recovery
