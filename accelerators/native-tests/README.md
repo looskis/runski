@@ -41,24 +41,27 @@ inside the script. A failure in either branch fails the action.
 
 ## Optional scheduling
 
-For example, to split only the integration target named below, add these
+For example, to split two independent targets, add these
 inputs under `with`. The CLI equivalents are `--overlap`, `--history PATH`,
 `--split ID` (repeatable), and `--shards N`.
 
 ```yaml
 overlap: 'true'
 history: ci/native-times.json
-split: example/test/process_contract
+split: |
+  example/test/process_contract
+  example/bin/example
 shards: '3'
 ```
 
-The history file contains reviewed durations in seconds. Use target IDs
-from the report and optional case IDs from the inventory. For instance:
+The history file contains reviewed durations in seconds and optional
+shard caps. Use target IDs from the report and case IDs from the inventory.
 
 ```json
 {
-  "targets": {"example/test/process_contract": 120, "example/lib/example": 31},
-  "cases": {"example/test/process_contract::retry_budget": 60}
+  "targets": {"example/test/process_contract": 120, "example/bin/example": 80},
+  "cases": {"example/test/process_contract::retry_budget": 60},
+  "shard_caps": {"example/bin/example": 2}
 }
 ```
 
@@ -71,7 +74,12 @@ hints, edit the file after comparing successful runs on comparable machines.
 `split` is a newline-separated list. A bare target name matches every
 target with that name, treating dashes and underscores as equivalent.
 Prefer full package/kind/name IDs to limit the opt-in to one target.
-The planner caps groups at the smaller of `shards`, runnable cases, and
+An optional `shard_caps` map uses exact target IDs and integers from 1 to
+256. Each cap can only reduce the global `shards` limit. The example allows
+up to three groups for the integration target and two for the binary.
+A cap of one keeps a target whole. A cap alone cannot opt in a target or
+replace timing evidence. Invalid caps invalidate the entire history file.
+The planner also limits groups to the number of runnable cases and
 one group per 20 seconds of estimated work rounded up. It assigns long
 cases first and balances remaining work across groups. Without timing
 evidence, or when exact filters are too large, the target runs whole.

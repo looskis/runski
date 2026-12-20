@@ -23,7 +23,8 @@ class HistoryTests(unittest.TestCase):
             path = root / "timings.json"
             for missing in (None, "", root, path):
                 self.assertEqual(history_from_path(missing), {})
-            values = {"targets": {TARGET: 130}, "cases": {TARGET + "::some::case": 2.75}}
+            values = {"targets": {TARGET: 130}, "cases": {TARGET + "::some::case": 2.75},
+                      "shard_caps": {TARGET: 2}}
             path.write_text(json.dumps(values))
             self.assertEqual(history_from_path(str(path)), values)
             link = root / "link"
@@ -38,12 +39,15 @@ class HistoryTests(unittest.TestCase):
             invalid = [
                 b'\xff', b'{', b'null', b'[]', b'{"command":{}}', b'{"targets":[]}',
                 b'{"targets":{},"targets":{}}', b'{"cases":{"x":1,"x":2}}',
+                b'{"shard_caps":[]}', b'{"shard_caps":{"p/bin/app":1,"p/bin/app":2}}',
                 b'{"targets":{"":1}}', b'{"cases":{"line\\nbreak":1}}',
                 json.dumps({"targets": {"x" * 1025: 5}}).encode(),
             ]
             for seconds in ("true", "null", "-0.001", "86401", "NaN", "Infinity", "1e400",
                             '"0.5"', "{}", "[]", "9" * 4096):
                 invalid.append(('{"cases":{"example":' + seconds + '}}').encode())
+            for limit in (0, -1, 257, True, None, 1.5, 2.0, "2", [], {}):
+                invalid.append(json.dumps({"targets": {TARGET: 80}, "shard_caps": {TARGET: limit}}).encode())
             for body in invalid:
                 with self.subTest(body=body[:50]):
                     path.write_bytes(body)
@@ -51,6 +55,30 @@ class HistoryTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
+    def test_exact_target_caps_only_limit_eligible_groups(self):
+        other = "another/test/process"
+        history = {"targets": {TARGET: 90, other: 90}, "shard_caps": {TARGET: 2}}
+        active, ignored = set("abcdef"), {"manual", "external", "offline"}
+        groups = plan(TARGET, active, ignored, shards=3, history=history)
+        self.assertEqual(len(groups), 2)
+        self.assertCountEqual([n for names, _ in groups for n in names], active)
+        self.assertCountEqual([n for _, names in groups for n in names], ignored)
+        self.assertEqual(len(plan(other, active, ignored, shards=3, history=history)), 3)
+        self.assertEqual(plan(TARGET, active, ignored, shards=1, history=history), [(active, ignored)])
+        for cap, limit in [(1, 1), (256, 3)]:
+            history["shard_caps"][TARGET] = cap
+            self.assertEqual(len(plan(TARGET, active, ignored, shards=3, history=history)), limit)
+        for seconds in (0, 20):
+            history["targets"][TARGET] = seconds
+            self.assertEqual(plan(TARGET, active, ignored, shards=3, history=history), [(active, ignored)])
+
+    def test_cap_preserves_filter_size_fallback(self):
+        active = {c * 24000 for c in "abcdef"}
+        history = {"targets": {TARGET: 90}}
+        self.assertEqual(len(plan(TARGET, active, set(), shards=3, history=history)), 3)
+        history["shard_caps"] = {TARGET: 2}
+        self.assertEqual(plan(TARGET, active, set(), shards=3, history=history), [(active, set())])
+
     def test_no_extraneous_execution(self):
         history = {"targets": {TARGET: 240}}
         for active, ignored, count in [
