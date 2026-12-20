@@ -16,6 +16,10 @@ on:
       serial:
         type: boolean
         default: false
+      slim-initial:
+        description: Use GitHub's ubuntu-slim runner for the first capacity check.
+        type: boolean
+        default: false
       handoff-seconds:
         description: Seconds to allow for worker registration after a serial predecessor finishes.
         type: string
@@ -42,6 +46,7 @@ jobs:
   initial:
     uses: ./.github/workflows/studio-turn.yml
     with:
+      slim-initial: ${{ inputs.slim-initial }}
       group: ${{ inputs.group }}
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}

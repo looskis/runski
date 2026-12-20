@@ -119,6 +119,13 @@ with:
   plan: '{"test":{"pool":"build","studio":320,"hosted":700}}'
 ```
 
+- **First capacity check.** Set `slim-initial: true` to run the first
+  selector on GitHub's [single-CPU Linux runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#single-cpu-runners).
+  This can reduce dispatch time for short routing jobs. The default is
+  `ubuntu-latest`. Pauses and later selectors always use `ubuntu-latest`
+  so that a faster initial check does not move the post-build recheck
+  ahead of the next published report. The caller's build runners, queue
+  order, reservation protocol and wait budget are unchanged.
 - **Ordering.** With `serial: true`, later attempts wait behind earlier
   active runs of the same caller workflow in the same repository. The
   selector orders by creation time and run ID. Explicit reruns use the
