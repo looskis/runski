@@ -66,10 +66,12 @@ class StagesTests(unittest.TestCase):
                 return 19 if mode == "failed" and runner is early else 0
             return real_command(runner, label, args, *rest, **kwargs)
 
-        with patch.object(run.Runner, "command", command), patch.object(run.Runner, "prepare"), \
+        with patch.object(run.Runner, "command", command), patch.object(run.Runner, "prepare") as prepare, \
              patch.object(run.Runner, "container", return_value=contextlib.nullcontext()), \
              patch.object(run.staged, "inventory", return_value=self.expected):
-            return stages.execute()
+            report = stages.execute()
+        prepare.assert_called_once_with(self.options["testImage"])
+        return report
 
     def test_overlap_and_complete_history(self):
         result = self.run_stages()
@@ -85,6 +87,35 @@ class StagesTests(unittest.TestCase):
         first, last = run.Stages(self.options, other, self.path).runners
         self.assertEqual(first.previous, [{"early check": 125}])
         self.assertEqual(len(last.previous), 2)
+
+    def test_shared_image_failure_does_not_block_the_next_build_or_start_tests(self):
+        self.options["postgres"] = dict(image="postgres:15", user="fixture", database="sample", urlEnv="DB_URL")
+        stages = run.Stages(self.options, self.work, self.path)
+        later = stages.runners[1]
+        started = threading.Event()
+
+        def pull(image):
+            if image == "postgres:15":
+                self.assertTrue(started.wait(3), "remaining build waited on a pending pull")
+                raise RuntimeError("registry throttled")
+
+        def build():
+            started.set()
+            return {"exit": 0}
+
+        with patch.object(run.Runner, "prepare", side_effect=pull) as prepare, \
+             patch.object(later, "build", build), patch.object(later, "verify", return_value={"exit": 0}), \
+             patch.object(run.Runner, "container", return_value=contextlib.nullcontext()), \
+             patch.object(run.Runner, "postgres") as database, patch.object(run.Runner, "test_args") as tests:
+            result = stages.execute()
+        self.assertCountEqual([c.args[0] for c in prepare.call_args_list], ["postgres:15", "fixture:local"])
+        self.assertNotEqual(result["exit"], 0)
+        for phase in ("early", "remaining"):
+            self.assertEqual(result[phase]["build"]["exit"], 0)
+            self.assertTrue(all(r["exit"] != 0 for r in result[phase]["shards"]))
+        database.assert_not_called()
+        tests.assert_not_called()
+        self.assertFalse(self.path.exists())
 
     def test_missing_result(self):
         self.expected.add("not included")

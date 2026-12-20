@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 # Isolated execution (-I) excludes the script directory from sys.path.
@@ -100,6 +101,7 @@ class Runner:
         self.prefix = "runski-" + secrets.token_hex(8)
         self.active = set()
         self.cancelled = 0
+        self.cancel_event = threading.Event()
         self.history_path = history_path
         self.previous = history.load(history_path, plan["shards"]) if history_path else None
         self.samples = {}
@@ -114,6 +116,7 @@ class Runner:
 
     def cancel(self, signum, _frame):
         self.cancelled = 128 + signum
+        self.cancel_event.set()
         for proc in self.active.copy():
             self.stop(proc)
 
@@ -124,7 +127,7 @@ class Runner:
         except ProcessLookupError:
             pass
 
-    def command(self, label, args, env=None, password="", quiet=False, cwd=None):
+    def command(self, label, args, env=None, password="", quiet=False, cwd=None, on_line=None):
         if self.cancelled:
             return self.cancelled
         with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -138,6 +141,8 @@ class Runner:
                         line = raw.decode(errors="replace").rstrip("\r\n")
                         if password:
                             line = line.replace(password, "***")
+                        if on_line:
+                            on_line(line)
                         if label in self.samples:
                             self.samples[label].observe(line)
                         print(f"[{label}] {line}", flush=True)
@@ -147,9 +152,27 @@ class Runner:
                 self.active.discard(proc)
 
     def prepare(self, image):
-        if self.command("image", ["docker", "image", "inspect", image], quiet=True):
-            if self.command("image", ["docker", "pull", image]):
-                raise RuntimeError(f"Failed to pull {image}")
+        if not self.command("image", ["docker", "image", "inspect", image], quiet=True):
+            return
+
+        def observe(line):
+            nonlocal throttled
+            if re.search(r"\b(?:429 Too Many Requests\b|TOOMANYREQUESTS:)", line, re.IGNORECASE):
+                throttled = True
+
+        # The registry may rate-limit manifest requests. Give it a minute
+        # across retries while compilation continues, without changing refs.
+        for delay in (5, 15, 40, None):
+            throttled = False
+            if not self.command("image", ["docker", "pull", image], on_line=observe):
+                return
+            if self.cancelled or not throttled or delay is None:
+                break
+            wait = delay + secrets.randbelow(3)
+            print(f"[image] Registry rate limited {image}. Retrying pull in {wait}s.", flush=True)
+            if self.cancel_event.wait(wait):
+                break
+        raise RuntimeError(f"Failed to pull {image}")
 
     def prepare_inputs(self):
         """Populate a job-local seed from the same tracked files as the slices."""
@@ -341,7 +364,7 @@ tar --no-same-owner -xf /runski/sources.tar
             row["end_s"] = self.elapsed()
         return row
 
-    def execute(self, counts=None, after_build=None, source=None):
+    def execute(self, counts=None, after_build=None, source=None, images=None):
         if counts is None:
             counts = validate(self.plan)
         self.counts = counts
@@ -363,13 +386,14 @@ tar --no-same-owner -xf /runski/sources.tar
         with ThreadPoolExecutor(max_workers=len(counts) + len(requested) + 1 + int(prepare)) as pool:
             build = pool.submit(self.build)
             prepared = pool.submit(self.prepare_inputs) if prepare else None
-            images = {image: pool.submit(self.prepare, image) for image in requested}
+            if images is None:
+                images = {image: pool.submit(self.prepare, image) for image in requested}
             tasks = [pool.submit(self.shard, i, threads, build, images, prepared)
                      for i, threads in enumerate(counts, 1)]
             # Use the caller thread while every slice has its own worker.
             verify = self.verify(build) if "verify" in self.plan else None
             if after_build and not build.result()["exit"] and not self.cancelled:
-                after_build()
+                after_build(images)
             rows = [task.result() for task in tasks]
         status = self.cancelled or build.result()["exit"] or (prepared.result()["exit"] if prepared else 0)
         status = status or (verify["exit"] if verify else 0)
@@ -431,11 +455,13 @@ class Stages:
         early, later = self.runners
         remaining = None
 
-        def start_remaining():
+        def start_remaining(images):
             nonlocal remaining
             print("[remaining] Starting build while early tests run", flush=True)
             later.started = time.monotonic()
-            remaining = later.execute(self.counts[1], source=early.work / "sources.tar")
+            # Both stages use the same images. Share pending pulls and
+            # their retry budget, never the per-slice database containers.
+            remaining = later.execute(self.counts[1], source=early.work / "sources.tar", images=images)
 
         first = early.execute(self.counts[0], start_remaining)
         status = first["exit"] or (remaining["exit"] if remaining else 1)
