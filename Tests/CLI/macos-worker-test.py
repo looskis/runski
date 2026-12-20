@@ -26,7 +26,7 @@ data = sys.stdin.buffer.read()
 with (home / "events").open("a") as f:
     print(json.dumps([args, len(data)]), file=f)
 assert "sample-stdin" not in str(args) + str(os.environ)
-if data:
+if data == b"sample-stdin\n":
     print("RUNSKI_MACOS_CLEAN=1")
     print("sample-stdin", file=sys.stderr)
 if args[0] == "clone":
@@ -39,7 +39,13 @@ if args[0] == "stop":
 if args[0] == "delete" and mode != "leftover" and not (mode == "probe-leftover" and args[1].startswith("runski-ci.")):
     (home / "vms" / args[-1]).rmdir()
 if args[:2] == ["exec", "-i"]:
-    assert data == b"sample-stdin\n"
+    if args[2].startswith("runski-base-"):
+        assert data == b"trusted-bundle"
+        assert "seed.tgz" in str(args)
+    else:
+        assert data == b"sample-stdin\n"
+if mode == "extension-failure" and "--prebuilt" in str(args):
+    sys.exit(2)
 if args[0] == "exec" and mode == "bake-failure" and args[1].startswith("runski-base-") and "/bin/bash" in args:
     sys.exit(2)
 if args[0] == "exec" and mode == "probe-failure" and args[-1] == "prepared":
@@ -73,7 +79,7 @@ class MacWorker(unittest.TestCase):
         tart.write_text("#!" + sys.executable + "\n" + FAKE)
         tart.chmod(0o700)
 
-    def exercise(self, mode, profile="rust", *, bake=False, image=IMAGE):
+    def exercise(self, mode, profile="rust", *, bake=False, image=IMAGE, bundle=None):
         (self.storage / "mode").write_text(mode)
         log = self.storage / "events"
         log.write_text("")
@@ -84,6 +90,8 @@ class MacWorker(unittest.TestCase):
             script = script.replace("timeout=int(lifetime) * 60", "timeout=0.5")
         args = (["--prepare-image", "ci", image] if bake else
                 ["https://github.com/example/app", NAME, "pool-extra", "8", "16", profile, "10", image])
+        if bundle is not None:
+            args = ["--extend-rust-image", "ci", image, str(bundle)]
         done = subprocess.run(
             ["/bin/bash", "-c", script, "_", *args],
             input=b"sample-stdin\n", env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
@@ -157,6 +165,40 @@ class MacWorker(unittest.TestCase):
         self.assertEqual(json.loads(receipt.read_text()), {"pool": "ci", "source": IMAGE, "base": base})
         self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.marker.exists())
+
+    def test_rust_extension_only_uses_clean_base_and_verifies_another_clone(self):
+        bundle = self.home / "image.tgz"
+        bundle.write_bytes(b"trusted-bundle")
+        bundle.chmod(0o600)
+        done, events = self.exercise("ok", bundle=bundle)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(events)
+        self.assertEqual(self.exercise("ok", bake=True)[0].returncode, 0)
+        original, = self.root.glob("runski-base-*.json")
+        self.marker.write_bytes(original.read_bytes())
+        self.marker.chmod(0o600)
+        bundle.chmod(0o644)
+        done, events = self.exercise("ok", bundle=bundle)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(events)
+        bundle.chmod(0o600)
+        done, events = self.exercise("extension-failure", bundle=bundle)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(list(self.vms.iterdir()), [self.vms / original.stem])
+        self.assertEqual(list(self.root.glob("runski-base-*.json")), [original])
+        done, events = self.exercise("ok", bundle=bundle)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        commands = [cmd for cmd, size in events]
+        new, probe = [cmd[2] for cmd in commands if cmd[0] == "clone"]
+        self.assertEqual(commands[0], ["clone", original.stem, new])
+        self.assertIn(["clone", new, probe], commands)
+        self.assertEqual([cmd[2] for cmd, size in events if size], [new])
+        import hashlib
+        self.assertEqual([cmd[-1] for cmd in commands if "--prepare-image" in str(cmd)],
+                         [hashlib.sha256(b"trusted-bundle").hexdigest()])
+        self.assertEqual([cmd[1] for cmd in commands if "--prebuilt" in str(cmd)], [probe])
+        self.assertTrue((self.root / (new + ".json")).exists())
+        self.assertEqual(self.marker.read_bytes(), original.read_bytes())
 
     def test_prepared_requires_opt_in_matching_profile_and_source(self):
         done, _ = self.exercise("ok", bake=True)

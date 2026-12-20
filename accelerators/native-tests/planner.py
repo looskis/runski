@@ -24,6 +24,10 @@ def _duration(value):
     return type(value) in (int, float) and 0 <= value <= MAX_SECONDS
 
 
+def _shard_limit(value):
+    return type(value) is int and 1 <= value <= 256
+
+
 def history_from_path(path):
     """Treat absent, stale-format or corrupt timing files as cache misses."""
     if not path:
@@ -37,13 +41,14 @@ def history_from_path(path):
         if len(body) > MAX_HISTORY_BYTES:
             return {}
         record = json.loads(body.decode("utf8"), object_pairs_hook=_object)
-        if not isinstance(record, dict) or record.keys() - {"targets", "cases"}:
+        if not isinstance(record, dict) or record.keys() - {"targets", "cases", "shard_caps"}:
             return {}
-        for estimates in record.values():
+        for field, estimates in record.items():
             if not isinstance(estimates, dict) or len(estimates) > 100000:
                 return {}
-            for key, seconds in estimates.items():
-                if not key or len(key) > 1024 or not key.isprintable() or not _duration(seconds):
+            valid = _shard_limit if field == "shard_caps" else _duration
+            for key, value in estimates.items():
+                if not key or len(key) > 1024 or not key.isprintable() or not valid(value):
                     return {}
         return record
     except (OSError, ValueError, RecursionError):
@@ -56,7 +61,7 @@ def plan(target, selected, ignored, *, shards, history):
     Only the current libtest listing supplies case names. Timing keys may be
     missing or stale and never add or remove tests.
     """
-    if type(shards) is not int or not 1 <= shards <= 256:
+    if not _shard_limit(shards):
         raise ValueError("Expected 1 to 256 shards")
     selected, ignored = set(selected), set(ignored)
     if not selected.isdisjoint(ignored):
@@ -75,7 +80,11 @@ def plan(target, selected, ignored, *, shards, history):
     measured = sum(known.values())
     # Wall time is preferable to summed case duration for threaded suites.
     wall = seconds if _duration(seconds) and seconds else measured
-    count = min(shards, len(selected), math.ceil(wall / SHARD_SECONDS))
+    # A target-specific cap can only lower the global opt-in limit.
+    cap = history.get("shard_caps", {}).get(target, shards)
+    if not _shard_limit(cap):
+        return whole
+    count = min(shards, cap, len(selected), math.ceil(wall / SHARD_SECONDS))
     if count < 2:
         return whole
 

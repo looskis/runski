@@ -6,6 +6,7 @@ umask 077
 exec /usr/bin/python3 -I -B - "$@" 3<&0 <<'PY'
 import array
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -31,10 +32,11 @@ standby = len(sys.argv) == 10 and sys.argv[-1] == "--standby"
 if standby:
     sys.argv.pop()
     require(stat.S_ISFIFO(os.fstat(3).st_mode))
-baking = len(sys.argv) == 4 and sys.argv[1] == "--prepare-image"
+extend = len(sys.argv) == 5 and sys.argv[1] == "--extend-rust-image"
+baking = extend or (len(sys.argv) == 4 and sys.argv[1] == "--prepare-image")
 if baking:
     os.close(3)
-    pool, image = sys.argv[2:]
+    pool, image = sys.argv[2:4]
     name = pool + "." + secrets.token_hex(10)
     repo, extra, cpus, memory, profile, lifetime = "https://github.com/local/prepare", "", "6", "12", "rust", "30"
 else:
@@ -144,6 +146,62 @@ fetch "$runner_url" runner.tgz "$runner_sha"
 verify_tools
 """
 
+# Consume only a trusted operator-built bundle, never a job checkout or
+# the registration pipe. Refreshing an existing seed affects only this clone.
+install_rust = tools + r"""
+verify_tools
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mv "$bundle/seed.tgz" "$stage/bundle.tgz"
+printf '%s  %s\n' "$1" "$stage/bundle.tgz" | shasum -a 256 -c -
+tar -xzf "$stage/bundle.tgz" -C "$stage"
+area="$HOME/.local/share/runski"
+mkdir -p "$area/rust"
+if [[ -e "$area/rust/1.95.0" ]]; then mv "$area/rust/1.95.0" "$stage/previous"; fi
+if [[ -e "$area/rust/1.95.0-source" ]]; then mv "$area/rust/1.95.0-source" "$stage/old-source"; fi
+if [[ -e "$area/cargo-seed" ]]; then mv "$area/cargo-seed" "$stage/old-cargo"; fi
+mv "$stage/cargo" "$area/cargo-seed"
+mkdir -p "$area/cargo-seed/registry/cache"
+mv "$stage/driver" "$area/rust/1.95.0-source"
+python3 -IB "$area/rust/1.95.0-source/build.py" --version 1.95.0 --prepare-image
+# Flush the new files and directory entries before the hypervisor stops
+# this VM. The second boot below must find the exact same manifest.
+test -s "$area/rust/1.95.0/manifest.json"
+sync
+shasum -a 256 "$area/rust/1.95.0/manifest.json"
+sync
+"""
+verify_rust = tools + r"""
+verify_tools
+area="$HOME/.local/share/runski"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+shasum -a 256 "$area/rust/1.95.0/manifest.json"
+# Validate the stopped image's own files first, then exercise the normal
+# job-local copy path. A successful rebuild is not proof of a cache hit.
+python3 -IB - "$area/rust/1.95.0-source/build.py" <<'CHECK'
+import json, runpy, sys
+driver = runpy.run_path(sys.argv[1])
+version = "1.95.0"
+image = driver["image_dir"](version)
+rustc, host = driver["toolchain"](version, driver["environment"]())
+base = rustc.parent.parent / "lib/rustlib/rustc-src/rust/compiler/rustc_monomorphize"
+expected = json.loads((image / driver["MANIFEST"]).read_bytes())
+observed = json.loads(driver["manifest"](version, rustc, host, base, image))
+if observed != expected:
+    raise SystemExit("Driver image mismatch in " + ", ".join(
+        k for k in observed if observed[k] != expected.get(k)))
+CHECK
+python3 -IB "$area/rust/1.95.0-source/build.py" --version 1.95.0 --prebuilt --out "$out" |
+    tee "$out/reuse.log"
+grep -q 'Reused verified Runski Rust driver' "$out/reuse.log"
+expected=$(cat "$area/cargo-seed/.runski-seed")
+[[ $expected =~ ^[0-9]+$ ]] || exit 1
+count=$(find "$area/cargo-seed/registry/cache" -type f -name '*.crate' | wc -l)
+[[ $count -eq $expected ]] || exit 1
+echo "Verified $expected public crates"
+"""
+
 prepare = tools + r"""
 mkdir "$runner"
 cd "$runner"
@@ -235,22 +293,51 @@ def build_image():
         signal.signal(sig, interrupted)
     base = "runski-base-" + secrets.token_hex(12)
     require(not os.path.lexists(storage / "vms" / base))
+    source = image
+    if extend:
+        source = prepared_source()
+        require(source != image)
+        bundle = Path(sys.argv[4])
+        require(bundle.is_absolute() and bundle.resolve() == bundle)
+        st = bundle.stat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+                and not st.st_mode & 0o077 and st.st_size > 0)
     print("Preparing", base, flush=True)
-    control("clone", image, base, timeout=1800)
+    control("clone", source, base, timeout=1800)
     try:
         control("set", base, "--cpu", cpus, "--memory", str(int(memory) * 1024))
         process = start_vm(base)
         try:
-            subprocess.run([tart, "exec", base, "/bin/bash", "-c", bake],
-                           env=env, timeout=2400, check=True, stdin=subprocess.DEVNULL)
+            if extend:
+                # Bound stdin per guest-agent call. Passing the entire file
+                # in one RPC can exceed the transport's message limit.
+                control("exec", base, "/bin/bash", "-c", guest + '\n[[ ! -e "$HOME/.runski-image/seed.tgz" ]]')
+                with bundle.open("rb") as stream:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: stream.read(1048576), b""):
+                        digest.update(chunk)
+                        subprocess.run([tart, "exec", "-i", base, "/bin/bash", "-c",
+                                        'umask 077; cat >> "$HOME/.runski-image/seed.tgz"'],
+                                       input=chunk, timeout=45, check=True, **quiet)
+                subprocess.run([tart, "exec", base, "/bin/bash", "-c", install_rust,
+                                "_", digest.hexdigest()], env=env, timeout=900, check=True,
+                               stdin=subprocess.DEVNULL)
+            else:
+                subprocess.run([tart, "exec", base, "/bin/bash", "-c", bake],
+                               env=env, timeout=2400, check=True, stdin=subprocess.DEVNULL)
         finally:
             stop_vm(base, process, clean_shutdown=True)
         # Validate a second boot. This unregistered probe alone extracts
         # the runner. The base stays stopped and clean for future clones.
+        if extend:
+            print("Verifying a disposable clone", flush=True)
         control("clone", base, vm, timeout=1800)
         try:
             process = start_vm(vm)
             try:
+                if extend:
+                    subprocess.run([tart, "exec", vm, "/bin/bash", "-c", verify_rust],
+                                   env=env, timeout=180, check=True, stdin=subprocess.DEVNULL)
                 control("exec", vm, "/bin/bash", "-c", prepare, "_", "rust", "prepared", timeout=300)
             finally:
                 stop_vm(vm, process)
