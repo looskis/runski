@@ -25,6 +25,9 @@ inputs:
   serial:
     description: Respect all older live runs of the same caller workflow.
     default: 'false'
+  handoff-seconds:
+    description: Allow a serial predecessor to finish and its replacement to register (0–60 seconds).
+    default: '0'
   pass:
     description: Priority attempt number, from 1 to 6.
     default: '1'
@@ -52,6 +55,7 @@ runs:
         QUEUE_AFTER: ${{ inputs.after }}
         QUEUE_PRIORITY: ${{ inputs.priority }}
         QUEUE_SERIAL: ${{ inputs.serial }}
+        QUEUE_HANDOFF_SECONDS: ${{ inputs.handoff-seconds }}
         QUEUE_PASS: ${{ inputs.pass }}
         QUEUE_TICKET: ${{ inputs.ticket }}
         QUEUE_TOKEN: ${{ github.token }}

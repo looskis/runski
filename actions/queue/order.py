@@ -168,9 +168,17 @@ def position(env, now):
     return start, first[1] if first[1] != run else 0
 
 
-def running(env, run_id):
-    """Recheck only the selected predecessor. Admission must rescan before granting."""
+def predecessor(env, run_id, caller_start=None):
+    """Return (active, completion timestamp). Only a new selector can grant a slot."""
     repo, token = _context(env)
     row = _read(repo, token, f"runs/{_id(run_id)}")
     require(_id(row.get("id")) == run_id)
-    return bool(_eligible(row, repo) and not _abandoned(row, repo, token, int(time.time())))
+    active = bool(_eligible(row, repo) and not _abandoned(row, repo, token, int(time.time())))
+    # A rerun can replace a completed attempt between polls, keeping the
+    # same ID but now queued behind us. Let admission rescan the order.
+    if active and caller_start is not None:
+        active = (_started(row), run_id) < (caller_start, _number(env, "GITHUB_RUN_ID"))
+    finished = None
+    if caller_start is not None and row.get("status") == "completed" and row.get("updated_at") is not None:
+        finished = _at(row["updated_at"])
+    return active, finished

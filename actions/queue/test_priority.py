@@ -74,12 +74,78 @@ class Priority(unittest.TestCase):
         self.claims.assert_not_called()
         ticket = response["retry"]
         self.assertEqual(p.ticket(ticket)[3], 99)
-        with patch.object(p.order, "running", side_effect=[True, False]):
+        with patch.object(p.order, "predecessor", side_effect=[(True, None), (False, NOW+13)]):
             p.pause(dict(self.env, QUEUE_TICKET=ticket))
         self.assertEqual(self.clock.return_value, NOW+15)
         self.order.return_value = (NOW, 0)
         stale = dict(self.env, QUEUE_TICKET=ticket, QUEUE_PASS="2", QUEUE_FORECAST=report({"big":[0]}))
         self.assertIn("retry", p.allocate(stale))
+
+    def test_handoff_crosses_old_recheck_and_counts_polling_time(self):
+        self.env["QUEUE_HANDOFF_SECONDS"] = "26"
+        self.order.return_value = (NOW, 99)
+        ticket = self.allocate([0])["retry"]
+        self.assertEqual(p.ticket(ticket)[:2], [NOW+600-p.LAST_DISPATCH, NOW+600])
+        self.claims.assert_not_called()
+        self.sleep.assert_not_called()
+        # At 135s the earlier workflow is still running. Its completion
+        # appears on the next poll, 12 seconds into the handoff.
+        with patch.object(p.order, "predecessor",
+                          side_effect=[(True, None)]*10 + [(False, NOW+138)]):
+            self.assertEqual(p.pause(dict(self.env, QUEUE_TICKET=ticket)), {"ready": "true"})
+        self.assertEqual(self.clock.return_value, NOW+164)
+        self.sleep.assert_called_with(14)
+        self.order.return_value = (NOW, 0)
+        args = dict(QUEUE_PASS="2", QUEUE_TICKET=ticket)
+        self.assertIn("receipt", self.allocate([0], **args))
+        self.assertIn("retry", self.allocate([1], **args))
+        self.assertIn("retry", self.allocate([p.plan.UNKNOWN], **args))
+        stale = dict(self.env, QUEUE_FORECAST=report({"big": [0]}, NOW), **args)
+        with self.assertRaises(ValueError):
+            p.allocate(stale)
+        self.order.return_value = (NOW, 100)
+        self.assertEqual(p.ticket(self.allocate([0], **args)["retry"])[3], 100)
+
+    def test_handoff_skips_elapsed_time_and_cannot_exceed_ticket(self):
+        for finished, remaining, delay in ((NOW-30, 100, 0), (None, 100, 0),
+                                           (NOW+10, 100, 26), (NOW, 4, 4), (NOW, 0, 0)):
+            self.clock.return_value = NOW
+            ticket = json.dumps([NOW+remaining, NOW+remaining+29, NOW-1, 99])
+            with patch.object(p.order, "predecessor", return_value=(False, finished)):
+                p.pause(dict(self.env, QUEUE_TICKET=ticket, QUEUE_HANDOFF_SECONDS="26"))
+            self.assertEqual(self.clock.return_value, NOW+delay)
+
+    def test_handoff_keeps_the_original_short_deadline(self):
+        self.order.return_value = (NOW-30, 99)
+        self.env.update(QUEUE_LIMIT="90", QUEUE_HANDOFF_SECONDS="26")
+        ticket = self.allocate([0])["retry"]
+        self.assertEqual(p.ticket(ticket)[:2], [NOW+40, NOW+60])
+        with patch.object(p.order, "predecessor", return_value=(True, None)) as poll:
+            p.pause(dict(self.env, QUEUE_TICKET=ticket))
+        poll.assert_called_with(dict(self.env, QUEUE_TICKET=ticket), 99, NOW-30)
+        self.assertEqual(self.clock.return_value, NOW+40)
+        self.order.return_value = (NOW-30, 0)
+        self.advance(21)
+        self.assertEqual(self.allocate([0], QUEUE_PASS="2", QUEUE_TICKET=ticket), {})
+
+    def test_handoff_is_opt_in_and_only_for_a_live_predecessor(self):
+        self.order.return_value = (NOW, 99)
+        self.assertEqual(p.ticket(self.allocate([0])["retry"])[0], NOW+p.RECHECK)
+        self.assertEqual(self.allocate([0], QUEUE_LIMIT="0", QUEUE_HANDOFF_SECONDS="26"), {})
+        self.order.return_value = (NOW, 0)
+        self.assertIn("receipt", self.allocate([0], QUEUE_HANDOFF_SECONDS="26"))
+        self.assertEqual(self.allocate([10]), self.allocate([10], QUEUE_HANDOFF_SECONDS="26"))
+        self.sleep.assert_not_called()
+
+    def test_reject_invalid_handoff_before_access_or_sleep(self):
+        ticket = json.dumps([NOW+60, NOW+100, NOW, 99])
+        for raw in ("-1", "61", "1.5", " ", "false", "600"):
+            with self.assertRaises(ValueError):
+                self.allocate([0], QUEUE_HANDOFF_SECONDS=raw)
+            with self.assertRaises(ValueError):
+                p.pause(dict(self.env, QUEUE_HANDOFF_SECONDS=raw, QUEUE_TICKET=ticket))
+        self.order.assert_not_called()
+        self.sleep.assert_not_called()
 
     def test_expiry_is_absolute_and_zero_only_disables_wait(self):
         self.assertIn("receipt",self.allocate([0], QUEUE_LIMIT="0"))

@@ -4,6 +4,12 @@ inputs:
   ticket:
     description: Timing information produced by the previous admission attempt.
     required: true
+  handoff-seconds:
+    description: Time from predecessor completion to a new capacity check (0–60 seconds).
+    default: '0'
+  max-wait:
+    description: Original serial queue budget used to identify later reruns.
+    default: '600'
 outputs:
   ready:
     description: Whether to request a new capacity report.
@@ -15,5 +21,7 @@ runs:
       shell: bash
       env:
         QUEUE_TICKET: ${{ inputs.ticket }}
+        QUEUE_HANDOFF_SECONDS: ${{ inputs.handoff-seconds }}
+        QUEUE_LIMIT: ${{ inputs.max-wait }}
         QUEUE_TOKEN: ${{ github.token }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/../queue/priority.py" pause
