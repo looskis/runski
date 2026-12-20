@@ -13,6 +13,12 @@ inputs:
   threads:
     description: CPU threads for the selected crate.
     default: '16'
+  test-crates:
+    description: Space-separated additional test crate names in this package (exact rustc identifiers).
+    default: ''
+  test-threads:
+    description: Frontend threads for each additional test crate.
+    default: '4'
   jobs:
     description: Parallel Cargo jobs.
     default: '20'
@@ -57,6 +63,8 @@ runs:
         DRIVER_PACKAGE: ${{ inputs.package }}
         DRIVER_CRATE: ${{ inputs.crate }}
         DRIVER_THREADS: ${{ inputs.threads }}
+        DRIVER_TEST_CRATES: ${{ inputs.test-crates }}
+        DRIVER_TEST_THREADS: ${{ inputs.test-threads }}
         DRIVER_JOBS: ${{ inputs.jobs }}
         DRIVER_LLD: ${{ inputs.lld }}
         DRIVER_DEPS: ${{ inputs.optimize-test-deps }}

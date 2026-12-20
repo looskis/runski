@@ -42,6 +42,17 @@ class ArchiveTests(unittest.TestCase):
                                                   "--locked", "--no-deps"], stdin=subprocess.DEVNULL)
                 run.assert_called_once_with(prefix + flags, stdin=subprocess.DEVNULL, check=True)
 
+    def test_fast_archive_changes_compression_only(self):
+        with patch.object(subprocess, "check_output", return_value=workspace()), patch.object(subprocess, "run") as run:
+            for phase in ("early", "remaining"):
+                staged.archive(phase, ["first"], "test.tar.zst")
+                original = run.call_args.args[0]
+                staged.archive(phase, ["first"], "test.tar.zst", fast=True)
+                changed = run.call_args.args[0]
+                i = original.index("--zstd-level")
+                self.assertEqual(changed, original[:i] + ["--zstd-level=-3"] + original[i + 3:])
+                self.assertTrue(run.call_args.kwargs["check"])
+
     def test_remaining_unit_tests_when_every_integration_target_was_early(self):
         with patch.object(subprocess, "check_output", return_value=workspace()), \
              patch.object(subprocess, "run") as run:

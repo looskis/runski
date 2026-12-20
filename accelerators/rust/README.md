@@ -58,6 +58,16 @@ RUSTUP_TOOLCHAIN="$version" RUSTC_WRAPPER="$out/rustc-wrapper" \
   against the original traversal, then checks the merge plan against
   rustc's original loop. This slower mode is for validation.
 
+### Large integration test crates
+
+Set `test-crates` to space-separated rustc crate names in the selected
+package, for example `test-crates: 'api_suite storage_suite'`. These extra
+names use the same driver only on native debug invocations with `--test`.
+The main crate still uses `threads`. Set `test-threads` to the frontend limit
+for each extra test crate (default 4). Multiple crates can compile at once.
+Measure the longest build and the whole job as well as the individual crates.
+Leave `test-crates` empty to keep just the original crate selection.
+
 ## Optional driver in a disposable image
 
 To move compiler setup out of individual CI jobs, run the following once

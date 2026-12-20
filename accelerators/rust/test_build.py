@@ -78,6 +78,17 @@ class SetupTests(unittest.TestCase):
         for setting in ("DRIVER_PREBUILT", "DRIVER_REGISTRY_SEED"):
             self.setup_action(invalid=True, **{setting: "invalid"})
 
+    def test_additional_test_crates_are_explicit_and_validated(self):
+        self.setup_action()
+        self.assertNotIn("RUNSKI_RUST_TEST_", self.outputs.read_text())
+        self.setup_action(DRIVER_TEST_CRATES="big_test other", DRIVER_TEST_THREADS="6")
+        self.assertIn("RUNSKI_RUST_TEST_CRATES=big_test other", self.outputs.read_text().splitlines())
+        self.assertIn("RUNSKI_RUST_TEST_THREADS=6", self.outputs.read_text().splitlines())
+        for names in ("some-*", "test  test", "test\nOTHER=true", "tests/*.rs", "test,other"):
+            self.setup_action(invalid=True, DRIVER_TEST_CRATES=names)
+        for count in ("0", "129", "3 5", "x"):
+            self.setup_action(invalid=True, DRIVER_TEST_THREADS=count)
+
     def test_unavailable_registry_keeps_normal_cargo_resolution(self):
         self.assertIsNone(self.setup_action(DRIVER_REGISTRY_SEED="true"))
         (self.seed / "registry").mkdir(parents=True)
@@ -248,7 +259,7 @@ class RustTests(unittest.TestCase):
             path = cls.tmp / name
             path.write_text(
                 '#!/bin/sh\nif [ "$1" = "--print" ]; then echo "$RUNSKI_BUILT_SYSROOT"; '
-                'else printf "%s\\n" "$0" "$@"; fi\n'
+                'else printf "%s\\n" "$0" "$@"; echo "threads=${RUNSKI_RUST_THREADS:-}"; fi\n'
             )
             path.chmod(0o700)
 
@@ -269,6 +280,21 @@ class RustTests(unittest.TestCase):
                      self.invoke(extra=("-C", "incremental=cache"))):
             self.assertEqual(Path(args[0]).name, "rustc")
             self.assertIn(f"-Clinker={self.tmp / 'runski-cc'}", args)
+
+    def test_named_tests_use_their_own_thread_count_only_for_native_debug_tests(self):
+        env = dict(RUNSKI_RUST_TEST_CRATES="large other", RUNSKI_RUST_TEST_THREADS="4",
+                   RUNSKI_RUST_THREADS="16")
+        def selected(name="large", flags=("--test",), directory="debug/deps", **overrides):
+            args = self.invoke(directory, name, flags, **(env | overrides))
+            return Path(args[0]).name, args[-1]
+
+        self.assertEqual(selected(), ("rustc-driver", "threads=4"))
+        self.assertEqual(selected("other"), ("rustc-driver", "threads=4"))
+        self.assertEqual(selected("sample_lib"), ("rustc-driver", "threads=16"))
+        for args in (selected("larger"), selected(flags=()), selected(CARGO_PKG_NAME="another"),
+                     selected(directory="release/deps"), selected(flags=("--test", "--target=wasm32-unknown-unknown")),
+                     selected(flags=("--test", "-Cincremental=cache")), selected(flags=("--test", "--crate-type=proc-macro"))):
+            self.assertEqual(args[0], "rustc")
 
     def test_pass_through(self):
         for args in (
