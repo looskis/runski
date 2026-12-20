@@ -336,7 +336,7 @@ class Runner:
         work = []
         if not self.options.inventory_only:
             key = name.rsplit("/", 1)[-1].replace("-", "_")
-            count = self.options.shards if key in self.split else 1
+            count = self.options.shards if key in self.split or name in self.split else 1
             groups = plan(name, selected, ignored, shards=count, history=self.history)
             for expected, parts in ((selected, [x for x, _ in groups]), (ignored, [x for _, x in groups])):
                 require(parts and set().union(*parts) == expected and sum(map(len, parts)) == len(expected),
@@ -414,7 +414,7 @@ class Runner:
         command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run",
                    "--message-format", "json-render-diagnostics", *args.cargo]
         self.started = start
-        self.split = {s.replace("-", "_") for s in args.split}
+        self.split = {s if '/' in s else s.replace("-", "_") for s in args.split}
         hints = [hint.replace("-", "_") for hint in args.first]
 
         def priority(name):

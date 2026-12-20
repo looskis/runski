@@ -185,9 +185,20 @@ class Priority(unittest.TestCase):
             self.assertEqual(deadline, NOW + 600)
             self.assertLessEqual(wake, deadline - p.plan.STARTUP)
             p.pause({"QUEUE_TICKET": current})
-        self.assertEqual(self.clock.return_value, NOW + 600 - p.plan.STARTUP)
+        self.assertEqual(self.clock.return_value, NOW + 600 - p.LAST_DISPATCH)
         self.assertEqual(self.allocate([402], QUEUE_PASS=str(p.PASSES), QUEUE_TICKET=current), {})
         self.assertIn("candidate", self.allocate([0], QUEUE_PASS=str(p.PASSES), QUEUE_TICKET=current))
+
+    def test_recheck_accounts_for_dispatch_and_short_guest_turnover(self):
+        quick = self.allocate([5])
+        self.assertEqual(p.ticket(quick["retry"])[0], NOW + 25)
+        early = self.allocate([402])
+        self.advance(72)
+        again = self.allocate([330], QUEUE_PASS="2", QUEUE_TICKET=early["retry"])
+        self.assertEqual(p.ticket(again["retry"])[0], NOW + 135)
+        self.advance(75)
+        nxt = self.allocate([255], QUEUE_PASS="3", QUEUE_TICKET=again["retry"])
+        self.assertEqual(p.ticket(nxt["retry"])[0], NOW + 282)
 
     def test_reject_bad_ticket_invalid_limits_and_offline_forecast(self):
         for raw in ["-1","601","inf","0.1"]:

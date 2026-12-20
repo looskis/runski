@@ -17,6 +17,7 @@ CEILING = 600
 PASSES = 6
 POLL = 15
 RECHECK = 135
+LAST_DISPATCH = plan.STARTUP + plan.REPORT_MARGIN
 
 
 def spread(tasks, free, pair=None, idle_only=frozenset()):
@@ -49,7 +50,7 @@ def spread(tasks, free, pair=None, idle_only=frozenset()):
     return routes, dict(demand), delay
 
 
-def retry(older, eta, now, deadline, attempt, ts, expected=None):
+def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None):
     """The time limit is shared by every pass, including time already queued."""
     budget = max(0, deadline - now)
     if budget <= plan.STARTUP or attempt >= PASSES:
@@ -58,19 +59,23 @@ def retry(older, eta, now, deadline, attempt, ts, expected=None):
     # Don't sleep while holding the reservation lock. Last pause uses
     # the remaining budget, earlier retries reserve time for a fresh job.
     pauses_left = PASSES - attempt
-    remaining = budget - plan.STARTUP
+    remaining = budget - min(LAST_DISPATCH, max(plan.STARTUP, budget // 3))
     if older or eta == plan.UNKNOWN:
         seconds = RECHECK if older else 60
     else:
         seconds = min(RECHECK, max(45, eta - max(0, now - ts) + plan.REPORT_MARGIN))
-    # A pool's busy estimate can reflect an older, slower build. When
-    # it exceeds a full expected job, split the first 135s window in two.
-    # Keep the same pass count and distribute extra wait over later passes.
-    window = max(RECHECK, (remaining + pauses_left - 1) // pauses_left)
-    seconds = min(remaining, max(seconds, remaining - window * (pauses_left - 1)))
-    if (not older and eta != plan.UNKNOWN and attempt <= 2 and expected is not None
-            and eta - max(0, now - ts) > max(RECHECK, expected + plan.REPORT_MARGIN)):
-        seconds = min(seconds, 60 if attempt == 1 else RECHECK - 60)
+    if not older and eta != plan.UNKNOWN and expected is not None:
+        estimate = max(0, eta - max(0, now - ts))
+        if attempt == 1 and estimate + plan.REPORT_MARGIN < 45:
+            seconds = max(25, estimate + plan.REPORT_MARGIN)
+        if attempt <= 2 and estimate > max(RECHECK, expected + plan.REPORT_MARGIN):
+            # A full job estimate can outlive a short build. Include time
+            # already spent starting the pause and next hosted selector.
+            used = now - began if began is not None else 0
+            cap = 60 if attempt == 1 else max(45, min(75, RECHECK - used))
+            seconds = min(seconds, cap)
+    # Leave room in the last passes for a worker which stays busy.
+    seconds = min(remaining, max(seconds, remaining - 180 * (pauses_left - 1)))
     wake = now + seconds
     reason = f"earlier run {older}" if older else "worker replenishment"
     print(f"::notice::Waiting for {reason}, up to {seconds}s this pass. {budget}s left in total.")
@@ -149,7 +154,7 @@ def allocate(env):
     if eta:
         expected = max(duration for key, (pool, duration, _) in tasks.items()
                        if pool and key not in idle_only)
-        return retry(0, eta, now, deadline, attempt, ts, expected)
+        return retry(0, eta, now, deadline, attempt, ts, expected, began)
     return admit.propose(env, counts, routes, now)
 
 

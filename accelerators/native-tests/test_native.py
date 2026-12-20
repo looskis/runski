@@ -259,6 +259,9 @@ class Integration(unittest.TestCase):
         args = ["--", "--features", "tiny/extra"]
         base = self.launch("serial", *args)
         args = ["--overlap", "--history", "times.json", "--split", "check", "--shards", "3", *args]
+        miss = self.launch("other", *["other/test/check" if x == "check" else x for x in args])
+        self.assertEqual(len(next(row["shards"] for row in miss["targets"] if row["id"] == target)), 1)
+        args[args.index("check")] = target
         result = self.launch("parallel", *args)
         self.assertEqual(result["inventory"], base["inventory"])
         jobs = next(row["shards"] for row in result["targets"] if row["id"] == target)

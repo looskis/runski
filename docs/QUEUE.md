@@ -157,7 +157,10 @@ with:
   is under the selector's control.
 - **Early recheck.** If a known busy estimate exceeds both 135 seconds
   and the longest required job's Studio duration plus 17 seconds, the
-  first two waits are capped at 60 and 75 seconds respectively. This
+  first two waits are capped at 60 and 75 seconds respectively. The
+  second also accounts for time spent starting the hosted jobs. A known
+  short wait can trigger a first recheck after just 25 seconds. The
+  selector leaves time for dispatch before the final deadline. This
   helps when a pool's forecast overestimates a shorter build. It can
   spend one retry earlier and leave a longer wait later in a busy queue.
   Every admission still requires a fresh signed report and reservation.
