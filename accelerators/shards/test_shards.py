@@ -1,5 +1,6 @@
 """Run with python3 -I -B accelerators/shards/test_shards.py from the checkout."""
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
 import io
@@ -38,6 +39,91 @@ class ShardTests(unittest.TestCase):
         self.work = Path(tmp.name)
         self.plan = plan()
         self.runner = shards.Runner(self.plan, self.work)
+
+    def fake_docker(self):
+        docker = self.work / "docker"
+        docker.write_text("""#!/bin/sh
+set -eu
+echo "$*" >> "$CASE_DIR/calls"
+if [ "$1" = image ]; then exit "$INSPECT"; fi
+test "$1" = pull
+number=$(wc -l < "$CASE_DIR/calls")
+if [ "$number" -le "$FAIL_UNTIL" ]; then
+    if [ "$number" -gt 2 ]; then FAILURE=${LATER_FAILURE:-$FAILURE}; fi
+    echo "$FAILURE" >&2
+    exit 1
+fi
+""")
+        docker.chmod(0o700)
+        return patch.dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"],
+                          CASE_DIR=str(self.work), INSPECT="1", FAIL_UNTIL="2", LATER_FAILURE="",
+                          FAILURE="Error response from daemon: unexpected status from HEAD "
+                                  "request to https://registry.example/v2/db/manifests/test: 429 Too Many Requests")
+
+    def test_rate_limit_retries_the_same_pull_and_stops_on_success(self):
+        image = "registry.example/db:15@sha256:" + "a" * 64
+        with self.fake_docker(), patch.object(self.runner.cancel_event, "wait", return_value=False) as wait:
+            self.runner.prepare(image)
+        wait.assert_called_once()
+        self.assertEqual((self.work / "calls").read_text().splitlines(),
+                         [f"image inspect {image}", f"pull {image}", f"pull {image}"])
+
+    def test_cached_image_and_permanent_failures_never_retry(self):
+        with self.fake_docker(), patch.object(self.runner.cancel_event, "wait") as wait:
+            with patch.dict(os.environ, INSPECT="0"):
+                self.runner.prepare("cached")
+            for failure in ("403 Forbidden", "manifest unknown", "digest mismatch", "layer 429: error"):
+                with self.subTest(failure=failure), patch.dict(os.environ, FAILURE=failure, FAIL_UNTIL="99"), \
+                     self.assertRaisesRegex(RuntimeError, "Failed to pull"):
+                    self.runner.prepare("missing")
+        wait.assert_not_called()
+        self.assertEqual((self.work / "calls").read_text().splitlines(),
+                         ["image inspect cached"] + ["image inspect missing", "pull missing"] * 4)
+
+    def test_rate_limit_then_denial_stops_immediately(self):
+        with self.fake_docker(), patch.dict(os.environ, LATER_FAILURE="403 Forbidden", FAIL_UNTIL="99"), \
+             patch.object(self.runner.cancel_event, "wait", return_value=False) as wait, \
+             self.assertRaisesRegex(RuntimeError, "Failed to pull"):
+            self.runner.prepare("fixture")
+        wait.assert_called_once()
+        self.assertEqual((self.work / "calls").read_text().splitlines(),
+                         ["image inspect fixture", "pull fixture", "pull fixture"])
+
+    def test_repeated_rate_limit_fails_all_waiters_after_one_retry_budget(self):
+        self.plan["testImage"] = self.plan["postgres"]["image"]
+        with self.fake_docker(), patch.dict(os.environ, FAILURE="toomanyrequests: slow down", FAIL_UNTIL="99"), \
+             patch.object(self.runner.cancel_event, "wait", return_value=False) as wait, \
+             patch.object(shards.secrets, "randbelow", return_value=0), \
+             patch.object(self.runner, "container", return_value=contextlib.nullcontext()), \
+             patch.object(self.runner, "postgres") as postgres, patch.object(self.runner, "test_args") as tests:
+            report = self.runner.execute()
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 15, 40])
+        self.assertEqual((self.work / "calls").read_text().splitlines(),
+                         ["image inspect postgres:15"] + ["pull postgres:15"] * 4)
+        self.assertNotEqual(report["exit"], 0)
+        self.assertTrue(all(row["exit"] != 0 for row in report["shards"]))
+        postgres.assert_not_called()
+        tests.assert_not_called()
+
+    def test_cancel_interrupts_backoff_before_a_second_pull(self):
+        waiting = threading.Event()
+        original = self.runner.cancel_event.wait
+
+        def pause(seconds):
+            waiting.set()
+            return original(seconds)
+
+        with self.fake_docker(), patch.object(self.runner.cancel_event, "wait", pause), \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            attempt = pool.submit(self.runner.prepare, "fixture")
+            self.assertTrue(waiting.wait(3))
+            self.runner.cancel(signal.SIGTERM, None)
+            with self.assertRaises(RuntimeError):
+                attempt.result(timeout=1)
+        self.assertEqual((self.work / "calls").read_text().splitlines(),
+                         ["image inspect fixture", "pull fixture"])
+        self.assertEqual(self.runner.cancelled, 143)
+        self.assertFalse(self.runner.active)
 
     def test_budget_and_tie_breaks(self):
         self.assertEqual(shards.validate(self.plan), [4, 3, 2])

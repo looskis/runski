@@ -27,6 +27,15 @@ Replace `REVIEWED_COMMIT_SHA` with the chosen Runski revision. Set `working-dire
 python3 -I -B /path/to/accelerators/shards/run.py --plan plan.json --output "$RUNNER_TEMP/shard-results"
 ```
 
+## Image pulls
+
+All slices in both stages share one pull per missing image. If Docker reports
+HTTP 429 or TOOMANYREQUESTS, Runski retries the same reference up to three
+times after 5, 15 and 40 seconds, with 0–2 seconds of jitter per wait. The
+build continues during backoff. Cancellation interrupts the wait. Other pull
+errors and exhausted retries fail the affected slices. Builds, database startup
+and tests are never retried by this policy.
+
 ## Plan
 
 - `build` must populate the existing `$RUNSKI_BUNDLE` directory. Place any helper executables there and preserve their executable bits. Complete all bundle writes before returning.
