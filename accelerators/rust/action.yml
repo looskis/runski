@@ -29,7 +29,7 @@ inputs:
     description: Use public crate archives from the disposable image with normal online fallback.
     default: 'false'
   cache:
-    description: Dependency cache mode (off, read-only, or read-write).
+    description: Dependency cache mode (off, local, read-only, or read-write).
     default: 'off'
   cache-scope:
     description: Separate immutable dependency cache namespace.
@@ -39,8 +39,8 @@ outputs:
     description: Exact dependency key, empty when disabled.
     value: ${{ steps.setup.outputs.cache-key }}
   cache-hit:
-    description: True only when a matching dependency archive was restored.
-    value: ${{ steps.restore.outputs.cache-hit == 'true' }}
+    description: True when matching local or remote dependencies were restored.
+    value: ${{ steps.setup.outputs.local-hit == 'true' || steps.restore.outputs.cache-hit == 'true' }}
 runs:
   using: composite
   steps:

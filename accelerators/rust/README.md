@@ -117,6 +117,19 @@ into that home before cache restore. Cargo configuration and credentials
 are never taken from the seed. Benchmark this separately from a warm
 target cache, since copying an unpacked source tree can add overhead.
 
+## Local dependency cache
+
+For a dedicated disposable Linux ARM64 pool, set `cache: local` and
+optionally `cache-scope` (default `tests`). Use a clean checkout and the
+[operator preparation procedure](../../docs/LINUX.md#optional-local-test-dependencies).
+The local mode uses the same private-repository eligibility rules as the
+remote cache. It checks the repository and the exact dependency key,
+then moves a private copy of the prepared debug artifacts into the
+checkout. A missing or outdated key leaves compilation to Cargo. A
+malformed matching directory fails the step. The setup reports a hit
+through `cache-hit` and leaves the remote `cache-key` empty. Omit the
+remote save step. The other modes never consume a local target.
+
 ## Persistent dependency cache
 
 This is opt-in for test jobs in private repositories. Use an isolated

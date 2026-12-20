@@ -14,7 +14,7 @@ case "$(uname -sm)" in 'Darwin arm64'|'Linux aarch64') ;; *) echo 'Requires nati
 
 case "${DRIVER_CACHE:-off}" in
   off) out=$(mktemp -d "$RUNNER_TEMP/runski-rust.XXXXXXXX") ;;
-  read-only|read-write)
+  local|read-only|read-write)
     # Cache fingerprints and build scripts can include both absolute paths.
     out="$RUNNER_TEMP/runski-rust-$DRIVER_VERSION"
     mkdir -m 700 "$out" "$out/cargo"
@@ -29,7 +29,9 @@ if [[ "$DRIVER_DEPS" == true ]]; then
   mkdir -p "$out/cargo"
   cp "$GITHUB_ACTION_PATH/test-deps.toml" "$out/cargo/config.toml"
 fi
-if [[ ${DRIVER_CACHE:-off} != off ]]; then
+if [[ ${DRIVER_CACHE:-off} == local ]]; then
+  python3 -I -B "$GITHUB_ACTION_PATH/cache.py" local "$out/cargo"
+elif [[ ${DRIVER_CACHE:-off} != off ]]; then
   key=$(python3 -I -B "$GITHUB_ACTION_PATH/cache.py" key "$out/cargo")
   echo "cache-key=$key" >> "$GITHUB_OUTPUT"
   echo "cargo-home=$out/cargo" >> "$GITHUB_OUTPUT"

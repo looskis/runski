@@ -86,6 +86,49 @@ class CargoCache(unittest.TestCase):
         self.assertIn("changed ... ok", log)
         self.assertNotIn("initial ... ok", log)
 
+    def test_local_bundle_is_repo_bound_and_rebuilds_project_code(self):
+        env = dict(self.env, GITHUB_REPOSITORY="example/project", GITHUB_OUTPUT=str(self.dir / "out"),
+                   DRIVER_CACHE="local", DRIVER_CACHE_SCOPE="tests")
+        seed = self.dir / "prepared"
+        identifier = cache.local_id(self.src, self.home, env)
+        self.cargo("test", "--workspace", "--frozen", "--no-run")
+        cache.prune(self.src, self.env)
+        store = seed / "targets" / identifier
+        store.parent.mkdir(parents=True)
+        store.mkdir()
+        (self.src / "target/debug").rename(store / "debug")
+        shutil.rmtree(self.src / "target")
+        (self.src / "tests/old.rs").unlink()
+        (self.src / "tests/current.rs").write_text("#[test] fn current() { assert_eq!(fixture::check(), 45) }")
+        (self.src / "src/lib.rs").write_text("pub fn check() -> u64 { unit_dep::value() + 3 }")
+        for change in [dict(GITHUB_REPOSITORY="elsewhere/project"), dict(DRIVER_THREADS="8"),
+                       dict(CARGO_PROFILE_TEST_DEBUG="1"), dict(DRIVER_CACHE_SCOPE="other")]:
+            cache.restore_local(self.src, self.home, dict(env, **change), seed)
+            self.assertFalse((self.src / "target").exists())
+        cache.restore_local(self.src, self.home, env, seed)
+        self.assertFalse(store.exists())
+        output = (self.dir / "out").read_text()
+        self.assertEqual(output.count("local-hit=false"), 4)
+        self.assertIn("local-hit=true", output)
+        self.assertNotIn("cache-key=", output)
+        log = self.cargo("test", "--workspace", "--frozen", "-v")
+        self.assertIn("Fresh unit-dep", log)
+        self.assertIn("current ... ok", log)
+        self.assertNotIn("initial ... ok", log)
+        with self.assertRaises(ValueError):
+            cache.restore_local(self.src, self.home, env, seed)
+
+    def test_reject_linked_local_target(self):
+        env = dict(self.env, GITHUB_REPOSITORY="example/project", GITHUB_OUTPUT=str(self.dir / "out"),
+                   DRIVER_CACHE="local", DRIVER_CACHE_SCOPE="tests")
+        seed = self.dir / "prepared"
+        store = seed / "targets" / cache.local_id(self.src, self.home, env)
+        store.mkdir(parents=True)
+        (store / "debug").symlink_to(self.home, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Invalid prepared"):
+            cache.restore_local(self.src, self.home, env, seed)
+        self.assertFalse((self.src / "target").exists())
+
     def test_no_existing_or_external_targets(self):
         for scope in ("", "../unsafe", "a\nb", "z" * 65):
             with self.assertRaises(ValueError):
