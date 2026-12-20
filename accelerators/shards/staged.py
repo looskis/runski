@@ -45,7 +45,7 @@ def _integration_tests():
     return names
 
 
-def archive(phase, targets, archive_path):
+def archive(phase, targets, archive_path, *, fast=False):
     """Select early tests by Cargo target name, leaving all unit tests for remaining."""
     if phase not in ("early", "remaining"):
         raise ValueError("Expected early or remaining")
@@ -60,8 +60,10 @@ def archive(phase, targets, archive_path):
     available = _integration_tests()
     if not early <= available:
         raise ValueError("Unknown integration tests: " + ", ".join(sorted(early - available)))
-    args = ["cargo", "nextest", "archive", "--locked", "--workspace", "--zstd-level", "1",
-            "--zstd-long", "--archive-file", path]
+    # A job-local archive is never uploaded. Prefer packing speed when
+    # requested and keep the compact default for transported archives.
+    compression = ["--zstd-level=-3"] if fast else ["--zstd-level", "1", "--zstd-long"]
+    args = ["cargo", "nextest", "archive", "--locked", "--workspace", *compression, "--archive-file", path]
     if phase == "remaining":
         args += ["--lib", "--bins"]
     for name in sorted(early if phase == "early" else available - early):
@@ -102,11 +104,12 @@ def inventory(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fast-archive", action="store_true", help="Use fast zstd for job-local archives")
     parser.add_argument("phase", choices=("early", "remaining"))
     parser.add_argument("archive", type=Path)
     parser.add_argument("targets", nargs="+")
     args = parser.parse_args()
     try:
-        archive(args.phase, args.targets, args.archive)
+        archive(args.phase, args.targets, args.archive, fast=args.fast_archive)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"staged: {error}\n")

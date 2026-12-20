@@ -84,6 +84,21 @@ class Bundle(unittest.TestCase):
                          {"dl": "https://static.crates.io/crates", "api": "https://crates.io"})
         self.assertNotIn(b"never include", b"".join(files.values()))
 
+    def test_opt_in_target_has_its_own_namespace_and_no_other_files(self):
+        target = self.home / "target"
+        self.write("target/debug/deps/libtest.rlib", b"dependency")
+        self.write("target/release/service", b"excluded")
+        key = "a" * 64
+        args = ["--pruned-target", str(target), "--local-id", key]
+        _, files = self.launch(*args)
+        self.assertEqual(files["cargo/targets/" + key + "/debug/deps/libtest.rlib"], b"dependency")
+        self.assertNotIn(b"excluded", files.values())
+        self.launch("--pruned-target", str(target), ok=False)
+        self.launch("--local-id", key, ok=False)
+        self.launch(*args[:-1], "../../other", ok=False)
+        (target / "debug/link").symlink_to(target / "release/service")
+        self.launch(*args, ok=False)
+
     def test_short_sparse_names_and_missing_pairs(self):
         self.lock.write_text("".join(package(n) for n in ("a", "ab", "abc", "miss", "none")))
         for name, path in [("a", "1/a"), ("ab", "2/ab"), ("abc", "3/a/abc")]:

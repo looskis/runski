@@ -97,7 +97,7 @@ python3 -IB tools/rust-bundle.py --out "$HOME/rust-bundle.tgz" \
 shasum -a 256 "$HOME/rust-bundle.tgz"
 ```
 
-The archive includes six reviewed driver inputs, checksummed public
+The registry-only archive includes six reviewed driver inputs, checksummed public
 crate archives and available crates.io index metadata. It contains no
 application checkout, extracted host package tree or host Cargo config.
 Missing crates can still be downloaded normally. Never install a PR
@@ -140,6 +140,65 @@ driver and toolchain identity. An absent selector keeps normal provisioning.
 A selected but unreadable, mismatched or malformed bundle fails closed
 before registration. To roll back, remove only the pool's `.rust-bundle`
 selector. Keep its toolchain pin to continue prewarming the compiler.
+
+### Optional local test dependencies
+
+On Linux, a dedicated pool can place precompiled test dependencies in each
+fresh VM. Set `cache: local` in the [Rust action](../accelerators/rust/README.md).
+A matching guest moves its own prepared target into a clean checkout before
+Cargo runs. A miss builds normally without downloading a remote target cache.
+This adds transfer, disk and provisioning costs to *every* VM in that pool.
+Measure replacement time too. Keep the registry-only bundle for rollback.
+
+Every job in the pool can read the bundle. Dedicate the pool to one
+repository and trust boundary. Treat the bundle as executable toolchain input. Only a trusted operator
+should build it, in an isolated Linux ARM64 VM that has never accepted jobs.
+Use the pool's exact OS packages, user, Rust tools and runner paths. Do not
+provide any credentials or host mounts. Use a reviewed workspace with a
+locked public dependency graph and no external path dependencies. Prefer
+a skeleton with the same manifests, lock, toolchain, feature flags and
+target names, replacing workspace code with inert source files. Do not
+include application build scripts, secrets or customer data.
+
+For example, in the unregistered builder install a registry-only seed first.
+Set `RUNSKI` to a reviewed Runski checkout. Use an empty job temp directory
+and a clean workspace at the same absolute paths as the future job. Match
+the action inputs, profile environment and repository below to the caller.
+The shell example assumes Bash, GNU tools and a fresh guest with the Rust
+driver already prepared.
+
+```bash
+set -euo pipefail
+umask 077
+export GITHUB_REPOSITORY=example/project GITHUB_WORKSPACE=/opt/actions-runner/_work/project/project
+export RUNNER_TEMP=/opt/actions-runner/_work/_temp
+export GITHUB_ACTION_PATH="$RUNSKI/accelerators/rust"
+export GITHUB_OUTPUT=$(mktemp) GITHUB_ENV=$(mktemp)
+export DRIVER_CACHE=local DRIVER_CACHE_SCOPE=tests DRIVER_VERSION=1.100.0
+export DRIVER_PACKAGE=example DRIVER_CRATE='' DRIVER_THREADS=16 DRIVER_JOBS=20
+export DRIVER_TEST_CRATES='' DRIVER_TEST_THREADS=4
+export DRIVER_LLD=true DRIVER_DEPS=true DRIVER_PREBUILT=true DRIVER_REGISTRY_SEED=true
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cd "$GITHUB_WORKSPACE"
+bash "$GITHUB_ACTION_PATH/setup.sh"
+grep -qx local-hit=false "$GITHUB_OUTPUT"
+id=$(sed -n 's/^local-id=//p' "$GITHUB_OUTPUT")
+while IFS= read -r setting; do export "$setting"; done < "$GITHUB_ENV"
+cargo test --workspace --frozen --no-run
+python3 -IB "$GITHUB_ACTION_PATH/cache.py" prune
+# Verify that target/debug holds only dependencies before packaging.
+python3 -IB "$RUNSKI/tools/rust-bundle.py" --out "$HOME/dependencies.tgz" \
+  --lock "$PWD/Cargo.lock" --cargo-home "$HOME/.local/share/runski/cargo-seed" \
+  --local-id "$id" --pruned-target "$PWD/target"
+sha256sum "$HOME/dependencies.tgz"
+```
+
+The packer adds regular files below the explicitly supplied `target/debug`
+and rejects links. It cannot determine which outputs belong to the project.
+Review the pruned tree and the final archive. Pin it with the private selector
+and digest procedure above. Never install an archive received from a workflow.
+Refresh on input changes, and remove the selector or restore the previous
+digest if the extra preparation cost outweighs the compile time saved.
 
 ## Browser and Redis jobs
 

@@ -59,6 +59,12 @@ For example, use these fields in a plan to populate an npm cache while compiling
 
 Preparation runs as the job user with a private `HOME` and `TMPDIR`. It inherits only `PATH` from the workflow environment. Use trusted commands and keep credentials out of the output. Each test container receives `RUNSKI_PREPARED=/runski/prepared` with the directory mounted read-only. The build and verification commands have no `RUNSKI_PREPARED` variable. Prepared files last only for the current job.
 
+`staged.py --fast-archive` uses zstd level -3 without long-distance
+matching for disposable archives shared only inside the job. Use this
+when storage is plentiful and packing time matters. Both phases keep
+the same selectors and independent inventory check. The default keeps
+level 1 with long-distance matching.
+
 ## Adaptive nextest schedules
 
 The default preserves fixed worker weights. To measure or tune a suite, use the standard

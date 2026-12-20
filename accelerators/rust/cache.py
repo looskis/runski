@@ -81,13 +81,45 @@ def prune(root, environment):
     subprocess.run(["du", "-sh", str(target / "debug")], check=False)
 
 
+def local_id(root, cargo, env):
+    # Bind an operator-built dependency tree to its repository as well as
+    # Cargo inputs, paths, toolchain, driver, profile and OS package set.
+    key = cache_key(env["DRIVER_CACHE_SCOPE"], root, cargo, env)
+    repo = env["GITHUB_REPOSITORY"]
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "Invalid repository")
+    return sha256((repo.lower() + "/" + key).encode()).hexdigest()
+
+
+def restore_local(root, cargo, env, seed):
+    identifier = local_id(root, cargo, env)
+    source = seed / "targets" / identifier
+    destination = root / "target"
+    hit = False
+    if os.path.lexists(source):
+        # The operator pins the complete bundle before registration. This
+        # directory is disposable and must live on the checkout filesystem.
+        for entry in (seed, source.parent, source, source / "debug"):
+            require(entry.is_dir() and entry.resolve() == entry and entry.stat().st_uid == os.getuid()
+                    and not entry.stat().st_mode & 0o022, "Invalid prepared dependency directory")
+        require({x.name for x in source.iterdir()} == {"debug"}, "Unexpected target contents")
+        require(not os.path.lexists(destination), "Expected an empty checkout")
+        source.rename(destination)
+        hit = True
+    print("Restored local Rust dependencies" if hit else "Local dependency miss. Building normally.")
+    with open(env["GITHUB_OUTPUT"], "a") as out:
+        print(f"local-id={identifier}", file=out)
+        print("local-hit=" + str(hit).lower(), file=out)
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["prune"]:
             prune(Path.cwd(), os.environ)
+        elif len(sys.argv) == 3 and sys.argv[1] == "local":
+            restore_local(Path.cwd(), Path(sys.argv[2]), os.environ, Path.home() / ".local/share/runski/cargo-seed")
         elif len(sys.argv) == 3 and sys.argv[1] == "key":
             print(cache_key(os.environ["DRIVER_CACHE_SCOPE"], Path.cwd(), Path(sys.argv[2]), os.environ))
         else:
-            sys.exit("Expected key <cargo-home> or prune")
+            sys.exit("Expected key <cargo-home>, local <cargo-home> or prune")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         sys.exit(f"Dependency cache failed: {error}")

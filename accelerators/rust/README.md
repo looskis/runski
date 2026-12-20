@@ -58,6 +58,16 @@ RUSTUP_TOOLCHAIN="$version" RUSTC_WRAPPER="$out/rustc-wrapper" \
   against the original traversal, then checks the merge plan against
   rustc's original loop. This slower mode is for validation.
 
+### Large integration test crates
+
+Set `test-crates` to space-separated rustc crate names in the selected
+package, for example `test-crates: 'api_suite storage_suite'`. These extra
+names use the same driver only on native debug invocations with `--test`.
+The main crate still uses `threads`. Set `test-threads` to the frontend limit
+for each extra test crate (default 4). Multiple crates can compile at once.
+Measure the longest build and the whole job as well as the individual crates.
+Leave `test-crates` empty to keep just the original crate selection.
+
 ## Optional driver in a disposable image
 
 To move compiler setup out of individual CI jobs, run the following once
@@ -116,6 +126,19 @@ job-local Cargo home. The setup step copies only the prepared registry
 into that home before cache restore. Cargo configuration and credentials
 are never taken from the seed. Benchmark this separately from a warm
 target cache, since copying an unpacked source tree can add overhead.
+
+## Local dependency cache
+
+For a dedicated disposable Linux ARM64 pool, set `cache: local` and
+optionally `cache-scope` (default `tests`). Use a clean checkout and the
+[operator preparation procedure](../../docs/LINUX.md#optional-local-test-dependencies).
+The local mode uses the same private-repository eligibility rules as the
+remote cache. It checks the repository and the exact dependency key,
+then moves a private copy of the prepared debug artifacts into the
+checkout. A missing or outdated key leaves compilation to Cargo. A
+malformed matching directory fails the step. The setup reports a hit
+through `cache-hit` and leaves the remote `cache-key` empty. Omit the
+remote save step. The other modes never consume a local target.
 
 ## Persistent dependency cache
 

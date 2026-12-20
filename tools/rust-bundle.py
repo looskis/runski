@@ -109,16 +109,49 @@ def populate(archive, packages, cargo_home):
     return count, len(included)
 
 
-def bundle(out, locks, cargo_home):
+def add_target(archive, identifier, target):
+    """Include only regular files in an operator-prepared, pruned debug tree."""
+    if not re.fullmatch(r"[a-f0-9]{64}", identifier):
+        raise ValueError("Expected the exact local dependency ID")
+    check_path(target)
+    debug = target / "debug"
+    check_path(debug)
+    if not debug.is_dir():
+        raise ValueError("Expected a pruned target/debug directory")
+    count = 0
+    for path in sorted(debug.rglob("*")):
+        check_path(path)
+        if path.is_dir():
+            continue
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("Unexpected dependency artifact")
+        name = f"cargo/targets/{identifier}/{path.relative_to(target).as_posix()}"
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            entry = tarfile.TarInfo(name)
+            entry.size = meta.st_size
+            entry.mtime = int(meta.st_mtime)
+            entry.mode = 0o700 if meta.st_mode & 0o100 else 0o600
+            archive.addfile(entry, stream)
+        count += 1
+    if not count:
+        raise ValueError("Empty dependency directory")
+
+
+def bundle(out, locks, cargo_home, *, local_id=None, pruned_target=None):
     check_path(out)
     check_path(cargo_home)
     if out.exists():
         raise FileExistsError(f"Output already exists: {out}")
+    if (local_id is None) != (pruned_target is None):
+        raise ValueError("--pruned-target and --local-id must be used together")
     packages = locked(locks)
     with tempfile.NamedTemporaryFile(dir=out.parent) as stream:
         with gzip.GzipFile(filename="", mode="wb", fileobj=stream, compresslevel=1, mtime=0) as zipped:
             with tarfile.open(fileobj=zipped, mode="w|") as archive:
                 count, indexes = populate(archive, packages, cargo_home)
+                if pruned_target is not None:
+                    add_target(archive, local_id, pruned_target)
         stream.flush()
         os.link(stream.name, out)
     print(f"locked={len(packages)} archived={count} indexes={indexes} missing={len(packages) - count}")
@@ -129,8 +162,10 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--lock", type=Path, required=True, action="append")
     parser.add_argument("--cargo-home", type=Path, default=Path.home() / ".cargo")
+    parser.add_argument("--local-id", help="Repository-specific key from a trusted local-mode setup")
+    parser.add_argument("--pruned-target", type=Path, help="Trusted dependency-only target after cache.py prune")
     args = parser.parse_args()
     try:
-        bundle(args.out, args.lock, args.cargo_home)
+        bundle(args.out, args.lock, args.cargo_home, local_id=args.local_id, pruned_target=args.pruned_target)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

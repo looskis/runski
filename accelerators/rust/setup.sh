@@ -4,7 +4,12 @@ umask 077
 case "$DRIVER_VERSION" in 1.95.0|1.100.0) ;; *) exit 2 ;; esac
 [[ "$DRIVER_PACKAGE" =~ ^[a-zA-Z0-9_-]+$ ]] || exit 2
 [[ "$DRIVER_CRATE" =~ ^[a-zA-Z0-9_]*$ ]] || exit 2
-for n in "$DRIVER_JOBS" "$DRIVER_THREADS"; do
+test_crates=${DRIVER_TEST_CRATES-}
+test_threads=${DRIVER_TEST_THREADS-4}
+if [[ -n $test_crates ]]; then
+  [[ $test_crates =~ ^[a-zA-Z0-9_]+(\ [a-zA-Z0-9_]+)*$ ]] || exit 2
+fi
+for n in "$DRIVER_JOBS" "$DRIVER_THREADS" "$test_threads"; do
   [[ "$n" =~ ^[1-9][0-9]{0,2}$ && $n -le 128 ]] || exit 2
 done
 for flag in "$DRIVER_LLD" "$DRIVER_DEPS" "${DRIVER_PREBUILT:-false}" "${DRIVER_REGISTRY_SEED:-false}"; do
@@ -14,7 +19,7 @@ case "$(uname -sm)" in 'Darwin arm64'|'Linux aarch64') ;; *) echo 'Requires nati
 
 case "${DRIVER_CACHE:-off}" in
   off) out=$(mktemp -d "$RUNNER_TEMP/runski-rust.XXXXXXXX") ;;
-  read-only|read-write)
+  local|read-only|read-write)
     # Cache fingerprints and build scripts can include both absolute paths.
     out="$RUNNER_TEMP/runski-rust-$DRIVER_VERSION"
     mkdir -m 700 "$out" "$out/cargo"
@@ -29,7 +34,9 @@ if [[ "$DRIVER_DEPS" == true ]]; then
   mkdir -p "$out/cargo"
   cp "$GITHUB_ACTION_PATH/test-deps.toml" "$out/cargo/config.toml"
 fi
-if [[ ${DRIVER_CACHE:-off} != off ]]; then
+if [[ ${DRIVER_CACHE:-off} == local ]]; then
+  python3 -I -B "$GITHUB_ACTION_PATH/cache.py" local "$out/cargo"
+elif [[ ${DRIVER_CACHE:-off} != off ]]; then
   key=$(python3 -I -B "$GITHUB_ACTION_PATH/cache.py" key "$out/cargo")
   echo "cache-key=$key" >> "$GITHUB_OUTPUT"
   echo "cargo-home=$out/cargo" >> "$GITHUB_OUTPUT"
@@ -56,6 +63,10 @@ fi
   echo "RUSTC_WRAPPER=$out/rustc-wrapper"
   echo "RUNSKI_RUST_THREADS=$DRIVER_THREADS"
   echo "RUNSKI_RUST_PACKAGE=$DRIVER_PACKAGE"
+  if [[ -n $test_crates ]]; then
+    echo "RUNSKI_RUST_TEST_CRATES=$test_crates"
+    echo "RUNSKI_RUST_TEST_THREADS=$test_threads"
+  fi
   echo "RUNSKI_RUST_TRACE=1"
   if [[ -n "$DRIVER_CRATE" ]]; then echo "RUNSKI_RUST_CRATE=$DRIVER_CRATE"; fi
   if [[ "$DRIVER_LLD" == true ]]; then echo "RUNSKI_RUST_LLD=1"; else echo "RUNSKI_RUST_LLD=0"; fi

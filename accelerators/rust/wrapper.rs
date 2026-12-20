@@ -60,16 +60,34 @@ fn debug_compile(args: &[OsString]) -> bool {
             .is_some_and(|emit| emit.to_string_lossy().split(',').any(|s| s == "link"))
 }
 
-fn selected(args: &[OsString]) -> bool {
-    let Ok(package) = env::var("RUNSKI_RUST_PACKAGE") else {
-        return false;
-    };
-    let name = env::var("RUNSKI_RUST_CRATE").unwrap_or_else(|_| package.replace('-', "_"));
-    !package.is_empty()
-        && env::var("CARGO_PKG_NAME").as_ref() == Ok(&package)
-        && value(args, "--crate-name") == Some(OsStr::new(&name))
-        && value(args, "--crate-type").is_none_or(|kind| kind != "proc-macro")
-        && !codegen(args, "incremental")
+enum Driver {
+    Primary,
+    Test(OsString),
+}
+
+fn selected(args: &[OsString]) -> Option<Driver> {
+    let package = env::var("RUNSKI_RUST_PACKAGE").ok()?;
+    if package.is_empty()
+        || env::var("CARGO_PKG_NAME").as_ref() != Ok(&package)
+        || value(args, "--crate-type") == Some(OsStr::new("proc-macro"))
+        || codegen(args, "incremental")
+    {
+        return None;
+    }
+    let name = value(args, "--crate-name")?;
+    let primary = env::var("RUNSKI_RUST_CRATE").unwrap_or_else(|_| package.replace('-', "_"));
+    if name == OsStr::new(&primary) {
+        return Some(Driver::Primary);
+    }
+    if args.iter().any(|arg| arg == "--test")
+        && env::var("RUNSKI_RUST_TEST_CRATES")
+            .ok()?
+            .split_ascii_whitespace()
+            .any(|candidate| name == OsStr::new(candidate))
+    {
+        return Some(Driver::Test(env::var_os("RUNSKI_RUST_TEST_THREADS")?));
+    }
+    None
 }
 
 fn linker(args: &[OsString]) -> Result<Command, String> {
@@ -113,7 +131,7 @@ fn compiler(args: &[OsString]) -> Result<Command, String> {
         return Ok(stock);
     }
     let this = env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = if selected(args) {
+    let mut cmd = if let Some(selection) = selected(args) {
         // Reject a different toolchain even when the user invoked a rustup proxy.
         let output = Command::new(compiler)
             .args(["--print", "sysroot"])
@@ -124,10 +142,14 @@ fn compiler(args: &[OsString]) -> Result<Command, String> {
         }
         let mut driver = Command::new(this.with_file_name("rustc-driver"));
         driver.args(["--sysroot", ROOT]).args(args);
+        if let Driver::Test(threads) = selection {
+            driver.env("RUNSKI_RUST_THREADS", threads);
+        }
         if env::var_os("RUNSKI_RUST_TRACE").is_some() {
             eprintln!(
-                "Runski Rust driver selected for {}",
-                env::var("CARGO_PKG_NAME").unwrap()
+                "Runski Rust driver selected for {} ({})",
+                env::var("CARGO_PKG_NAME").unwrap(),
+                value(args, "--crate-name").unwrap().to_string_lossy()
             );
         }
         driver
