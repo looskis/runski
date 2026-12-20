@@ -134,6 +134,18 @@ with:
 - **Independent jobs.** Leave `serial` off for other workflows. They
   prefer their own idle pools and wait for capacity independently. Name
   the same admission group in workflows sharing any worker pool.
+- **Disposable workers.** For a serial workflow with one active worker,
+  set `handoff-seconds: '26'` to allow a replacement to register and the
+  publisher to refresh its signed report. Choose a value from 0 to 60
+  based on the observed time from workflow completion to publication.
+  The default of zero preserves the periodic recheck policy.
+  When enabled, the waiting job keeps checking its predecessor outside
+  the admission lock, within the original wait budget. Once the run
+  completes, only the unused part of the handoff interval remains.
+  A later rerun releases the waiter to rescan the queue. With no earlier
+  workflow, there is no extra delay. The next selector still verifies
+  order, signed idle capacity and reservations. A slow replacement can
+  require another pass.
 - **Worker allocation.** By default the planner requires idle slots for
   every compatible job in the plan. A reviewed pair can run together on one
   guest when necessary. A changed input pin continues to select the
