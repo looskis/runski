@@ -13,7 +13,8 @@ HERE = Path(__file__).resolve().parent
 fleet = runpy.run_path(str(HERE / "fleet.py"))
 
 
-def definitions(configs, home, user, retire=False, recover=False, forecast=False, durations=None, prewarm_macos=None):
+def definitions(configs, home, user, retire=False, recover=False, forecast=False, durations=None, prewarm_macos=None,
+                shared_turns=None):
     """Emit a local agent per pool and a single set of publishers per repository."""
     if durations is not None and (not forecast or not durations.is_absolute()):
         raise ValueError("--durations requires --forecast and an absolute JSON file path")
@@ -72,6 +73,20 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
             yield agent("forecast." + key.replace("/", "."), "publish-forecast.py",
                         args, {"RUNSKI_BIN": str(binary / "runski")})
 
+    if shared_turns is not None:
+        if not forecast or not shared_turns.is_absolute():
+            raise ValueError("Use --forecast and an absolute --shared-turns configuration")
+        turns = runpy.run_path(str(HERE / "shared-turn.py"))
+        turns["private"](shared_turns)
+        mapping = turns["config"](json.loads(shared_turns.read_text(),
+                                              object_pairs_hook=turns["forecast"]["unique"]))
+        if not set(mapping).issubset(publishers.values()):
+            raise ValueError("Each shared workflow needs a local forecast publisher")
+        state = home / ".runski-fleet" / "shared-turn"
+        yield agent("shared-turn", "shared-turn.py",
+                    ["--config", str(shared_turns), "--state", str(state), "--serve"],
+                    {"RUNSKI_BIN": str(binary / "runski")})
+
 
 def stage(directory, agents):
     # A new staging folder keeps partial writes away from live service definitions.
@@ -96,6 +111,8 @@ def main():
     parser.add_argument("--durations", type=Path, help="Absolute path to forecast job durations JSON")
     parser.add_argument("--prewarm-macos", metavar="POOL",
                         help="Prepare a fresh, unregistered guest for this single-slot Mac pool")
+    parser.add_argument("--shared-turns", type=Path,
+                        help="Private absolute JSON path for one cross-repository Studio queue")
     args = parser.parse_args()
     os.umask(0o077)
     if os.getuid() == 0:
@@ -103,7 +120,7 @@ def main():
     home = Path.home()
     user = pwd.getpwuid(os.getuid()).pw_name
     agents = list(definitions(args.configs, home, user, args.retire_expired, args.recover_after_reboot,
-                              args.forecast, args.durations, args.prewarm_macos))
+                              args.forecast, args.durations, args.prewarm_macos, args.shared_turns))
     logs = home / ".runski-fleet" / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in [logs.parent, logs]:

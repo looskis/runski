@@ -13,6 +13,10 @@ on:
       share:
         type: string
         default: ''
+      shared-turn:
+        description: Require the Studio coordinator to grant this run a turn across repositories.
+        type: boolean
+        default: false
       require-new-report:
         description: Require a verified forecast newer than the current workflow attempt.
         type: boolean
@@ -55,6 +59,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      shared-turn: ${{ inputs.shared-turn }}
       require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
@@ -71,6 +76,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      shared-turn: ${{ inputs.shared-turn }}
       require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
@@ -88,6 +94,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      shared-turn: ${{ inputs.shared-turn }}
       require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
@@ -105,6 +112,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      shared-turn: ${{ inputs.shared-turn }}
       require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
@@ -122,6 +130,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      shared-turn: ${{ inputs.shared-turn }}
       require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
@@ -139,6 +148,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      shared-turn: ${{ inputs.shared-turn }}
       require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}

@@ -11,6 +11,10 @@ on:
       share:
         type: string
         default: ''
+      shared-turn:
+        description: Require the Studio coordinator to grant this run a turn across repositories.
+        type: boolean
+        default: false
       require-new-report:
         description: Require a verified forecast newer than the current workflow attempt.
         type: boolean
@@ -91,11 +95,13 @@ jobs:
       retry: ${{ steps.admission.outputs.retry }}
     steps:
       - id: admission
-        uses: looskis/runski/actions/reserve@d6f62925911bf5ecc6decdc7c2a67f14735f7f07
+        uses: looskis/runski/actions/reserve@c9930b7e1af0f991373daeb94c81de777199b9f3
         with:
           plan: ${{ inputs.plan }}
           share: ${{ inputs.share }}
           priority: 'true'
+          shared-turn: ${{ inputs.shared-turn }}
+          turn: ${{ vars.RUNSKI_TURN || '{}' }}
           serial: ${{ inputs.serial }}
           require-new-report: ${{ inputs.require-new-report }}
           max-wait: ${{ inputs.max-wait }}

@@ -142,7 +142,8 @@ with:
   hour is ignored only after a fresh lookup confirms the same stale
   attempt with zero jobs. No run is cancelled or deleted. Use this on
   the main compute workflow.
-  Different workflows and different repositories can run concurrently.
+  Different workflows and repositories can run concurrently unless they
+  opt into the [shared turn](#one-build-host-across-repositories).
   New commits on one PR can still cancel superseded work when configured
   by the caller. Keep those cancellation groups separate from the short
   admission lock.
@@ -202,6 +203,95 @@ Existing signed forecast publishers work unchanged. The scheduler never
 changes CPU affinity or allocates dedicated physical cores. Worker vCPU
 limits describe how much of the host a guest can use. Independent guests,
 the host operating system and other workloads still share the CPU.
+
+## One build host across repositories
+
+Set `shared-turn: true` on the Studio-first caller for each heavy workflow
+that uses the same physical host. The Studio grants one first attempt at a
+time across these callers. Jobs within that workflow still run in parallel.
+Other workflows, including lightweight checks, keep their existing routing.
+Older branches without the input can still overlap. Drain existing builds
+before measuring a cutover.
+
+Add the following to the existing `with` section of the caller. Keep the
+selector job name `Studio selective attempt` and its existing eligibility
+guards. Keep the original hosted destinations for empty routes and retries.
+
+~~~yaml
+shared-turn: true
+max-wait: '600'
+~~~
+
+### Install the coordinator
+
+Run one coordinator in the operator's login session on the Studio. It uses
+the existing GitHub CLI login, sealed discovery keys and `runski-routing`
+environment. It needs read access to Actions runs and jobs in each private
+repository and write access to that environment's variables. No operator
+credential goes to the caller. The existing capacity publishers keep running.
+
+Create a private JSON file outside the pool config directory. Use the exact
+repository casing and one heavy workflow file per repository. Set
+`seconds` to the typical elapsed time from submission to completion. This
+estimate only affects when other repositories recheck.
+
+~~~json
+{
+  "example/api": {"workflow": "ci.yml", "seconds": 270},
+  "example/client": {"workflow": "source-checks.yml", "seconds": 220}
+}
+~~~
+
+From the reviewed tools directory, check access and signing first. Keep
+`shared-turn.py`, `publish-forecast.py` and `fleet.py` together. Use an
+absolute path, permissions 0600 for the file and 0700 for the directory.
+
+~~~sh
+root="$HOME/.runski-fleet"
+mkdir -m 700 "$root/shared-turn"
+export RUNSKI_BIN="$HOME/.local/bin/runski"
+/usr/bin/python3 -IB shared-turn.py --config "$root/turns.json" --state "$root/shared-turn"
+~~~
+
+Append `--serve` to publish. For login recovery, add
+`--shared-turns "$root/turns.json"` to the existing
+`local-agents.py --forecast` staging command and install the additional
+`dev.runski.local.shared-turn.plist`. Keep the login session and the state
+directory across restarts. Use the same state directory for all instances.
+A local file lock prevents two publishers there. Stop the old coordinator
+and drain its jobs before switching physical hosts. Starting another copy
+with separate state can grant overlapping turns.
+
+### How a turn works
+
+The coordinator checks up to 20 recent runs of each configured workflow
+every 20 seconds when idle. It chooses the earliest visible eligible run by
+creation time, then run ID. A brief grace period lets GitHub expand the
+selector. A skipped selector, a fork, Dependabot or a later attempt cannot
+obtain a turn. When occupied, the coordinator checks the exact owner every
+12 seconds. A durable owner record survives restarts, missing list entries
+and API errors. A new owner requires confirmation that the first attempt
+ended. A hosted fallback after admission can hold the turn until the end of
+that attempt.
+
+Only the owning repository receives its exact run ID in the signed
+`RUNSKI_TURN` environment variable. Other callers receive an idle or waiting
+signal. The signatures use the discovery forecast format with a single
+entry. Reserve `idle`, `waiting` and `turn-<run-id>` for these signals.
+The selector still checks the ordinary signed capacity report, input pins,
+and job reservations. All checks happen on GitHub before checkout. The
+shared order replaces the repository-only `serial` scan and its handoff
+delay for participating runs. A new run may need another selector job
+before the coordinator observes it. The same six-pass, ten-minute maximum
+applies. Missing, invalid or expired reports select the original runners.
+
+Budget for three list reads per 20 seconds with three idle repositories,
+plus one variable update per repository about every 40 seconds and extra
+requests at transitions. Watch the operator's shared GitHub quota. To
+pause this policy, select hosted CI with `CI_PROVIDER=github`. To remove it,
+revert the input in the callers, let current runs finish and stop the
+coordinator. Keep the regular publishers and workers installed.
+
 
 ## Coordinate competing workflows
 
