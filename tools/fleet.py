@@ -341,12 +341,11 @@ def command(cfg, host, name):
         if labels:
             args += ["--labels", labels]
     if cfg.get("local"):
-        path = str(Path.home() / executable)
-        if cfg["platform"] == "linux":
-            # An operator can pin a worker build to one local agent without
-            # upgrading other pools. No path comes from the pool JSON.
-            path = os.environ.get("RUNSKI_BIN", path)
-            require(Path(path).is_absolute(), "use an absolute RUNSKI_BIN path")
+        # An operator can pin a worker build to one local agent without
+        # upgrading other pools. No path comes from the pool JSON.
+        setting = "RUNSKI_BIN" if cfg["platform"] == "linux" else "RUNSKI_MAC_WORKER"
+        path = os.environ.get(setting, str(Path.home() / executable))
+        require(Path(path).is_absolute(), f"use an absolute {setting} path")
         return [path, *args]
     # Never relay guest output. Require the supervisor's final cleanup marker.
     check = (f'last=$("$HOME/{executable}" ' + shlex.join(args) +

@@ -87,9 +87,11 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
         if len(folders) != 1:
             raise ValueError("--shared-turns requires all pool configs in one directory")
         state = home / ".runski-fleet" / "shared-turn"
-        yield agent("shared-turn", "shared-turn.py",
-                    ["--config", str(shared_turns), "--state", str(state), "--pools", str(folders.pop()), "--serve"],
-                    {"RUNSKI_BIN": str(binary / "runski")})
+        turn = agent("shared-turn", "shared-turn.py",
+                     ["--config", str(shared_turns), "--state", str(state), "--pools", str(folders.pop()), "--serve"],
+                     {"RUNSKI_BIN": str(binary / "runski")})
+        # Answers expire after 90 seconds. Come back before waiting runs give up.
+        yield dict(turn, ThrottleInterval=10)
 
 
 def stage(directory, agents):
