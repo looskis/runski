@@ -173,8 +173,12 @@ For a replenishing pool, run this instead of `--once`:
 python3 tools/fleet.py ~/fleet.json --serve
 ```
 
-`--serve` targets `idle` available runners (default 1). Every 15 seconds the
-coordinator checks GitHub for busy workers. Once a worker is busy another can
+`--serve` targets `idle` available runners (default 1). The coordinator checks
+GitHub every 15 seconds while provisioning or reconciling a pool. When all
+local Linux slots are occupied and registered, it watches the supervisors
+locally and refreshes the inventory every 60 seconds or on exit, whichever
+comes first. A replacement still requires a clean VM teardown and a fresh
+inventory showing that the old registration is gone. Once a worker is busy another can
 boot, up to each host's slot limit. Starting, undiscovered and offline
 workers count as occupied slots and pending idle capacity. An inventory
 failure pauses launches. Failed provisioning backs off per slot, from

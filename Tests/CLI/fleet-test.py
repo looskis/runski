@@ -233,6 +233,48 @@ class Fleet(unittest.TestCase):
         self.assertEqual(fleet.run(self.cfg, self.root, False, Stop(4)), 130)
         self.assertEqual(self.launch.call_count, 1)
 
+    def test_full_local_linux_pool_rechecks_on_exit_and_keeps_retired_lease(self):
+        cfg = fleet.config(dict(example(), hosts=[dict(alias="localhost", slots=1)]))
+        cfg["local"] = True
+        clean = b"RUNSKI_LINUX_CLEAN=1\n"
+        first = FakeChild(None, clean)
+        reads, launches = [], []
+
+        class Clock:
+            now = 0
+            done = False
+
+            def is_set(self):
+                return self.done or self.now >= 180
+
+            def wait(self, seconds):
+                self.now += seconds
+                if self.now >= 92.1:
+                    first.result = 0
+                return self.is_set()
+
+        clock = Clock()
+
+        def inventory(repo, prefix):
+            reads.append(clock.now)
+            # The VM starts registering at 15s, appears at 30s, exits at
+            # 92.1s and stays in the inventory through one more sample.
+            return {launches[0][1]: False} if 30 <= clock.now < 100 else {}
+
+        def launch(argv, **kwargs):
+            launches.append((clock.now, argv[5]))
+            if len(launches) == 1:
+                return first
+            clock.done = True
+            return FakeChild(0, clean)
+
+        self.inventory.side_effect, self.launch.side_effect = inventory, launch
+        with patch.object(fleet.time, "monotonic", side_effect=lambda: clock.now):
+            self.assertEqual(fleet.run(cfg, self.root, False, clock), 130)
+        self.assertEqual(reads, [0, 15, 30, 90, 92.25, 107.25])
+        self.assertEqual([t for t, _ in launches], [0, 107.25])
+        self.assertNotEqual(launches[0][1], launches[1][1])
+
     def test_local_mac_exit_wakes_only_after_teardown_and_registration_clear(self):
         cfg = fleet.config(dict(example(), platform="macos", hosts=[dict(alias="localhost", slots=1)],
                                 image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64))

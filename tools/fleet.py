@@ -678,11 +678,20 @@ def run(cfg, root, once, stop, prior=frozenset()):
             # Keep the first provisioning interval even if a new supervisor
             # exits immediately, so repeated short launches cannot spin.
             watch = []
+            interval = 2 if once else 15
             if not once and cfg.get("local") and cfg["platform"] == "macos":
                 watch = [s for s in slots if s.name in active]
                 if standby:
                     watch.append(standby)
-            wait_for_refresh(stop, 2 if once else 15, watch)
+            elif (not once and cfg.get("local") and len(active) == len(slots)
+                  and set(runners) == active):
+                # No room for another VM until a supervisor exits. Wake on
+                # that local event, keeping the inventory heartbeat inside
+                # the 90s expiry-proof window. Never slow down reconciliation
+                # while a runner is registering or being retired.
+                watch = slots
+                interval = 60
+            wait_for_refresh(stop, interval, watch)
     finally:
         if standby:
             slots.append(standby)
