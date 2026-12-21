@@ -97,7 +97,9 @@ The reservation workflow coordinates concurrent PRs and can pair reviewed
 lint and container builds when a worker is scarce.
 The [Studio-first queue](docs/QUEUE.md#studio-first-queue) can run heavy
 workflows one at a time while keeping jobs within a build parallel. It
-defaults to a shared ten-minute wait budget before hosted fallback.
+defaults to a ten-minute wait budget before hosted fallback. Several
+repositories can [share one Studio queue](docs/QUEUE.md#one-build-host-across-repositories)
+while each keeps its own credentials and worker pools.
 For repeatable CI, [worker recovery](actions/recover/README.md) can retry
 failed jobs and their dependents on hosted runners if a Linux or macOS
 guest loses contact during an active step.

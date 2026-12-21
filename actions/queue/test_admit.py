@@ -54,6 +54,27 @@ class Admission(unittest.TestCase):
         self.assertEqual(admit.choose(TASKS, remaining, 0, 0, PAIR)[2], {"checks": 1})
         self.assertEqual(pools["big"], [0, 0, 15])
 
+    def test_turn_must_still_be_valid_after_the_last_listing(self):
+        claim = dict(run=405, attempt=1, ts=NOW, name="hold")
+        env = dict(GITHUB_RUN_ID="405", GITHUB_RUN_ATTEMPT="1", QUEUE_KEY=KEY,
+                   GITHUB_REPOSITORY="example/project", QUEUE_FORECAST=report({"main": [0]}, NOW - 10),
+                   QUEUE_RECEIPT="hold", QUEUE_CANDIDATE='{"test":true}', QUEUE_SHARED_TURN="true",
+                   QUEUE_TURN=report({"turn-405": [0]}, NOW - 74))
+        with patch.object(admit.reservations, "reservations", return_value=[claim]):
+            with patch.object(admit.time, "time", side_effect=[NOW, NOW + 4]):
+                with self.assertRaises(ValueError):
+                    admit.confirm(env)
+            with patch.object(admit.time, "time", return_value=NOW):
+                self.assertEqual(admit.confirm(env), {"routes": '{"test":true}'})
+                for marker in ({"turn-404": [0]}, {"waiting": [45]}, {"idle": [0]}):
+                    with self.assertRaises(ValueError):
+                        admit.confirm(dict(env, QUEUE_TURN=report(marker)))
+                with self.assertRaises(ValueError):
+                    admit.confirm(dict(env, QUEUE_TURN=report({"turn-405": [0]}, repo="wrong/project")))
+                claim["attempt"] = 2
+                with self.assertRaises(ValueError):
+                    admit.confirm(dict(env, GITHUB_RUN_ATTEMPT="2"))
+
     def test_no_routes_until_a_matching_receipt_is_visible(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(admit.time, "time", return_value=NOW), \
              patch.object(admit.time, "sleep"), patch.object(admit.reservations, "reservations") as listing:

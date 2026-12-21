@@ -23,6 +23,33 @@ class LocalAgents(unittest.TestCase):
     def generate(self, *paths, retire=False):
         return list(AGENTS["definitions"](paths, self.home, "test", retire))
 
+    def test_shared_turn_requires_private_forecasted_repositories(self):
+        pools = [self.pool("x"), self.pool("y", "other/repo")]
+        config = self.home.resolve() / "turns.json"
+
+        def render(forecast=True):
+            return list(AGENTS["definitions"](pools, self.home, "test", forecast=forecast,
+                                              shared_turns=config))
+
+        data = {"example/repo": {"workflow": "ci.yml", "seconds": 250}}
+        config.write_text(json.dumps(data))
+        config.chmod(0o600)
+        plain = list(AGENTS["definitions"](pools, self.home, "test", forecast=True))
+        agents = render()
+        self.assertEqual(plain, agents[:-1])
+        self.assertEqual(agents[-1]["Label"], "dev.runski.local.shared-turn")
+        self.assertIn(str(config), agents[-1]["ProgramArguments"])
+        self.assertNotIn("GH_TOKEN", agents[-1]["EnvironmentVariables"])
+        with self.assertRaises(ValueError):
+            render(False)
+        config.chmod(0o644)
+        with self.assertRaises(ValueError):
+            render()
+        config.chmod(0o600)
+        config.write_text(json.dumps({"unknown/repo": data["example/repo"]}))
+        with self.assertRaises(ValueError):
+            render()
+
     def test_shares_one_publisher_per_repo(self):
         agents = self.generate(self.pool("p1"), self.pool("p2"), self.pool("p3", "example/two"), retire=True)
         self.assertEqual(5, len(agents))

@@ -22,6 +22,12 @@ inputs:
   priority:
     description: Request the entire compatible plan before assigning workers.
     default: 'false'
+  shared-turn:
+    description: Require a signed per-run turn for Studio-first admission.
+    default: 'false'
+  turn:
+    description: Signed RUNSKI_TURN report from the routing environment.
+    default: '{}'
   require-new-report:
     description: In priority mode, require a report newer than the current workflow attempt.
     default: 'false'
@@ -57,6 +63,8 @@ runs:
         QUEUE_LIMIT: ${{ inputs.max-wait }}
         QUEUE_AFTER: ${{ inputs.after }}
         QUEUE_PRIORITY: ${{ inputs.priority }}
+        QUEUE_SHARED_TURN: ${{ inputs.shared-turn }}
+        QUEUE_TURN: ${{ inputs.turn }}
         QUEUE_REQUIRE_NEW_REPORT: ${{ inputs.require-new-report }}
         QUEUE_SERIAL: ${{ inputs.serial }}
         QUEUE_HANDOFF_SECONDS: ${{ inputs.handoff-seconds }}
@@ -64,9 +72,9 @@ runs:
         QUEUE_TICKET: ${{ inputs.ticket }}
         QUEUE_TOKEN: ${{ github.token }}
       run: |
-        case "$QUEUE_PRIORITY" in
-          true) python3 -I -B "$GITHUB_ACTION_PATH/../queue/priority.py" ;;
-          false) python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py" ;;
+        case "$QUEUE_PRIORITY:$QUEUE_SHARED_TURN" in
+          true:true|true:false) python3 -I -B "$GITHUB_ACTION_PATH/../queue/priority.py" ;;
+          false:false) python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py" ;;
           *) exit 2 ;;
         esac
     - id: claim
@@ -85,6 +93,8 @@ runs:
         QUEUE_KEY: ${{ inputs.discovery-key }}
         QUEUE_FORECAST: ${{ inputs.forecast }}
         QUEUE_TOKEN: ${{ github.token }}
+        QUEUE_SHARED_TURN: ${{ inputs.shared-turn }}
+        QUEUE_TURN: ${{ inputs.turn }}
         QUEUE_RECEIPT: ${{ steps.plan.outputs.receipt }}
         QUEUE_CANDIDATE: ${{ steps.plan.outputs.candidate }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py" confirm

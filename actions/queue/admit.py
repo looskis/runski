@@ -144,9 +144,18 @@ def confirm(env):
         for claim in reservations.reservations(env, now, include_self=True):
             if (claim["name"] == expected and claim["run"] == int(env["GITHUB_RUN_ID"])
                     and claim["attempt"] == int(env["GITHUB_RUN_ATTEMPT"]) and now - claim["ts"] <= 35):
-                ts, _ = plan.forecast(env["QUEUE_FORECAST"], env["GITHUB_REPOSITORY"],
-                                      env["QUEUE_KEY"], int(time.time()), 0)
-                plan.valid(ts <= now + 15)
+                # The upload and final artifact listing can outlive a fresh turn.
+                checked = int(time.time())
+                plan.valid(-15 <= checked - claim["ts"] <= 35)
+                plan.forecast(env["QUEUE_FORECAST"], env["GITHUB_REPOSITORY"],
+                              env["QUEUE_KEY"], checked, 0)
+                shared = env.get("QUEUE_SHARED_TURN", "false")
+                plan.valid(shared in ("true", "false"))
+                if shared == "true":
+                    plan.valid(env["GITHUB_RUN_ATTEMPT"] == "1")
+                    _, turn = plan.forecast(env["QUEUE_TURN"], env["GITHUB_REPOSITORY"],
+                                            env["QUEUE_KEY"], checked, 0)
+                    plan.valid(turn == {"turn-" + env["GITHUB_RUN_ID"]: [0]})
                 routes = plan.parse(env["QUEUE_CANDIDATE"], 4096)
                 plan.valid(all(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,47}", k) and type(v) is bool
                                for k, v in routes.items()))
