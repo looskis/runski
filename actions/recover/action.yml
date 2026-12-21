@@ -1,0 +1,19 @@
+name: Recover a workflow after a lost Runski worker
+description: Request one full rerun after a confirmed runner disconnect on a current, same-repository revision.
+inputs:
+  workflow:
+    description: File name of the opted-in CI workflow, including its extension.
+    required: true
+  run-id:
+    description: Numeric ID of the completed first attempt from the workflow_run event.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify the lost worker and request the hosted rerun
+      shell: bash
+      env:
+        RECOVERY_TOKEN: ${{ github.token }}
+        RECOVERY_WORKFLOW: ${{ inputs.workflow }}
+        RECOVERY_RUN: ${{ inputs.run-id }}
+      run: python3 -IB "$GITHUB_ACTION_PATH/recover.py"

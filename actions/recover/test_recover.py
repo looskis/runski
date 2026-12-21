@@ -1,0 +1,236 @@
+"""Test recovery decisions and the exact network write with no live credentials."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import recover as r
+
+REPO = "Example/service"
+SOURCE = dict(full_name=REPO, id=123, private=True)
+HEAD = "a" * 40
+PATH = ".github/workflows/check.yml"
+BASE = "https://api.github.com/repos/" + REPO
+RUN = "/actions/runs/1234"
+GUEST = "large." + "4" * 20
+MESSAGE = f"The self-hosted runner: {GUEST} lost communication with the server. Verify the machine is running."
+ENV = dict(GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID="123", RECOVERY_TOKEN="test-value",
+           RECOVERY_WORKFLOW="check.yml", RECOVERY_RUN="1234")
+
+
+def job(i, result="failure", **changes):
+    data = dict(id=i, run_id=1234, run_attempt=1, status="completed", conclusion=result, head_sha=HEAD,
+                name="Build", labels=["self-hosted", "Linux", "ARM64", "runski-linux-arm64", "large"],
+                runner_id=42, runner_name=GUEST, check_run_url=f"{BASE}/check-runs/{i}",
+                steps=[dict(status="completed", conclusion="success"),
+                       dict(status="in_progress", conclusion=None), dict(status="pending", conclusion=None)])
+    return {**data, **changes}
+
+
+def note(message=MESSAGE, **changes):
+    return {**dict(path=".github", title="", start_line=1, end_line=1,
+                   annotation_level="failure", message=message), **changes}
+
+
+class Fake:
+    base = BASE
+
+    def __init__(self):
+        self.run = dict(status="completed", conclusion="failure", run_attempt=1, event="pull_request",
+                        created_at="2026-02-02T03:05:06Z",
+                        repository=SOURCE.copy(), head_repository=SOURCE.copy(), actor={"login": "dev"},
+                        head_branch="ci/test", head_sha=HEAD, path=PATH, id=1234, workflow_id=76,
+                        pull_requests=[{"number": 45}])
+        self.matches = []
+        self.pr = dict(number=45, state="open", merged_at=None, created_at="2026-02-01T03:05:06Z",
+                       head=dict(repo=SOURCE.copy(), ref="ci/test", sha=HEAD),
+                       base=dict(repo=SOURCE.copy()), user={"login": "dev"})
+        self.workflow = dict(id=76, path=PATH, state="active")
+        self.branch = dict(ref="refs/heads/ci/test", object=dict(type="commit", sha=HEAD))
+        self.jobs = [job(1, "success", name="Studio first attempt / initial / select", labels=["ubuntu-slim"]),
+                     job(2, "skipped"), job(3)]
+        self.notes = [note()]
+        self.gets = []
+        self.writes = []
+
+    def get(self, path):
+        self.gets.append(path)
+        return {
+            "/actions/workflows/check.yml": self.workflow,
+            RUN: self.run,
+            RUN + "/attempts/1/jobs?per_page=100": dict(total_count=len(self.jobs), jobs=self.jobs),
+            "/pulls?state=open&head=Example%3Aci%2Ftest&per_page=2": self.matches,
+            "/pulls/45": self.pr, "/git/ref/heads/ci/test": self.branch,
+            "/check-runs/3/annotations?per_page=100": self.notes,
+            "/check-runs/4/annotations?per_page=100": self.notes,
+        }[path]
+
+    def rerun(self, value):
+        self.writes.append(value)
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        self.case = Fake()
+
+    def apply(self, case):
+        r.recover(case, REPO, 123, "check.yml", 1234)
+
+    def reject(self, case):
+        with self.assertRaises(r.Skip):
+            self.apply(case)
+        self.assertFalse(case.writes)
+
+    def test_one_full_retry_for_multiple_lost_guests(self):
+        self.case.jobs.append(job(4))
+        self.case.jobs[0].update(name="Studio first attempt / retry4 / select", labels=["ubuntu-latest"])
+        self.case.notes.extend([note(annotation_level="warning"), note(annotation_level="notice")])
+        self.apply(self.case)
+        self.assertEqual(self.case.writes, [1234])
+        self.assertEqual(self.case.gets[-2:], ["/pulls/45", RUN])
+
+    def test_manual_commit_must_still_be_current(self):
+        self.case.run.update(event="workflow_dispatch", pull_requests=[])
+        self.apply(self.case)
+        self.assertEqual(self.case.writes, [1234])
+        self.case.writes.clear()
+        self.case.branch["object"]["sha"] = "b" * 40
+        self.reject(self.case)
+
+    def test_do_not_use_provided_links_or_older_attempts(self):
+        for change in [dict(conclusion="cancelled"), dict(conclusion="timed_out"), dict(conclusion="success"),
+                       dict(run_attempt=2), dict(status="in_progress"), dict(event="push"),
+                       dict(event="workflow_call"), dict(event="pull_request_target"),
+                       dict(id=99), dict(workflow_id=99), dict(path=".github/workflows/deploy.yml"),
+                       dict(head_repository={**SOURCE, "id": 991}), dict(head_repository=None),
+                       dict(repository={**SOURCE, "private": False}), dict(actor={"login": "dependabot[bot]"}),
+                       dict(pull_requests=[]), dict(pull_requests=[{"number": 45}]*2)]:
+            with self.subTest(change=change):
+                c = Fake()
+                c.run.update(change)
+                self.reject(c)
+        self.case.workflow["state"] = "disabled_manually"
+        self.reject(self.case)
+
+    def test_closed_replaced_or_untrusted_pr(self):
+        for change in [dict(state="closed"), dict(merged_at="yesterday"), dict(number=46),
+                       dict(created_at="2026-02-05T03:05:06Z"),
+                       dict(user={"login": "dependabot[bot]"})]:
+            c = Fake()
+            c.pr.update(change)
+            self.reject(c)
+        for key, value in {"sha": "b" * 40, "ref": "another", "repo": {**SOURCE, "id": 3}}.items():
+            c = Fake()
+            c.pr["head"][key] = value
+            self.reject(c)
+
+    def test_no_pr_in_run_requires_one_matching_current_pr(self):
+        self.case.run["pull_requests"] = []
+        self.case.matches = [dict(number=45), dict(number=46)]
+        self.reject(self.case)
+        self.case.matches.pop()
+        self.apply(self.case)
+        self.assertEqual(self.case.writes, [1234])
+        self.case.writes.clear()
+        self.case.pr["head"]["sha"] = "b" * 40
+        self.reject(self.case)
+
+    def test_any_other_failure_or_ambiguous_result_vetoes_recovery(self):
+        for extra in [job(4, "cancelled"), job(4, "timed_out"), job(4, "action_required"),
+                      job(4, "failure", labels=["ubuntu-latest"]), job(4, run_id=123),
+                      job(4, run_attempt=2), job(4, head_sha="c" * 40), job(4, status="queued"),
+                      job(4, runner_name=None), job(4, runner_name="other." + "4" * 20),
+                      job(4, check_run_url="https://example.invalid"), job(3)]:
+            c = Fake()
+            c.jobs.append(extra)
+            self.reject(c)
+
+    def test_no_retry_for_assertions_timeouts_or_unrelated_text(self):
+        for notes in [[], [note("Process completed with exit code 1.")], [note("The operation was canceled.")],
+                      [note("Job exceeded the maximum execution time.")], [note("Log output: " + MESSAGE)],
+                      [note(), note("Assertion failed")], [note(path="test.js")],
+                      [note(MESSAGE.replace(GUEST, "other"))], [note()]*100,
+                      [note(title="test failure")], [note(start_line=2)]]:
+            c = Fake()
+            c.notes = notes
+            self.reject(c)
+
+    def test_note_alone_never_retries_a_completed_or_failed_step(self):
+        for outcome in ("failure", "timed_out", "cancelled"):
+            c = Fake()
+            c.jobs[-1]["steps"][0]["conclusion"] = outcome
+            self.reject(c)
+        for steps in ([], [dict(status="completed", conclusion="success")],
+                      [dict(status="completed", conclusion="failure")]):
+            c = Fake()
+            c.jobs[-1]["steps"] = steps
+            self.reject(c)
+
+    def test_disconnect_without_name(self):
+        self.case.notes = [note(MESSAGE.replace(": " + GUEST, ""))]
+        self.apply(self.case)
+        self.assertEqual(self.case.writes, [1234])
+
+    def test_require_the_first_attempt_contract(self):
+        for name in ["route / initial / select", "Studio first attempt", "Studio first attempt / retry1 / pause"]:
+            c = Fake()
+            c.jobs[0]["name"] = name
+            self.reject(c)
+        c = Fake()
+        c.jobs[0]["conclusion"] = "skipped"
+        self.reject(c)
+        c = Fake()
+        c.jobs.pop()
+        self.reject(c)
+
+    def test_incomplete_response_never_retries(self):
+        def get(path):
+            value = Fake.get(self.case, path)
+            if path.endswith("jobs?per_page=100"):
+                value["total_count"] += 1
+            return value
+        self.case.get = get
+        self.reject(self.case)
+
+    def test_manual_retry_racing_the_controller_wins(self):
+        def get(path):
+            value = Fake.get(self.case, path)
+            if path == RUN and self.case.gets.count(RUN) == 2:
+                return {**value, "run_attempt": 2}
+            return value
+        self.case.get = get
+        self.reject(self.case)
+
+    def test_write_endpoint_is_fixed_and_never_retried(self):
+        client = r.GitHub(REPO, "test-value")
+        with patch.object(r, "build_opener") as factory:
+            send = factory.return_value.open
+            send.side_effect = TimeoutError("ambiguous POST")
+            with self.assertRaises(TimeoutError):
+                client.rerun(1234)
+            send.assert_called_once()
+            req = send.call_args.args[0]
+            self.assertEqual((req.get_method(), req.full_url), ("POST", BASE + RUN + "/rerun"))
+
+    def test_inputs_cannot_change_the_request_origin(self):
+        for change in [dict(GITHUB_REPOSITORY="../path"), dict(RECOVERY_RUN="../bad"),
+                       dict(RECOVERY_WORKFLOW="../another.yml"), dict(GITHUB_REPOSITORY_ID="")]:
+            with patch.dict(os.environ, {**ENV, **change}), patch.object(r, "build_opener") as op:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(r.main(), 0)
+                op.assert_not_called()
+
+    def test_no_untrusted_exception_text_or_token_in_output(self):
+        stream = io.StringIO()
+        with patch.dict(os.environ, ENV), patch.object(r.GitHub, "get", side_effect=ValueError("test-value")):
+            with contextlib.redirect_stdout(stream):
+                self.assertEqual(r.main(), 1)
+        self.assertNotIn("test-value", stream.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
