@@ -5,6 +5,10 @@ operator account. Keep the pool's original registry digest in its configuration.
 The optional local image is specific to a Rust pool on one host. A different
 upstream digest uses the stock path until the operator prepares it again.
 
+[The Studio installer](STUDIO.md) prepares and selects the base image of each
+Rust pool by itself. Use this page for other setups and for the optional
+Rust bundle.
+
 ## Prepare and verify
 
 Use a host with room to run a temporary 6 CPU, 12 GiB guest during preparation.
@@ -127,7 +131,7 @@ When generating LaunchAgents, pass `--retire-expired --prewarm-macos mac-ci`
 to `tools/local-agents.py`. Keep any existing reboot-recovery and publisher
 settings. Switch the pool only after its current job completes.
 
-1. A confirmed busy, online runner with the expected lease label can start
+1. A runner that GitHub reports as online and busy can start
    one fresh Tart clone under a private `.standby` reservation. It boots
    from the configured base and prepares the runner without a checkout,
    registration token or work listener. Discovery publishes active slots only.

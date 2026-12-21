@@ -47,6 +47,29 @@ native artifacts, use the same architecture and working directory for
 every consumer, including partial reruns. Leave an x64-only job on a
 compatible hosted runner. A Mac runner cannot claim a Linux job on its behalf.
 
+## Start from a prepared disk
+
+Installing Ubuntu's packages, Docker and the toolchain takes one to three
+minutes for every guest. With `--prepared`, or `"prepared": true` in a
+[fleet file](FLEET.md#configuration), the first guest builds a clean disk once
+and every later guest starts from an instant copy of it.
+
+```bash
+runski linux --prepare-only --profile rust --name build.0123456789abcdef0123 \
+  --url https://github.com/acme/app </dev/null
+```
+
+The disk contains no registration, repository, job or credential, and it is
+never written again after its build. Its name covers everything that went
+into it, including the Ubuntu image, the runner version, the profile and any
+prewarm bundle, so a change builds a new disk. For security updates, a local
+pool rebuilds its disk every night while it has no job. Otherwise the next
+guest rebuilds a disk that is a week old. A disk that fails to start is
+deleted, and the next guest builds a new one. Disks are in
+`~/Library/Caches/dev.runski/linux/images`.
+
+A prepared pool can also [keep caches between jobs](STUDIO.md#keep-caches-between-jobs).
+
 ## Build amd64 images on Apple Silicon
 
 Use a dedicated Linux pool for jobs that must execute amd64 binaries. On

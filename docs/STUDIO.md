@@ -1,0 +1,220 @@
+# One Mac for the CI of several repositories
+
+A fast Mac can run the heavy CI jobs of several private repositories. Every
+job gets a new virtual machine. One workflow run at a time uses the whole
+Mac, and its jobs run in parallel. Runs that wait know how long the Mac
+stays busy, so each of them picks whatever finishes first: the Mac, or
+GitHub's own runners. When the Mac is off, runs use GitHub within seconds.
+
+One reviewed file describes the whole setup. Installing it, updating it,
+going back and moving to another Mac are each one command.
+
+## Install
+
+Use an Apple Silicon Mac with a signed-in operator account, Apple's Command
+Line Tools and GitHub CLI. The account needs admin access to each repository,
+because it registers runners and writes one Actions secret.
+
+```bash
+gh auth login
+git clone https://github.com/looskis/runski ~/studio/runski
+cd ~/studio/runski
+git checkout REVIEWED_TAG
+python3 tools/studio.py check ~/studio/studio.json     # changes nothing
+python3 tools/studio.py install ~/studio/studio.json
+```
+
+`check` lists what would change and what this Mac still needs. `install`
+builds Runski, creates a signing key for each repository, prepares the guest
+disks, starts the services and waits until every pool is online. A macOS pool
+also needs a large image. Its first download can take an hour.
+
+You can run every command over SSH. `install`, `restore` and `remove` repeat
+themselves in the Mac's desktop session, because only that session can open
+the Keychain with the GitHub sign-in. Someone has to be signed in there. The
+screen can be locked.
+
+## The file
+
+Keep `studio.json` in a private repository. It contains no secrets.
+
+```json
+{
+  "pools": [
+    {"repository": "example/api", "pool": "api-ci", "profile": "web", "labels": ["api-ci"],
+     "idle": 3, "lifetime": 720, "prepared": true,
+     "hosts": [{"alias": "localhost", "slots": 6, "cpus": 12, "memory": 24}]},
+    {"repository": "example/client", "pool": "client-ci", "profile": "rust", "labels": ["client-ci"],
+     "idle": 1, "lifetime": 720, "prepared": true,
+     "hosts": [{"alias": "localhost", "slots": 2, "cpus": 30, "memory": 96}]}
+  ],
+  "turns": {
+    "example/api": {"workflow": "test.yml", "seconds": 300},
+    "example/client": {"workflow": "ci.yml", "seconds": 240, "also": ["docs.yml"]}
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `pools` | [Pool settings](FLEET.md#configuration), each with one host named `localhost`. |
+| `turns` | The heavy workflow of each repository, with its typical seconds on the Mac. The Mac serves one of these runs at a time. |
+| `also` | Small workflows with pools of their own. They never wait for a turn. |
+| `forecasts` | `true` also publishes the reports that the [older routers](QUEUE.md) read. |
+| `seconds` | Typical job seconds for each pool. Only those reports use it. |
+| `prewarm-macos` | A macOS pool that prepares its next guest [while a job runs](PREPARED-MAC.md#optional-standby-for-a-single-job-slot). |
+
+Set `idle` to the number of workers that one run needs, and `slots` to twice
+that. The next run's machines then start while the current run still works.
+A guest's CPUs and memory are limits, not reservations, so pools may add up
+to more than the Mac has. Only one heavy run uses them at a time.
+
+## Use it from a workflow
+
+Give the first job this exact name. The Mac looks for it.
+
+```yaml
+jobs:
+  route:
+    name: Studio selective attempt
+    uses: looskis/runski/.github/workflows/studio-queue.yml@REVIEWED_SHA
+    permissions:
+      contents: read
+    with:
+      plan: >-
+        {"test":{"pool":"api-ci","studio":200,"hosted":900},
+         "lint":{"pool":"api-ci","studio":60,"hosted":150,"wait":false}}
+    secrets:
+      discovery-key: ${{ secrets.RUNSKI_DISCOVERY_KEY }}
+  test:
+    needs: route
+    if: ${{ !cancelled() }}
+    runs-on: >-
+      ${{ fromJSON(fromJSON(needs.route.outputs.routes || '{}').test == github.run_attempt &&
+          '["self-hosted","Linux","ARM64","runski-linux-arm64","api-ci"]' || '["ubuntu-latest"]') }}
+```
+
+`studio` and `hosted` are typical seconds of that job in each place. The
+waiting job compares the slowest hosted job with the remaining wait plus the
+slowest job on the Mac. It goes to GitHub as soon as the Mac would not save
+at least 20 seconds. That is why honest numbers matter more than exact ones.
+
+A route contains the number of the attempt that owns it. "Re-run all jobs"
+asks the Mac again. "Re-run failed jobs" uses GitHub, since the old workers
+are gone by then.
+
+Optional parts of a plan:
+
+* `"wait": false` marks a short job that takes a spare worker or else runs
+  on GitHub. It never holds up the others.
+* `"pin": {"path": "Dockerfile", "sha256": "..."}` keeps a job on GitHub while
+  that file differs from the version you prepared the Mac for. The run shows
+  a warning that names the file.
+* `share` lets [two jobs use one worker](QUEUE.md#fit-two-jobs-on-one-worker).
+
+Every run shows one line about where its jobs went and why.
+
+| Message | Meaning |
+| --- | --- |
+| Studio after 12s: lint, test. | The jobs run on the Mac. |
+| The Studio is offline. | The Mac has not reported for 150 seconds. |
+| The Studio is busy for about 400s more, after 0s in the queue. | GitHub finishes first. |
+| No answer from the Studio after 45s. | The Mac is online but does not know this run. Check `turns`. |
+| The Studio has too few idle workers. | A pool did not replace its workers in time. Check `status`. |
+
+## Every day
+
+```bash
+python3 tools/studio.py status        # services, queue, last turns, pools, caches
+python3 tools/studio.py pause 90      # hold new runs for 90 minutes
+python3 tools/studio.py resume
+```
+
+`pause` never stops a run that already has its workers. New runs wait for the
+pause to end when that is worthwhile, and use GitHub otherwise.
+
+To update, check out a newer reviewed commit or edit the file, then run
+`install` again. It prepares everything first and moves only the services
+that changed. Each pool finishes its jobs before it moves. GitHub refuses to
+remove a runner that has a job, so nothing is interrupted.
+
+```bash
+python3 tools/studio.py restore               # list installed versions
+python3 tools/studio.py restore 1a2b3c4d5e6f   # go back to one
+```
+
+Each version is a complete copy in `~/.local/share/runski/releases`.
+
+After a restart, the services start when the operator signs in. A Mac with
+FileVault stays offline until then, and runs use GitHub meanwhile. Run
+`sudo pmset -a autorestart 1` once so the Mac also turns on after a power cut.
+
+## Move to another Mac
+
+1. On the old Mac, run `python3 tools/studio.py remove`. It finishes the
+   running jobs and stops all services. New runs use GitHub from then on.
+2. On the new Mac, follow [Install](#install) with the same `studio.json`,
+   and add `--take-over` to `install`. This replaces the signing keys, so the
+   old Mac cannot answer runs any more.
+3. On the old Mac, run `python3 tools/studio.py remove --erase` and
+   `gh auth logout` before you give it away. This deletes keys, caches and
+   every installed version.
+
+If the old Mac is already gone, skip its steps. `--take-over` removes the
+offline workers it left behind. It refuses to continue while another Mac
+still serves the same pools, so two Macs can never mix their turns.
+
+Workflows stay as they are. Adjust CPUs, memory and slots in the file if the
+new Mac is smaller. `check` reports a pool that does not fit.
+
+## Keep caches between jobs
+
+A new guest starts without the packages of the last one. A pool can keep one
+cache disk and give every guest its own instant copy.
+
+```json
+{"pool": "api-ci", "prepared": true,
+ "warm": {"disk": 60, "workflow": ".github/workflows/warm.yml", "branch": "main"}}
+```
+
+Guests find the folder in `$RUNSKI_WARM`. It is on the same volume as the
+workspace, so a job can move a large folder into place at once. The disk also
+keeps `~/.cache`, tools from the `actions/setup-*` actions, and Docker images
+and build layers.
+
+Changes disappear with the guest, unless a job asks to keep them:
+
+```yaml
+- run: echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" > "$RUNSKI_WARM/.offer"
+```
+
+The Mac checks with GitHub before it keeps that disk. Only a successful job
+of the named workflow, on the named branch and not from a pull request, can
+replace the pool's copy. A pull request can read the cache but never change
+it for anyone else. Do not store credentials there, such as the token that
+`actions/checkout` leaves in `.git/config`.
+
+Run that workflow after changes to a lockfile and once a day. It should start
+from an empty folder now and then, so old files do not pile up.
+
+## How it works
+
+One [coordinator](../tools/shared-turn.py) on the Mac looks at the active runs
+of all repositories every four seconds. It gives a free Mac to the oldest
+waiting run and tells the others how long the Mac stays busy, based on recent
+turns. An answer is a signed Git reference below `refs/runski/turn/` in the
+run's own repository. It names no secrets, expires after 90 seconds and is
+deleted afterwards. Such references start no workflows and do not appear as
+branches or tags.
+
+The waiting job runs on GitHub's smallest runner and reads the answer with
+its own read-only token. It uses the repository's key to check the signature.
+It takes no code from the pull request. The Mac needs no open port, and no
+GitHub credential ever enters a guest or a workflow.
+
+A turn ends when the run's last job on the Mac is done, even if its hosted
+jobs continue. A run that does not use its turn within three minutes loses it.
+
+Test the whole system offline with the files in `Tests/CLI`,
+`python3 -I -B actions/turn/test_turn.py` and
+`python3 -B -m unittest discover -s actions/queue`.
