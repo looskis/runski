@@ -120,6 +120,34 @@ class Fleet(unittest.TestCase):
         self.assertEqual(fleet.run(self.cfg, self.root, True, Stop(3)), 1)
         self.assertIn("supervisor exited 124", self.stdout.getvalue())
 
+    def test_rosetta_is_an_explicit_linux_option(self):
+        for change in (dict(rosetta=1), dict(rosetta="false"), dict(rosetta=None),
+                       dict(labels=["RUNSKI-ROSETTA"]),
+                       dict(rosetta=True, platform="macos",
+                            image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                fleet.config(dict(example(), **change))
+        for setting in ({}, dict(rosetta=False), dict(rosetta=True)):
+            cfg = fleet.config(dict(example(), **setting))
+            expected = setting.get("rosetta", False)
+            remote = fleet.command(cfg, cfg["hosts"][0], "ci.test")
+            self.assertEqual("--rosetta" in shlex.split(remote[-1])[-1], expected)
+            local = fleet.command(dict(cfg, local=True), cfg["hosts"][0], "ci.test")
+            self.assertEqual("--rosetta" in local, expected)
+
+    def test_operator_can_pin_a_local_linux_binary(self):
+        cfg = dict(self.cfg, local=True)
+        host = cfg["hosts"][0]
+        with patch.dict(os.environ, RUNSKI_BIN="/opt/tools/runski"):
+            self.assertEqual(fleet.command(cfg, host, "ci.test")[0], "/opt/tools/runski")
+            self.assertNotIn("/opt/tools/runski", fleet.command(self.cfg, host, "ci.test")[-1])
+            self.assertTrue(fleet.command(dict(cfg, platform="macos", image="test"), host,
+                                          "ci.test")[0].endswith("/macos-worker.sh"))
+        with patch.dict(os.environ, RUNSKI_BIN="./runski"), self.assertRaises(ValueError):
+            fleet.command(cfg, host, "ci.test")
+        with self.assertRaises(ValueError):
+            fleet.config(dict(example(), RUNSKI_BIN="/opt/tools/runski"))
+
     def test_web_profile_linux_only_and_labels_are_reserved(self):
         cfg = fleet.config(dict(example(), profile="web"))
         self.assertEqual(fleet.run(cfg, self.root, True, Stop(3)), 0)
@@ -204,6 +232,48 @@ class Fleet(unittest.TestCase):
         self.inventory.side_effect = None
         self.assertEqual(fleet.run(self.cfg, self.root, False, Stop(4)), 130)
         self.assertEqual(self.launch.call_count, 1)
+
+    def test_full_local_linux_pool_rechecks_on_exit_and_keeps_retired_lease(self):
+        cfg = fleet.config(dict(example(), hosts=[dict(alias="localhost", slots=1)]))
+        cfg["local"] = True
+        clean = b"RUNSKI_LINUX_CLEAN=1\n"
+        first = FakeChild(None, clean)
+        reads, launches = [], []
+
+        class Clock:
+            now = 0
+            done = False
+
+            def is_set(self):
+                return self.done or self.now >= 180
+
+            def wait(self, seconds):
+                self.now += seconds
+                if self.now >= 92.1:
+                    first.result = 0
+                return self.is_set()
+
+        clock = Clock()
+
+        def inventory(repo, prefix):
+            reads.append(clock.now)
+            # The VM starts registering at 15s, appears at 30s, exits at
+            # 92.1s and stays in the inventory through one more sample.
+            return {launches[0][1]: False} if 30 <= clock.now < 100 else {}
+
+        def launch(argv, **kwargs):
+            launches.append((clock.now, argv[5]))
+            if len(launches) == 1:
+                return first
+            clock.done = True
+            return FakeChild(0, clean)
+
+        self.inventory.side_effect, self.launch.side_effect = inventory, launch
+        with patch.object(fleet.time, "monotonic", side_effect=lambda: clock.now):
+            self.assertEqual(fleet.run(cfg, self.root, False, clock), 130)
+        self.assertEqual(reads, [0, 15, 30, 90, 92.25, 107.25])
+        self.assertEqual([t for t, _ in launches], [0, 107.25])
+        self.assertNotEqual(launches[0][1], launches[1][1])
 
     def test_local_mac_exit_wakes_only_after_teardown_and_registration_clear(self):
         cfg = fleet.config(dict(example(), platform="macos", hosts=[dict(alias="localhost", slots=1)],

@@ -35,21 +35,22 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
-# A CLI toolchain pin enables an optional, operator-owned per-pool bundle.
+# Optional operator-owned, per-pool bundles. Rust also needs a matching toolchain pin.
 # The supervisor runs with an empty environment and a temporary HOME.
 seed=
-if [[ $profile == rust && $# == 10 && $name =~ ^[a-z0-9][a-z0-9-]{0,23}\.[a-f0-9]{20}$ ]]; then
-    seed=$(/usr/bin/python3 -IB - "$name" "${10}" "$lab/seed.tgz" <<'SELECT_SEED'
+if [[ ( $profile == web || ( $profile == rust && $# == 10 ) ) && $name =~ ^[a-z0-9][a-z0-9-]{0,23}\.[a-f0-9]{20}$ ]]; then
+    seed=$(/usr/bin/python3 -IB - "$name" "$profile" "${10:-}" "$lab/seed.tgz" <<'SELECT_SEED'
 import hashlib, os, pwd, re, stat, sys
 
-name, version, output = sys.argv[1:]
+name, profile, version, output = sys.argv[1:]
 pool = name.split(".")[0]
+kind = "yarn" if profile == "web" else "rust"
 uid = os.getuid()
 flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
 
 def check(ok):
     if not ok:
-        raise SystemExit("Invalid Rust prewarm pin or bundle")
+        raise SystemExit("Invalid " + kind + " prewarm pin or bundle")
 
 def private(path):
     fd = os.open(path, flags | os.O_NONBLOCK, dir_fd=directory)
@@ -67,17 +68,19 @@ try:
         if directory is not None:
             os.close(directory)
         directory = child
-    selector = private(pool + ".rust-bundle")
+    selector = private(pool + "." + kind + "-bundle")
 except FileNotFoundError:
     sys.exit(0)
 
 with selector:
     match = re.fullmatch(rb"([a-f0-9]{64})(\nunpack)?\n?", selector.read(80))
-    check(match)
+    check(match and (kind == "rust" or not match[2]))
 expected = match[1].decode("ascii")
-with private(pool + ".rust-toolchain") as pin:
-    check(version in ("1.95.0", "1.100.0") and pin.read(33) in (version.encode(), (version + "\n").encode()))
-with private("rust-bundle-" + expected + ".tgz") as source, open(output, "xb") as destination:
+if kind == "rust":
+    with private(pool + ".rust-toolchain") as pin:
+        check(version in ("1.95.0", "1.100.0") and pin.read(33) in (version.encode(), (version + "\n").encode()))
+filename = kind + "-bundle-" + expected + (".tgz" if kind == "rust" else ".tar")
+with private(filename) as source, open(output, "xb") as destination:
     digest = hashlib.sha256()
     for block in iter(lambda: source.read(1048576), b""):
         digest.update(block)
@@ -123,14 +126,36 @@ portForwards:
   guestPortRange: [1, 65535]
   ignore: true
 VM
+if [[ $RUNSKI_ROSETTA == 1 ]]; then
+    cat >>"$lab/ci.yaml" <<'ROSETTA'
+vmOpts:
+  vz:
+    rosetta:
+      enabled: true
+      binfmt: true
+ROSETTA
+fi
 "$lima" create -y --name ci --cpus "$cpus" --memory "$memory" --disk "$disk" --mount-none "$lab/ci.yaml"
 "$lima" start -y ci
 guest() { "$lima" shell --workdir /tmp ci -- "$@"; }
-guest bash -se <<'GUEST'
+guest bash -se -- "$RUNSKI_ROSETTA" <<'GUEST'
 set -euo pipefail
 test "$(uname -m)" = aarch64
 test -z "${SSH_AUTH_SOCK:-}"
-if findmnt -rn -t virtiofs,9p; then echo 'Unexpected host mount' >&2; exit 1; fi
+# Keep ordinary host shares disabled. VZ's synthetic translation share is
+# the only exception, only when explicitly requested by the operator.
+shares=$(findmnt -rn -o SOURCE,TARGET,FSTYPE | awk '$3 == "virtiofs" || $3 == "9p"')
+if [[ $1 == 1 ]]; then
+    test "$shares" = "vz-rosetta /mnt/lima-rosetta virtiofs"
+    sudo -n mount -o remount,ro /mnt/lima-rosetta
+    findmnt -rn -M /mnt/lima-rosetta -O ro >/dev/null
+    handler=/proc/sys/fs/binfmt_misc/rosetta
+    grep -Fxq enabled "$handler"
+    grep -Fxq 'interpreter /mnt/lima-rosetta/rosetta' "$handler"
+    grep -Eq '^flags: [A-Z]*F' "$handler"
+else
+    test -z "$shares"
+fi
 sudo -n apt-get update -qq
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
   ca-certificates curl git jq unzip zip zstd rsync libicu74 libssl3t64 libkrb5-3 \
@@ -187,7 +212,31 @@ RUST
 fi
 # shellcheck disable=SC2016
 worker() { guest sudo -n -u ciworker -H bash -ec 'umask go-w; cd /opt/actions-runner; export PATH="$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/bin:$PATH"; exec "$@"' _ "$@"; }
-if [[ -n $seed ]]; then
+if [[ -n $seed && $profile == web ]]; then
+    # Only the outer archive is opened here. Yarn verifies individual
+    # tarballs against the job's own lockfile. No guest can update the seed.
+    # shellcheck disable=SC2016
+    worker bash -ec 'umask 077; cat > "$HOME/mirror.tar"' <"$lab/seed.tgz"
+    worker bash -se -- "${seed% *}" <<'PREPARE_YARN'
+set -euo pipefail
+umask 077
+cd "$HOME"
+echo "$1  mirror.tar" | sha256sum -c -
+python3 -IB - <<'UNPACK_YARN'
+import pathlib, re, shutil, tarfile
+
+folder = pathlib.Path(".local/share/runski/yarn-mirror")
+folder.mkdir(parents=True)
+with tarfile.open("mirror.tar", "r:") as archive:
+    for member in archive:
+        if not member.isfile() or not re.fullmatch(r"@?[a-zA-Z0-9_.+-]+\.tgz", member.name):
+            raise SystemExit("Unexpected Yarn mirror entry")
+        with archive.extractfile(member) as source, (folder / member.name).open("xb") as dest:
+            shutil.copyfileobj(source, dest)
+UNPACK_YARN
+rm -f mirror.tar
+PREPARE_YARN
+elif [[ -n $seed ]]; then
     # No host mount, source checkout, token or root shell in this step.
     # shellcheck disable=SC2016
     worker bash -ec 'umask 077; cat > "$HOME/seed.tgz"' <"$lab/seed.tgz"

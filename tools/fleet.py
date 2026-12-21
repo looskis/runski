@@ -23,7 +23,8 @@ from dataclasses import dataclass
 
 ALIAS = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"
 RESERVED = {"self-hosted", "linux", "macos", "windows", "arm64", "arm", "x86",
-            "x64", "runski-macos", "runski-macos-arm64", "runski-linux", "runski-linux-arm64", "runski-rust", "runski-web"}
+            "x64", "runski-macos", "runski-macos-arm64", "runski-linux", "runski-linux-arm64", "runski-rust", "runski-web",
+            "runski-rosetta"}
 
 
 def require(ok, message):
@@ -36,7 +37,7 @@ def number(value, low, high):
 
 
 def config(data):
-    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image"}
+    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image", "rosetta"}
     require(isinstance(data, dict) and set(data) <= fields, "unknown fleet setting")
     repo = data["repository"]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo)
@@ -44,7 +45,9 @@ def config(data):
     require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", data["pool"]), "invalid pool name")
     require(data.setdefault("profile", "rust") in ("base", "rust", "web"), "invalid profile")
     require(data.setdefault("platform", "linux") in ("linux", "macos"), "invalid platform")
+    require(isinstance(data.get("rosetta", False), bool), "rosetta must be a boolean")
     if data["platform"] == "macos":
+        require("rosetta" not in data, "rosetta applies only to Linux pools")
         require(data["profile"] != "web", "web profile requires Linux")
         require(re.fullmatch(r"ghcr\.io/cirruslabs/macos-[a-z0-9._-]+@sha256:[0-9a-f]{64}",
                              data.get("image", "")), "expected a digest-pinned macOS Tart image")
@@ -287,10 +290,18 @@ def command(cfg, host, name):
         args = ["linux", "--url", url, "--name", name,
                 "--cpus", str(host["cpus"]), "--memory", str(host["memory"]),
                 "--profile", cfg["profile"], "--lifetime", str(cfg["lifetime"])]
+        if cfg.get("rosetta"):
+            args.append("--rosetta")
         if labels:
             args += ["--labels", labels]
     if cfg.get("local"):
-        return [str(Path.home() / executable), *args]
+        path = str(Path.home() / executable)
+        if cfg["platform"] == "linux":
+            # An operator can pin a worker build to one local agent without
+            # upgrading other pools. No path comes from the pool JSON.
+            path = os.environ.get("RUNSKI_BIN", path)
+            require(Path(path).is_absolute(), "use an absolute RUNSKI_BIN path")
+        return [path, *args]
     # Never relay guest output. Require the supervisor's final cleanup marker.
     check = (f'last=$("$HOME/{executable}" ' + shlex.join(args) +
              f' | /usr/bin/tail -n 1); rc=$?; [[ "$last" == {cleanup_marker(cfg)} ]] || exit 125; '
@@ -667,11 +678,20 @@ def run(cfg, root, once, stop, prior=frozenset()):
             # Keep the first provisioning interval even if a new supervisor
             # exits immediately, so repeated short launches cannot spin.
             watch = []
+            interval = 2 if once else 15
             if not once and cfg.get("local") and cfg["platform"] == "macos":
                 watch = [s for s in slots if s.name in active]
                 if standby:
                     watch.append(standby)
-            wait_for_refresh(stop, 2 if once else 15, watch)
+            elif (not once and cfg.get("local") and len(active) == len(slots)
+                  and set(runners) == active):
+                # No room for another VM until a supervisor exits. Wake on
+                # that local event, keeping the inventory heartbeat inside
+                # the 90s expiry-proof window. Never slow down reconciliation
+                # while a runner is registering or being retired.
+                watch = slots
+                interval = 60
+            wait_for_refresh(stop, interval, watch)
     finally:
         if standby:
             slots.append(standby)

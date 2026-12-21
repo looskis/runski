@@ -47,6 +47,39 @@ native artifacts, use the same architecture and working directory for
 every consumer, including partial reruns. Leave an x64-only job on a
 compatible hosted runner. A Mac runner cannot claim a Linux job on its behalf.
 
+## Build amd64 images on Apple Silicon
+
+Use a dedicated Linux pool for jobs that must execute amd64 binaries. On
+a Mac with Rosetta for Linux already installed, pass `--rosetta` to
+`runski linux` or set `"rosetta": true` in a Linux fleet configuration.
+Check availability before starting the pool. This command should print
+`true` on the operator Mac.
+
+```bash
+swift -e 'import Virtualization; print(VZLinuxRosettaDirectoryShare.availability == .installed)'
+```
+
+The option is off by default. Runski never installs Rosetta or accepts
+its license. An opted-in worker requires the translation service and
+checks the Linux binfmt handler before registration. Only Apple's
+synthetic translator share is allowed, mounted read-only in the guest.
+Host directories, credentials and SSH agents remain unavailable.
+
+The guest is still Linux ARM64. Use its reserved `runski-rosetta` label
+and explicitly select the image architecture. No additional QEMU
+installer is needed.
+
+```yaml
+runs-on: [self-hosted, Linux, ARM64, runski-linux-arm64, runski-rosetta]
+steps:
+  - uses: actions/checkout@v4
+  - run: docker build --platform linux/amd64 -t app:ci .
+  - run: test "$(docker image inspect app:ci --format '{{.Architecture}}')" = amd64
+```
+
+To opt out, drain the pool, remove the option and adjust any workflow
+that requires the label. Do not advertise x64 for these workers.
+
 ## Prewarm a Rust pool
 
 To install the compiler and its development libraries before registration,
@@ -221,6 +254,48 @@ does not install Firefox or WebKit dependencies.
 The Redis system service is masked before package installation. Provisioning
 checks that port 6379 is free. Start your own disposable `redis-server`
 bound to loopback and stop it after the test. The VM is deleted after the job.
+
+### Optional Yarn Classic mirror
+
+For a web pool, prepare public dependency tarballs once on the trusted
+operator machine. The [bundle builder](../tools/yarn-bundle.py) reads
+reviewed Yarn v1 lockfiles, downloads only public npm registry packages
+with SHA-512 integrity entries and verifies their contents. It does not
+run an install or read npm credentials. Other sources, including private
+registries, are fetched by the job as usual.
+
+```bash
+set -euo pipefail
+umask 077
+dir="$HOME/.local/share/runski/prewarm"
+mkdir -p "$dir"
+chmod 700 "$dir"
+stage=$(mktemp -d "$dir/.yarn.XXXXXXXX")
+python3 -IB tools/yarn-bundle.py --lock /trusted/app/yarn.lock --out "$stage/mirror.tar"
+digest=$(shasum -a 256 "$stage/mirror.tar" | cut -d' ' -f1)
+mv "$stage/mirror.tar" "$dir/yarn-bundle-$digest.tar"
+printf '%s\n' "$digest" > "$stage/pin"
+mv "$stage/pin" "$dir/web-ci.yarn-bundle"
+rmdir "$stage"
+```
+
+Use the actual pool name in place of `web-ci`. The ownership and mode
+requirements are the same as for Rust bundles. Repeat `--lock` to include
+more workspaces. Never install a bundle, cache or pin supplied by a job.
+Before registration each fresh guest receives a private copy, verifies
+the bundle digest and unpacks only the outer archive. The extra transfer
+counts toward VM replacement time. Nothing is mounted or written back.
+
+In a workflow using the web pool, opt in to the mirror when present.
+Yarn still checks the job's own lockfile. No offline-only flag is needed.
+
+```bash
+mirror="$HOME/.local/share/runski/yarn-mirror"
+if [[ -d $mirror ]]; then export YARN_YARN_OFFLINE_MIRROR="$mirror"; fi
+yarn install --frozen-lockfile
+```
+
+Remove the pool's `.yarn-bundle` pin to disable seeding for new workers.
 
 ## Limits and lifecycle
 

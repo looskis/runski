@@ -67,6 +67,26 @@ class Selection(unittest.TestCase):
             self.marker.write_text(self.digest + suffix)
             self.assertEqual(self.run_selector(), self.digest + " " + mode)
 
+    def test_web_uses_only_its_own_verified_mirror(self):
+        marker = self.folder / "build.yarn-bundle"
+        mirror = self.folder / f"yarn-bundle-{self.digest}.tar"
+        marker.write_text(self.digest + "\n")
+        marker.chmod(0o600)
+        mirror.write_bytes(self.data)
+        mirror.chmod(0o600)
+        self.pin.unlink()
+        self.assertEqual(self.run_selector(profile="web", version=None), self.digest + " archives")
+        self.assertEqual(self.run_selector(name="other." + "1" * 20, profile="web"), "")
+        self.assertEqual(self.run_selector(profile="base"), "")
+        marker.write_text(self.digest + "\nunpack")
+        self.run_selector(profile="web", ok=False)
+        marker.write_text(self.digest)
+        mirror.write_bytes(b"wrong data")
+        self.run_selector(profile="web", ok=False)
+        mirror.unlink()
+        mirror.symlink_to(self.file)
+        self.run_selector(profile="web", ok=False)
+
     def test_untrusted_and_mismatched_pins_fail(self):
         for f in (self.pin, self.marker, self.file, self.folder):
             perm = f.stat().st_mode & 0o777
@@ -93,6 +113,69 @@ class Selection(unittest.TestCase):
 
 
 class Guest(unittest.TestCase):
+    def test_web_mirror_only_creates_regular_files_in_an_empty_folder(self):
+        script = SCRIPT.split("<<'UNPACK_YARN'\n", 1)[1].split("\nUNPACK_YARN", 1)[0]
+        self.assertLess(SCRIPT.index(script), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
+        for name, kind, ok in [("@scope-lib-1.0.0.tgz", tarfile.REGTYPE, True),
+                               ("foo-1.0.0.tgz", tarfile.REGTYPE, True),
+                               ("../hidden.tgz", tarfile.REGTYPE, False),
+                               (".npmrc", tarfile.REGTYPE, False),
+                               ("alias.tgz", tarfile.SYMTYPE, False),
+                               ("alias.tgz", tarfile.LNKTYPE, False)]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with tarfile.open(root / "mirror.tar", "w") as tar:
+                    member = tarfile.TarInfo(name)
+                    member.type = kind
+                    member.size = 3
+                    tar.addfile(member, io.BytesIO(b"abc"))
+                result = subprocess.run([sys.executable, "-IB", "-c", script],
+                                        cwd=root, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                folder = root / ".local/share/runski/yarn-mirror"
+                if ok:
+                    self.assertEqual((folder / name).read_bytes(), b"abc")
+                else:
+                    self.assertEqual(list(folder.iterdir()), [])
+
+    def test_guest_shares_and_translation_handler(self):
+        # Exercise the real guest guard against a synthetic mount table.
+        guard = SCRIPT[SCRIPT.index("shares=$(findmnt"):SCRIPT.index("sudo -n apt-get update")]
+        self.assertLess(SCRIPT.index(guard), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
+        allowed = "vz-rosetta /mnt/lima-rosetta virtiofs"
+        handler = "enabled\ninterpreter /mnt/lima-rosetta/rosetta\nflags: OCF\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "handler"
+            script = r"""
+set -euo pipefail
+findmnt() {
+  if [[ "$*" == "-rn -o SOURCE,TARGET,FSTYPE" ]]; then
+    printf '%s\n' "$MOUNTS"
+  else
+    [[ "$*" == "-rn -M /mnt/lima-rosetta -O ro" && "$READONLY" == yes ]]
+  fi
+}
+sudo() { [[ "$*" == "-n mount -o remount,ro /mnt/lima-rosetta" ]]; }
+""" + guard.replace("/proc/sys/fs/binfmt_misc/rosetta", '"$HANDLER"')
+
+            def accepts(enabled, mounts, contents=handler, readonly="yes"):
+                path.write_text(contents)
+                env = dict(MOUNTS="root / ext4\n" + mounts, HANDLER=str(path),
+                           READONLY=readonly, PATH="/usr/bin:/bin")
+                return subprocess.run(["/bin/bash", "-c", script, "_", str(enabled)], env=env,
+                                      capture_output=True, timeout=5).returncode == 0
+
+            self.assertTrue(accepts(0, ""))
+            self.assertTrue(accepts(1, allowed))
+            self.assertFalse(accepts(0, allowed))
+            self.assertFalse(accepts(1, ""))
+            self.assertFalse(accepts(1, allowed, readonly="no"))
+            for extra in ("home /home virtiofs", "other /mnt/data 9p", allowed):
+                self.assertFalse(accepts(1, allowed + "\n" + extra))
+            for invalid in (handler.replace("enabled", "disabled"), handler.replace("OCF", "OC"),
+                            handler.replace("lima-rosetta", "other")):
+                self.assertFalse(accepts(1, allowed, invalid))
+
     def test_boundaries(self):
         subprocess.run(["/bin/bash", "-n"], input=SCRIPT.encode(), check=True)
         self.assertLess(SCRIPT.index('worker bash -se --'), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
