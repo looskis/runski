@@ -95,7 +95,7 @@ jobs:
       retry: ${{ steps.admission.outputs.retry }}
     steps:
       - id: admission
-        uses: looskis/runski/actions/reserve@c9930b7e1af0f991373daeb94c81de777199b9f3
+        uses: looskis/runski/actions/reserve@080ef2149f9ca9d29c3dee945d358f6468c4fe41
         with:
           plan: ${{ inputs.plan }}
           share: ${{ inputs.share }}

@@ -287,7 +287,10 @@ applies. Missing, invalid or expired reports select the original runners.
 
 Budget for three list reads per 20 seconds with three idle repositories,
 plus one variable update per repository about every 40 seconds and extra
-requests at transitions. Watch the operator's shared GitHub quota. To
+requests at transitions. The coordinator checks the operator's REST quota
+every two minutes. It pauses new reports when fewer than 150 calls remain
+or the remaining budget falls below 75% of the proportional allowance
+until reset. The owner stays on disk and stale reports fall back to GitHub. To
 pause this policy, select hosted CI with `CI_PROVIDER=github`. To remove it,
 revert the input in the callers, let current runs finish and stop the
 coordinator. Keep the regular publishers and workers installed.

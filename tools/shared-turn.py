@@ -215,6 +215,19 @@ def assign(configs, path, now, ignored):
     return owner
 
 
+def quota_available():
+    """Leave request capacity for fleet health and replacement workers."""
+    response = subprocess.run(["gh", "api", "--hostname", "github.com", "rate_limit"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True)
+    core = json.loads(response.stdout)["resources"]["core"]
+    limit = number(core["limit"])
+    remaining = core["remaining"]
+    require(type(remaining) is int and 0 <= remaining <= limit)
+    until_reset = max(0, number(core["reset"]) - int(time.time()))
+    # Protect enough of the current hour for the usual operator traffic.
+    return remaining >= max(150, min(3600, until_reset) * 0.75 * limit / 3600)
+
+
 def serve(configs, folder, check=False):
     private(folder, directory=True)
     path = folder / "owner.json"
@@ -222,9 +235,16 @@ def serve(configs, folder, check=False):
         private(Path(lock.name))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         ignored, last, known = set(), {}, {}
+        next_budget_check = 0
         while True:
             began = time.monotonic()
             try:
+                if not check and began >= next_budget_check:
+                    if not quota_available():
+                        print("GitHub quota low. Pausing new turns.", file=sys.stderr, flush=True)
+                        time.sleep(60)
+                        continue
+                    next_budget_check = began + 120
                 for repo in configs:
                     if repo not in known:
                         known[repo] = preflight(repo)

@@ -211,9 +211,28 @@ class Scheduler(unittest.TestCase):
             self.assertEqual(body["name"], "RUNSKI_TURN")
             self.assertEqual(json.loads(body["value"]), SIGNED)
 
+    def test_quota_reserve_protects_registration_and_health_requests(self):
+        self.calls.side_effect = None
+        for remaining, reset, allowed in [(5000, 3600, True), (700, 900, False),
+                                          (700, 350, True), (149, 1, False)]:
+            core = dict(limit=5000, remaining=remaining, reset=NOW + reset)
+            self.calls.return_value.stdout = json.dumps({"resources": {"core": core}})
+            self.assertEqual(turn.quota_available(), allowed)
+
+    def test_low_quota_never_releases_the_existing_owner(self):
+        self.rows = [run(A, 1)]
+        prior = self.tick()
+        with patch.object(turn, "quota_available", return_value=False), patch.object(
+                turn.time, "sleep", side_effect=InterruptedError), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(InterruptedError):
+                turn.serve(CONFIG, self.root)
+        self.assertEqual(turn.restore(self.path, CONFIG), prior)
+        self.calls.assert_not_called()
+
     def test_lost_publish_response_cannot_lose_ownership_and_preview_does_not_write(self):
         self.rows = [run(A, 1), run(B, 2)]
-        with patch.object(turn, "preflight", return_value=True), \
+        with patch.object(turn, "quota_available", return_value=True), \
+                patch.object(turn, "preflight", return_value=True), \
                 patch.dict(turn.forecast, authenticate=lambda d: dict(d, sig="a" * 64)), \
                 patch.object(turn, "write", side_effect=OSError("response lost")) as publish, \
                 patch.object(turn.time, "sleep", side_effect=InterruptedError), \
