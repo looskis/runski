@@ -85,7 +85,7 @@ def shared_turn(env, began, now, attempt):
     return issued, 0
 
 
-def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, handoff=0, turn_delay=0):
+def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, handoff=0, turn_delay=0, owner=False):
     """The time limit is shared by every pass, including time already queued."""
     budget = max(0, deadline - now)
     if budget <= plan.STARTUP or attempt >= PASSES:
@@ -117,8 +117,9 @@ def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, han
             seconds = min(seconds, cap)
     # Capacity retries spread out their last passes. A shared turn has its
     # own release estimate. Stretching it to fill the budget can leave the
-    # entire host idle for minutes after a short predecessor finishes.
-    if not turn_delay:
+    # entire host idle for minutes after a short predecessor finishes, or
+    # while this run already holds the turn.
+    if not turn_delay and not owner:
         seconds = max(seconds, remaining - 180 * (pauses_left - 1))
     seconds = min(remaining, seconds)
     wake = now + seconds
@@ -242,7 +243,7 @@ def allocate(env):
     if eta:
         expected = max(duration for key, (pool, duration, _) in tasks.items()
                        if pool and key not in idle_only)
-        return retry(0, eta, now, deadline, attempt, ts, expected, began)
+        return retry(0, eta, now, deadline, attempt, ts, expected, began, owner=shared == "true")
     return admit.propose(env, counts, routes, now)
 
 

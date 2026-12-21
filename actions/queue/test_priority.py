@@ -121,6 +121,17 @@ class Priority(unittest.TestCase):
         ticket = p.retry(0, 20, NOW, NOW + 374, 4, NOW)
         self.assertEqual(p.ticket(ticket["retry"])[0], NOW + 165)
 
+    def test_turn_owner_rechecks_soon_instead_of_filling_the_budget(self):
+        # The whole host is reserved for this run while it waits for workers.
+        self.env.update(QUEUE_SHARED_TURN="true", QUEUE_PASS="5")
+        self.clock.return_value = NOW + 290
+        for shared, seconds in (("true", 97), ("false", 281)):
+            env = dict(QUEUE_SHARED_TURN=shared, QUEUE_TURN=report({"turn-101": [0]}, NOW + 290),
+                       QUEUE_TICKET=json.dumps([NOW + 289, NOW + 600, NOW + 240, 0]))
+            wake = json.loads(self.allocate([80], **env)["retry"])[0]
+            with self.subTest(shared=shared):
+                self.assertEqual(wake - NOW - 290, seconds)
+
     def test_shared_wait_remains_bounded_and_does_not_restart_deadline(self):
         self.env.update(QUEUE_SHARED_TURN="true", QUEUE_TURN=report({"waiting": [100]}))
         self.assertEqual(self.allocate([0], QUEUE_LIMIT="0"), {})
