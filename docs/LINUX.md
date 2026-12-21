@@ -255,6 +255,48 @@ The Redis system service is masked before package installation. Provisioning
 checks that port 6379 is free. Start your own disposable `redis-server`
 bound to loopback and stop it after the test. The VM is deleted after the job.
 
+### Optional Yarn Classic mirror
+
+For a web pool, prepare public dependency tarballs once on the trusted
+operator machine. The [bundle builder](../tools/yarn-bundle.py) reads
+reviewed Yarn v1 lockfiles, downloads only public npm registry packages
+with SHA-512 integrity entries and verifies their contents. It does not
+run an install or read npm credentials. Other sources, including private
+registries, are fetched by the job as usual.
+
+```bash
+set -euo pipefail
+umask 077
+dir="$HOME/.local/share/runski/prewarm"
+mkdir -p "$dir"
+chmod 700 "$dir"
+stage=$(mktemp -d "$dir/.yarn.XXXXXXXX")
+python3 -IB tools/yarn-bundle.py --lock /trusted/app/yarn.lock --out "$stage/mirror.tar"
+digest=$(shasum -a 256 "$stage/mirror.tar" | cut -d' ' -f1)
+mv "$stage/mirror.tar" "$dir/yarn-bundle-$digest.tar"
+printf '%s\n' "$digest" > "$stage/pin"
+mv "$stage/pin" "$dir/web-ci.yarn-bundle"
+rmdir "$stage"
+```
+
+Use the actual pool name in place of `web-ci`. The ownership and mode
+requirements are the same as for Rust bundles. Repeat `--lock` to include
+more workspaces. Never install a bundle, cache or pin supplied by a job.
+Before registration each fresh guest receives a private copy, verifies
+the bundle digest and unpacks only the outer archive. The extra transfer
+counts toward VM replacement time. Nothing is mounted or written back.
+
+In a workflow using the web pool, opt in to the mirror when present.
+Yarn still checks the job's own lockfile. No offline-only flag is needed.
+
+```bash
+mirror="$HOME/.local/share/runski/yarn-mirror"
+if [[ -d $mirror ]]; then export YARN_YARN_OFFLINE_MIRROR="$mirror"; fi
+yarn install --frozen-lockfile
+```
+
+Remove the pool's `.yarn-bundle` pin to disable seeding for new workers.
+
 ## Limits and lifecycle
 
 * Defaults are 4 CPUs, 8 GiB RAM and a 60 GiB sparse disk. Override with
