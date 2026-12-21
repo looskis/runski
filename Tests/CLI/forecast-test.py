@@ -132,6 +132,23 @@ class Forecast(unittest.TestCase):
         self.history.clear()
         self.assertEqual(self.sample(worker(labels=[x for x in full if "lease-" not in x["name"]]))["build"], [0])
 
+    def test_rosetta_requires_matching_configuration_and_runner(self):
+        labels = worker(profile="base")["labels"]
+        translated = labels + [dict(name="runski-rosetta")]
+        self.config(profile="base", rosetta=True)
+        for actual, expected in (
+            (translated, 0),
+            (labels, p.UNKNOWN),
+            (translated + [dict(name="unrelated")], p.UNKNOWN),
+            (translated + [dict(name="runski-lease-" + "f"*24)], p.UNKNOWN),
+        ):
+            with self.subTest(labels=actual):
+                self.history.clear()
+                self.assertEqual(self.sample(worker(labels=actual))["build"], [expected])
+        self.config(profile="base")
+        self.history.clear()
+        self.assertEqual(self.sample(worker(labels=translated))["build"], [p.UNKNOWN])
+
     def test_bad_files_and_permissions(self):
         lease = self.lease()
         lease.chmod(0o644)
