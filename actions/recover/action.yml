@@ -1,5 +1,5 @@
 name: Recover a workflow after a lost Runski worker
-description: Request one full rerun after a confirmed runner disconnect on a current, same-repository revision.
+description: Retry an opted-in test workflow once after a confirmed Runski worker disconnect.
 inputs:
   workflow:
     description: File name of the opted-in CI workflow, including its extension.
@@ -7,6 +7,18 @@ inputs:
   run-id:
     description: Numeric ID of the completed first attempt from the workflow_run event.
     required: true
+  retry:
+    description: Use failed to rerun failed jobs and their dependents, or full to restart all jobs.
+    default: full
+  allow-main-push:
+    description: Include test-only pushes to main, including commits still in main's history.
+    default: 'false'
+  pool-aliases:
+    description: JSON object mapping pool names to their unique job routing labels.
+    default: '{}'
+  dependent-checks:
+    description: JSON object mapping hosted result checks to the names of their prerequisites.
+    default: '{}'
 runs:
   using: composite
   steps:
@@ -16,4 +28,8 @@ runs:
         RECOVERY_TOKEN: ${{ github.token }}
         RECOVERY_WORKFLOW: ${{ inputs.workflow }}
         RECOVERY_RUN: ${{ inputs.run-id }}
+        RECOVERY_RETRY: ${{ inputs.retry }}
+        RECOVERY_MAIN_PUSH: ${{ inputs.allow-main-push }}
+        RECOVERY_ALIASES: ${{ inputs.pool-aliases }}
+        RECOVERY_CHECKS: ${{ inputs.dependent-checks }}
       run: python3 -IB "$GITHUB_ACTION_PATH/recover.py"

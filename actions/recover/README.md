@@ -1,6 +1,6 @@
-# Recover a disconnected Linux worker
+# Recover a disconnected Linux or macOS worker
 
-This action requests **one full GitHub Actions rerun** when GitHub records
+This action requests **one GitHub Actions retry** when GitHub records
 an interrupted Runski step and a runner communication failure. Use it
 only for a private repository's repeatable test workflow. Never apply
 this policy to a deployment, publish, migration, or external side effect.
@@ -8,13 +8,36 @@ this policy to a deployment, publish, migration, or external side effect.
 ## Configure the test workflow
 
 Use a fixed revision of the [Studio-first workflow](../../docs/QUEUE.md).
-Set the calling job's name to `Studio first attempt` and include
+Set the calling job's name to `Studio selective attempt` and include
 `github.run_attempt == '1'` in its existing eligibility check. This
 identifies opted-in runs by their hosted selector job and skips the
 selector on a full rerun. Make sure workloads use their normal hosted
 matrix when selection is skipped. Continue to gate tests on required
 upstream jobs. Use a per-run concurrency group on retries to avoid
 displacing pending work for newer commits.
+
+### Retrying the failed jobs only
+
+The default `retry: full` reruns the entire workflow. To preserve completed
+work, set `retry: failed`. GitHub reruns failed jobs and their dependents.
+Older workflows named `Studio first attempt` always receive a full rerun,
+even when the controller requests selective recovery.
+It reuses the outputs of successful jobs, including the original selector.
+Guard each worker destination independently, even if the selector itself
+is skipped on full reruns.
+
+~~~yaml
+runs-on: >-
+  ${{ fromJSON(github.run_attempt == '1' &&
+      fromJSON(needs.route.outputs.routes || '{}').build == true &&
+      '["self-hosted","Linux","ARM64","runski-linux-arm64","build"]' ||
+      '["ubuntu-latest"]') }}
+~~~
+
+Preserve the original matrix keys on partial retries. Use the actual
+`runner.environment` and `runner.arch` for setup and downstream checks.
+Verify that artifacts needed by dependent jobs remain available. Use full
+reruns if the retry cannot safely rebuild or reuse those prerequisites.
 
 ## Install a separate hosted workflow
 
@@ -56,7 +79,23 @@ jobs:
         with:
           workflow: test.yml
           run-id: ${{ github.event.workflow_run.id }}
+          retry: failed
 ~~~
+
+Additional inputs are optional. Keep them literal in the trusted workflow.
+
+- `pool-aliases` maps a pool name to its specific routing label, e.g.
+  `{"native":"mac-vm"}`. By default the job must request the pool name.
+  The job also needs the matching platform, ARM64 and Runski platform labels.
+- `dependent-checks` maps the displayed name of a hosted result check to
+  a list of prerequisite job names, e.g. `{"tests":["Build"]}`. Use it
+  only for checks on `ubuntu-slim` or `ubuntu-latest` that fail a dedicated
+  step named `Report failed prerequisite` when the named dependency fails.
+  At least one specified prerequisite must have disconnected. Failure in
+  any other step still blocks the retry.
+- `allow-main-push: 'true'` permits a test-only push to `main` if the
+  commit is still on that branch. Also allow that event in the controller's
+  job condition. PR and manual run freshness checks remain unchanged.
 
 The controller reads GitHub metadata using the job token. It checks the
 private repository identity, exact workflow path and ID, original attempt,
@@ -69,9 +108,7 @@ its result is uncertain.
 
 GitHub must finish the original run before the controller acts. A runner
 that disappears while a job is still queued, or between steps without
-a recorded interruption, may need a manual full rerun. Recovery starts
-from scratch on the original event and revision. The previous attempt
-remains visible in Actions. A partial retry may reuse old routing outputs,
-so choose **Re-run all jobs** for manual recovery.
+a recorded interruption, may need a manual full rerun. Recovery uses the
+original event and revision. The previous attempt remains visible in Actions.
 
 Run the offline tests with `python3 -IB actions/recover/test_recover.py`.
