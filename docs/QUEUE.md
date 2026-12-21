@@ -126,6 +126,14 @@ with:
   so that a faster initial check does not move the post-build recheck
   ahead of the next published report. The caller's build runners, queue
   order, reservation protocol and wait budget are unchanged.
+- **Confirm the Studio is online.** Set `require-new-report: true` to require
+  a signed report created after the current run or rerun started. This covers
+  shutdowns just after the coordinator reported idle workers. If the first
+  valid report predates the attempt, the router allows one publisher cycle
+  (up to 60 seconds within the existing wait budget) for another report.
+  It releases the admission lock while waiting. Missing, expired, untrusted
+  or unchanged reports select the caller's original runners. The default
+  is `false`. A worker lost after assignment still requires a new run.
 - **Ordering.** With `serial: true`, later attempts wait behind earlier
   active runs of the same caller workflow in the same repository. The
   selector orders by creation time and run ID. Explicit reruns use the

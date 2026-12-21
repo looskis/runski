@@ -11,6 +11,10 @@ on:
       share:
         type: string
         default: ''
+      require-new-report:
+        description: Require a verified forecast newer than the current workflow attempt.
+        type: boolean
+        default: false
       serial:
         type: boolean
         default: false
@@ -87,12 +91,13 @@ jobs:
       retry: ${{ steps.admission.outputs.retry }}
     steps:
       - id: admission
-        uses: looskis/runski/actions/reserve@5758436cbb73786d82806ea127d2ede118403a05
+        uses: looskis/runski/actions/reserve@d6f62925911bf5ecc6decdc7c2a67f14735f7f07
         with:
           plan: ${{ inputs.plan }}
           share: ${{ inputs.share }}
           priority: 'true'
           serial: ${{ inputs.serial }}
+          require-new-report: ${{ inputs.require-new-report }}
           max-wait: ${{ inputs.max-wait }}
           pass: ${{ inputs.attempt }}
           ticket: ${{ inputs.ticket }}
