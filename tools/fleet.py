@@ -37,7 +37,8 @@ def number(value, low, high):
 
 
 def config(data):
-    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image", "rosetta"}
+    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image", "rosetta",
+              "prepared", "warm"}
     require(isinstance(data, dict) and set(data) <= fields, "unknown fleet setting")
     repo = data["repository"]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo)
@@ -46,8 +47,17 @@ def config(data):
     require(data.setdefault("profile", "rust") in ("base", "rust", "web"), "invalid profile")
     require(data.setdefault("platform", "linux") in ("linux", "macos"), "invalid platform")
     require(isinstance(data.get("rosetta", False), bool), "rosetta must be a boolean")
+    require(isinstance(data.get("prepared", False), bool), "prepared must be a boolean")
+    if "warm" in data:
+        warm = data["warm"]
+        require(isinstance(warm, dict) and set(warm) <= {"disk", "workflow", "branch"} and data.get("prepared"),
+                "a warm cache disk needs a prepared pool, a disk limit and a workflow")
+        number(warm["disk"], 20, 2048)
+        require(re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", warm["workflow"])
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,99}", warm.setdefault("branch", "main")),
+                "invalid warm disk workflow or branch")
     if data["platform"] == "macos":
-        require("rosetta" not in data, "rosetta applies only to Linux pools")
+        require(not {"rosetta", "prepared", "warm"} & set(data), "Linux disk and rosetta settings require a Linux pool")
         require(data["profile"] != "web", "web profile requires Linux")
         require(re.fullmatch(r"ghcr\.io/cirruslabs/macos-[a-z0-9._-]+@sha256:[0-9a-f]{64}",
                              data.get("image", "")), "expected a digest-pinned macOS Tart image")
@@ -292,6 +302,10 @@ def command(cfg, host, name):
                 "--profile", cfg["profile"], "--lifetime", str(cfg["lifetime"])]
         if cfg.get("rosetta"):
             args.append("--rosetta")
+        if cfg.get("prepared"):
+            args.append("--prepared")
+        if cfg.get("warm"):
+            args += ["--warm-disk", str(cfg["warm"]["disk"])]
         if labels:
             args += ["--labels", labels]
     if cfg.get("local"):
@@ -314,6 +328,57 @@ def command(cfg, host, name):
             "/bin/bash -o pipefail -c " + shlex.quote(check)]
 
 
+def accepted(cfg, name, run, attempt):
+    """Whether this exact guest's job may set its pool's cache disk. None means GitHub is not done yet."""
+    def read(path, query):
+        done = subprocess.run(["gh", "api", "--hostname", "github.com", "--paginate", f"repos/{cfg['repository']}/{path}",
+                               "--jq", query], timeout=60, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True)
+        return [json.loads(line) for line in done.stdout.splitlines()]
+
+    warm, path = cfg["warm"], f"actions/runs/{run}/attempts/{attempt}"
+    # Pull request jobs can write the same request. Only a trusted event in the
+    # one chosen workflow, on the chosen branch of this repository, counts.
+    [row] = read(path, "{path, event, branch: .head_branch, source: .head_repository.full_name} | @json")
+    if (row["path"].split("@")[0] != warm["workflow"] or row["branch"] != warm["branch"]
+            or row["event"] not in ("push", "schedule", "workflow_dispatch")
+            or str(row["source"]).lower() != cfg["repository"].lower()):
+        return False
+    jobs = [job for job in read(path + "/jobs?per_page=100", ".jobs[] | {runner_name, status, conclusion} | @json")
+            if job["runner_name"] == name]
+    if len(jobs) != 1 or jobs[0]["status"] != "completed":
+        return None
+    return jobs[0]["conclusion"] == "success"
+
+
+def settle_warm(cfg, folder):
+    """Decide on cache disks that finished guests of this pool offered."""
+    waiting = []
+    for disk in (folder / "offers").glob(cfg["pool"] + ".*.raw"):
+        offer = disk.with_suffix(".offer")
+        age = time.time() - disk.stat().st_ctime
+        match = offer.is_file() and re.fullmatch(r"([1-9][0-9]{0,18}) ([1-9][0-9]{0,3})\n", offer.read_text())
+        if match:
+            waiting.append((int(match[1]), int(match[2]), age, disk, offer))
+        elif age > 900:  # Its supervisor stopped before it completed the offer.
+            disk.unlink()
+            offer.unlink(missing_ok=True)
+    # Oldest first, so the latest verified job decides.
+    for run, attempt, age, disk, offer in sorted(waiting):
+        try:
+            verdict = accepted(cfg, disk.stem, run, attempt)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            verdict = None
+        if verdict is None and age < 900:
+            continue
+        if verdict:
+            os.replace(disk, folder / (cfg["pool"] + ".raw"))
+        else:
+            disk.unlink()
+        offer.unlink()
+        print(f"{disk.stem}: {'kept' if verdict else 'discarded'} its cache disk", flush=True)
+
+
 class LocalOutput(threading.Thread):
     """Drain a supervisor pipe as it runs, retaining only the final marker."""
     def __init__(self, stream, cfg):
@@ -331,6 +396,59 @@ class LocalOutput(threading.Thread):
         except OSError:
             return
         self.clean = tail == self.marker
+
+
+def supervisor_env(cfg):
+    clean = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
+    if cfg.get("local"):
+        return dict(clean, PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+    return dict(clean, **{k: os.environ[k] for k in ("PATH", "SSH_AUTH_SOCK") if k in os.environ})
+
+
+class Refresh:
+    """Renew a local pool's prepared disk once a night, while none of its guests has a job."""
+    HOUR = 3
+
+    def __init__(self, cfg):
+        self.cfg = cfg if cfg.get("local") and cfg.get("prepared") else None
+        self.proc = self.output = self.day = None
+
+    def poll(self, busy):
+        now = time.localtime()
+        if self.proc:
+            if self.proc.poll() is not None:
+                self.finish()
+        elif self.cfg and not busy and now.tm_hour == self.HOUR and self.day != now.tm_yday:
+            self.day = now.tm_yday
+            name = self.cfg["pool"] + "." + secrets.token_hex(10)
+            self.proc = subprocess.Popen(command(self.cfg, self.cfg["hosts"][0], name) + ["--prepare-only"],
+                                         env=supervisor_env(self.cfg), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+            self.output = LocalOutput(self.proc.stdout, self.cfg)
+            self.output.start()
+
+    def finish(self):
+        self.output.join(timeout=5)
+        clean, code, self.proc = self.output.clean, self.proc.returncode, None
+        print(f"Prepared disk refresh exited {code}" + ("" if clean else ". Inspect its VM and private lab in /tmp"),
+              flush=True)
+        if not clean:
+            self.cfg = None
+
+    def stop(self):
+        if not self.proc:
+            return
+        for sig, seconds in ((signal.SIGTERM, 60), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(self.proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=seconds)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        self.finish()
 
 
 def registration_token(cfg):
@@ -413,11 +531,7 @@ class Slot:
                 f.flush()
                 os.fsync(f.fileno())
                 self.standby_stat = os.fstat(f.fileno())
-        clean_env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
-        if cfg.get("local"):
-            clean_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-        else:
-            clean_env.update({k: os.environ[k] for k in ("PATH", "SSH_AUTH_SOCK") if k in os.environ})
+        clean_env = supervisor_env(cfg)
         argv = command(cfg, self.host, self.name)
         if standby:
             argv.append("--standby")
@@ -574,6 +688,8 @@ def run(cfg, root, once, stop, prior=frozenset()):
         slot.retired = path
     target = len(slots) if once else cfg["idle"]
     failed = False
+    refresh = Refresh({} if once else cfg)
+    warm = Path.home() / "Library/Caches/dev.runski/linux/warm" if cfg.get("warm") and cfg.get("local") else None
     try:
         while not stop.is_set():
             if standby:
@@ -627,6 +743,12 @@ def run(cfg, root, once, stop, prior=frozenset()):
                        and records[owner.name].get("status") == "online")
             for s in slots:
                 s.reconcile(runners, records)
+            refresh.poll(any(runners.values()))
+            if warm:
+                try:
+                    settle_warm(cfg, warm)
+                except OSError:  # Never stop a pool over its cache.
+                    print(f"Inspect the cache disk offers under {warm}", file=sys.stderr)
             retired = {s.retired.stem for s in slots if s.retired}
             if once and retired:
                 raise RuntimeError("Not all slots are ready. Check the named registrations above.")
@@ -693,6 +815,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 interval = 60
             wait_for_refresh(stop, interval, watch)
     finally:
+        refresh.stop()
         if standby:
             slots.append(standby)
         if cfg.get("local"):
@@ -737,6 +860,7 @@ def main():
         require(len(cfg["hosts"]) == 1 and cfg["hosts"][0]["alias"] == "localhost",
                 "--local requires exactly one host with alias localhost")
         cfg["local"] = True
+    require(args.local or "warm" not in cfg, "a warm cache disk requires --local")
     if args.recover_after_reboot:
         cfg["recover_after_reboot"] = True
     if args.retire_expired:

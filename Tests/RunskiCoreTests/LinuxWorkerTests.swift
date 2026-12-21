@@ -25,6 +25,26 @@ final class LinuxWorkerTests: XCTestCase {
         XCTAssertThrowsError(try worker(labels: "RUNSKI-ROSETTA"))
     }
 
+    func testPreparedAndCacheDisksAreOperatorOptIns() throws {
+        func worker(_ name: String = "pool-1." + String(repeating: "a", count: 20), prepared: Bool = true,
+                    warm: Int = 0) throws -> LinuxWorker {
+            try LinuxWorker(url: "https://github.com/example/app", name: name, labels: "", cpus: 4, memory: 8,
+                            disk: 40, profile: "base", lifetime: 90, cache: "/tmp/fixture",
+                            prepared: prepared, warmDisk: warm)
+        }
+        func mode(_ worker: LinuxWorker, prepareOnly: Bool = false) -> [String] {
+            worker.environment(prepareOnly: prepareOnly).filter { $0.hasPrefix("RUNSKI_") }
+        }
+        XCTAssertEqual(mode(try worker(prepared: false)),
+                       ["RUNSKI_ROSETTA=0", "RUNSKI_MODE=worker", "RUNSKI_WARM_DISK=0"])
+        XCTAssertEqual(mode(try worker(warm: 60)),
+                       ["RUNSKI_ROSETTA=0", "RUNSKI_MODE=reuse", "RUNSKI_WARM_DISK=60"])
+        XCTAssertEqual(mode(try worker(), prepareOnly: true)[1], "RUNSKI_MODE=prepare")
+        XCTAssertThrowsError(try worker(prepared: false, warm: 60))
+        XCTAssertThrowsError(try worker("mac-01", warm: 60))
+        for size in [-1, 1, 19, 2049] { XCTAssertThrowsError(try worker(warm: size)) }
+    }
+
     func testWebProfileIsSeparateFromRustCapacity() throws {
         let web = try worker(profile: "web", labels: "pool-web,pool-web")
         XCTAssertEqual(web.arguments[2], "runski-linux,runski-linux-arm64,runski-web,pool-web")

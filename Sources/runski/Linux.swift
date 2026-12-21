@@ -15,14 +15,18 @@ extension Runski {
         @Option(help: "Guest toolset, base, rust or web.") var profile = "base"
         @Flag(help: "Use the Mac's installed Rosetta for x86_64 Linux executables.") var rosetta = false
         @Option(help: "Maximum minutes after provisioning, including queue and execution.") var lifetime = 120
-        @Option(help: "Operator-owned cache for verified downloads.") var cache: String?
+        @Option(help: "Operator-owned cache for verified downloads and prepared disks.") var cache: String?
+        @Flag(help: "Start from a private prepared disk. Build it when it is missing or a week old.") var prepared = false
+        @Flag(help: "Refresh that disk without a registration token or job, then exit.") var prepareOnly = false
+        @Option(help: "Attach a copy of the pool's cache disk with this limit in GiB. Requires --prepared.") var warmDisk = 0
 
         func run() throws {
             let home = FileManager.default.homeDirectoryForCurrentUser
             try LinuxWorker(url: url, name: name, labels: labels, cpus: cpus, memory: memory, disk: disk,
                             profile: profile, lifetime: lifetime,
                             cache: cache ?? home.appendingPathComponent("Library/Caches/dev.runski/linux").path,
-                            operatorHome: home, rosetta: rosetta).run()
+                            operatorHome: home, rosetta: rosetta, prepared: prepared || prepareOnly,
+                            warmDisk: warmDisk).run(prepareOnly: prepareOnly)
         }
     }
 }

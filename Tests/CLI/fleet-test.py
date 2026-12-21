@@ -417,6 +417,171 @@ class Fleet(unittest.TestCase):
         self.launch.assert_not_called()
 
 
+class CacheDisk(unittest.TestCase):
+    """Only a verified job on the chosen branch can change what later guests start with."""
+    WORKFLOW = ".github/workflows/warm.yml"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.offers = self.folder / "offers"
+        self.offers.mkdir()
+        self.cfg = fleet.config(self.settings())
+        self.run = dict(path=self.WORKFLOW, event="schedule", branch="main", source="example/app")
+        self.jobs = []
+        done = patch.object(fleet.subprocess, "run", side_effect=self.gh)
+        self.gh_calls = done.start()
+        self.addCleanup(done.stop)
+        output = patch.object(sys, "stdout", io.StringIO())
+        output.start()
+        self.addCleanup(output.stop)
+
+    def settings(self, **change):
+        return dict(dict(example(), hosts=[dict(alias="localhost", slots=2)], profile="web", prepared=True,
+                         warm=dict(disk=60, workflow=self.WORKFLOW)), **change)
+
+    def gh(self, args, **options):
+        self.assertEqual(args[:2], ["gh", "api"])
+        self.assertTrue(args[5].startswith("repos/example/app/actions/runs/"))
+        rows = self.jobs if "/jobs" in args[5] else [self.run]
+        return subprocess.CompletedProcess(args, 0, "\n".join(map(json.dumps, rows)).encode())
+
+    def offer(self, digit="1", request="900 1\n", data="new"):
+        name = "ci." + digit * 20
+        (self.offers / (name + ".raw")).write_text(data)
+        if request is not None:
+            (self.offers / (name + ".offer")).write_text(request)
+        self.jobs.append(dict(runner_name=name, status="completed", conclusion="success"))
+        return name
+
+    def settle(self):
+        fleet.settle_warm(self.cfg, self.folder)
+        disk = self.folder / "ci.raw"
+        return disk.read_text() if disk.exists() else None, len(list(self.offers.iterdir()))
+
+    def test_settings(self):
+        self.assertEqual(self.cfg["warm"]["branch"], "main")
+        args = fleet.command(dict(self.cfg, local=True), self.cfg["hosts"][0], "ci." + "1" * 20)
+        self.assertEqual(args[-3:], ["--prepared", "--warm-disk", "60"])
+        plain = fleet.command(fleet.config(example()), example()["hosts"][0] | dict(cpus=4, memory=8), "ci.x")
+        self.assertNotIn("--prepared", plain[-1])
+        mac = dict(platform="macos", profile="base", image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64)
+        for change in (dict(prepared=1), dict(prepared=False), dict(warm=60), dict(warm={}), mac,
+                       dict(warm=dict(disk=10, workflow=self.WORKFLOW)), dict(warm=dict(disk=60)),
+                       dict(warm=dict(disk=60, workflow="other/warm.yml")),
+                       dict(warm=dict(disk=60, workflow=".github/workflows/../../x.yml")),
+                       dict(warm=dict(disk=60, workflow=self.WORKFLOW, branch="a b")),
+                       dict(warm=dict(disk=60, workflow=self.WORKFLOW, extra=1))):
+            with self.subTest(change=change), self.assertRaises((ValueError, KeyError)):
+                fleet.config(self.settings(**change))
+        with patch.object(sys, "argv", ["fleet.py", "x.json", "--check"]), \
+             patch.object(Path, "read_text", return_value=json.dumps(self.settings())), \
+             self.assertRaisesRegex(ValueError, "--local"):
+            fleet.main()
+
+    def test_a_verified_job_replaces_the_disk(self):
+        (self.folder / "ci.raw").write_text("old")
+        self.offer()
+        self.assertEqual(self.settle(), ("new", 0))
+        self.gh_calls.reset_mock()
+        self.assertEqual(self.settle(), ("new", 0))
+        self.gh_calls.assert_not_called()
+
+    def test_every_other_job_is_discarded(self):
+        original = dict(self.run)
+        for change in (dict(event="pull_request"), dict(event="pull_request_target"), dict(event="workflow_run"),
+                       dict(branch="feature"), dict(source="fork/app"), dict(source=None),
+                       dict(path=".github/workflows/ci.yml")):
+            with self.subTest(change=change):
+                self.run = dict(original, **change)
+                self.offer()
+                self.assertEqual(self.settle(), (None, 0))
+        self.run = original
+        for conclusion in ("failure", "cancelled", None):
+            self.jobs = []
+            self.offer()
+            self.jobs[0]["conclusion"] = conclusion
+            self.assertEqual(self.settle(), (None, 0))
+
+    def test_waits_for_github_but_not_forever(self):
+        name = self.offer()
+        for rows in ([], [dict(self.jobs[0], status="in_progress", conclusion=None)],
+                     [dict(self.jobs[0], runner_name="ci." + "2" * 20)], self.jobs * 2):
+            self.jobs = rows
+            self.assertEqual(self.settle(), (None, 2))
+        self.gh_calls.side_effect = subprocess.TimeoutExpired("gh", 60)
+        self.assertEqual(self.settle(), (None, 2))
+        with patch.object(fleet.time, "time", return_value=time.time() + 901):
+            self.assertEqual(self.settle(), (None, 0))
+        self.assertFalse((self.offers / (name + ".raw")).exists())
+
+    def test_latest_run_wins_and_unfinished_offers_expire(self):
+        self.offer("1", "902 1\n", "newest")
+        self.offer("2", "901 3\n", "older")
+        self.offer("3", None, "unfinished")
+        self.offer("4", "../901 1\n", "malformed")
+        self.offer("5", "1000 1\n", "other pool")
+        for path in self.offers.glob("ci.5*"):
+            path.rename(path.with_name("other." + path.name[3:]))
+        self.assertEqual(self.settle(), ("newest", 5))
+        with patch.object(fleet.time, "time", return_value=time.time() + 901):
+            self.assertEqual(self.settle(), ("newest", 2))
+
+
+class NightlyRefresh(unittest.TestCase):
+    def setUp(self):
+        self.cfg = fleet.config(dict(example(), hosts=[dict(alias="localhost", slots=1)], prepared=True))
+        self.cfg["local"] = True
+        self.children = []
+        launch = patch.object(fleet.subprocess, "Popen", side_effect=self.start)
+        self.launch = launch.start()
+        self.addCleanup(launch.stop)
+        output = patch.object(sys, "stdout", io.StringIO())
+        output.start()
+        self.addCleanup(output.stop)
+        self.output = b"log\nRUNSKI_LINUX_CLEAN=1\n"
+
+    def start(self, args, **options):
+        self.assertEqual(args[-1], "--prepare-only")
+        self.assertEqual(options["stdin"], subprocess.DEVNULL)
+        self.assertEqual(set(options["env"]) - {"HOME", "USER", "LOGNAME"}, {"PATH"})
+        child = FakeChild(output=self.output)
+        child.returncode = 0
+        self.children.append(child)
+        return child
+
+    def poll(self, refresh, *, day=1, hour=3, busy=False):
+        now = time.struct_time((2026, 1, day, hour, 0, 0, 0, day, 0))
+        with patch.object(fleet.time, "localtime", return_value=now):
+            refresh.poll(busy)
+        return len(self.children)
+
+    def test_once_a_night_only_while_idle(self):
+        refresh = fleet.Refresh(self.cfg)
+        self.assertEqual(self.poll(refresh, hour=14), 0)
+        self.assertEqual(self.poll(refresh, busy=True), 0)
+        self.assertEqual(self.poll(refresh), 1)
+        self.assertEqual(self.poll(refresh, day=2), 1)  # The first is still running.
+        self.children[0].result = 0
+        self.poll(refresh)
+        self.assertEqual(self.poll(refresh), 1)
+        self.assertEqual(self.poll(refresh, day=2), 2)
+
+    def test_unconfirmed_cleanup_ends_refreshes(self):
+        self.output = b"interrupted\n"
+        refresh = fleet.Refresh(self.cfg)
+        self.poll(refresh)
+        self.children[0].result = 1
+        self.poll(refresh)
+        self.assertEqual(self.poll(refresh, day=2), 1)
+
+    def test_other_pools_never_refresh(self):
+        for change in (dict(prepared=False), dict(local=False)):
+            self.assertEqual(self.poll(fleet.Refresh(dict(self.cfg, **change))), 0)
+        self.assertEqual(self.poll(fleet.Refresh({})), 0)
+
+
 class Prewarm(unittest.TestCase):
     clean = b"RUNSKI_MACOS_CLEAN=1\n"
 

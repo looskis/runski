@@ -3,10 +3,12 @@ from hashlib import sha256
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 
@@ -36,24 +38,30 @@ class Selection(unittest.TestCase):
         self.marker.chmod(0o600)
 
     def run_selector(self, name=NAME, version=VERSION, profile="rust", *, ok=True):
-        # Keep Bash's argument numbering, including the optional tenth pin.
-        script = SCRIPT[SCRIPT.index("seed=\n"):SCRIPT.index("fetch() {")]
+        script = SCRIPT[SCRIPT.index("select_seed() {"):SCRIPT.index("fetch() {")]
         script = script.replace("pwd.getpwuid(uid).pw_dir", repr(str(self.home)))
         script = script.replace("/usr/bin/python3", '"$PYTHON"')
         with tempfile.TemporaryDirectory() as lab:
-            env = dict(lab=lab, name=name, profile=profile, PYTHON=sys.executable,
+            env = dict(lab=lab, name=name, profile=profile, rust=version or "", PYTHON=sys.executable,
                        PATH="/usr/bin:/bin", HOME=lab)
-            args = ["_"] * 10 + ([version] if version else [])
-            done = subprocess.run(["/bin/bash", "-ec", script + 'echo "$seed"', *args],
-                                  env=env, input=b"", timeout=5, capture_output=True)
-            self.assertEqual(done.returncode == 0, ok, done.stderr)
+            output = Path(lab) / "seed.tgz"
+
+            def bash(body):
+                return subprocess.run(["/bin/bash", "-ec", script + body], env=env, input=b"",
+                                      timeout=5, capture_output=True)
+
+            # Reading the pins never copies a bundle. Provisioning then copies
+            # the archive and verifies every byte against those same pins.
+            pins = bash('echo "$seed"')
+            self.assertFalse(output.exists())
+            seed = pins.stdout.decode().strip()
+            copied = bash('[[ -z $seed ]] || [[ $(select_seed "$lab/seed.tgz") == "$seed" ]]')
+            self.assertEqual(copied.returncode == 0, ok, copied.stderr)
             if ok:
-                output = Path(lab) / "seed.tgz"
-                if done.stdout.strip():
-                    self.assertEqual(output.read_bytes(), self.data)
-                else:
-                    self.assertFalse(output.exists())
-            return done.stdout.decode().strip()
+                self.assertEqual(pins.returncode, 0, pins.stderr)
+                self.assertEqual(output.read_bytes() if output.exists() else b"",
+                                 self.data if seed else b"")
+            return seed
 
     def test_default_and_unsupported_profiles_have_no_seed(self):
         for kwargs in ({"version": None}, {"name": NAME.upper()}, {"name": "build"},
@@ -140,7 +148,8 @@ class Guest(unittest.TestCase):
 
     def test_guest_shares_and_translation_handler(self):
         # Exercise the real guest guard against a synthetic mount table.
-        guard = SCRIPT[SCRIPT.index("shares=$(findmnt"):SCRIPT.index("sudo -n apt-get update")]
+        guard = SCRIPT[SCRIPT.index("shares=$(findmnt"):SCRIPT.index("\nGUEST\n}\n")]
+        self.assertLess(SCRIPT.index(guard), SCRIPT.index("sudo -n apt-get update"))
         self.assertLess(SCRIPT.index(guard), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
         allowed = "vz-rosetta /mnt/lima-rosetta virtiofs"
         handler = "enabled\ninterpreter /mnt/lima-rosetta/rosetta\nflags: OCF\n"
@@ -178,7 +187,11 @@ sudo() { [[ "$*" == "-n mount -o remount,ro /mnt/lima-rosetta" ]]; }
 
     def test_boundaries(self):
         subprocess.run(["/bin/bash", "-n"], input=SCRIPT.encode(), check=True)
-        self.assertLess(SCRIPT.index('worker bash -se --'), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
+        for step in ("worker bash -se --", "\n    boot ", "\n        mount_warm\n"):
+            self.assertLess(SCRIPT.index(step), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
+        # Every guest starts in one function, which ends with the boundary check.
+        self.assertEqual(SCRIPT.count("lima start "), 1)
+        self.assertLess(SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"), SCRIPT.rindex("offer_warm"))
         self.assertIn('worker bash -ec \'umask 077; cat > "$HOME/seed.tgz"\' <"$lab/seed.tgz"', SCRIPT)
         self.assertIn("mounts: []", SCRIPT)
         self.assertIn("--mount-none", SCRIPT)
@@ -251,6 +264,119 @@ assert sys.argv[1:] == ["--version", "1.100.0", "--prepare-image"]
     def test_reject_drift_and_extraction_failures(self):
         for fault in ("digest", "missing", "invalid"):
             self.invoke(fault=fault)
+
+
+class Disks(unittest.TestCase):
+    """Exercise the host's disk handling with a stubbed guest."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.cache, self.lab = self.root / "cache", self.root / "lab"
+        self.images, self.warm = self.cache / "images", self.cache / "warm"
+        for folder in (self.lab / "lima/ci", self.images, self.warm):
+            folder.mkdir(parents=True)
+
+    def bash(self, *functions, run, **env):
+        body = "set -euo pipefail\numask 077\n"
+        for name in functions:
+            body += re.search(rf"^{name}\(\) \{{\n.*?^\}}$", SCRIPT, re.M | re.S)[0] + "\n"
+        env = dict(cache=str(self.cache), images=str(self.images), lab=str(self.lab), key="k" * 40,
+                   LIMA_HOME=str(self.lab / "lima"), name=NAME, profile="web", warm="1",
+                   PATH="/usr/bin:/bin:/usr/sbin:/sbin", **env)
+        return subprocess.run(["/bin/bash", "-c", body + run], env=env, timeout=10,
+                              capture_output=True, text=True)
+
+    def image(self, name="k" * 40 + ".raw", days=0.0, data="disk"):
+        path = self.images / name
+        path.write_text(data)
+        stamp = time.time() - days * 86400
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def test_images_expire_so_guests_keep_receiving_updates(self):
+        for days, ok in ((0, True), (6.5, True), (7.5, False), (None, False)):
+            with self.subTest(days=days):
+                target = self.lab / "start.raw"
+                target.unlink(missing_ok=True)
+                self.image().unlink()
+                if days is not None:
+                    self.image(days=days)
+                done = self.bash("clone_image", run="clone_image")
+                self.assertEqual((done.returncode == 0, target.exists()), (ok, ok), done.stderr)
+
+    def test_a_new_image_replaces_the_old_one_and_prunes_unused_disks(self):
+        self.image(days=5, data="old")
+        unused, recent = self.image("a.raw", days=9), self.image("b.raw", days=3)
+        (self.lab / "lima/ci/disk").write_text("new")
+        stubs = "provision() { :; }; seal() { :; }; remove_guest() { :; }\n"
+        done = self.bash("build_image", run=stubs + "build_image")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        image = self.images / ("k" * 40 + ".raw")
+        self.assertEqual(image.read_text(), "new")
+        self.assertLess(time.time() - image.stat().st_mtime, 60)
+        self.assertEqual((unused.exists(), recent.exists()), (False, True))
+        # An interrupted build leaves the current disk alone.
+        done = self.bash("build_image", run=stubs + "seal() { return 1; }; build_image")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(image.read_text(), "new")
+
+    def test_each_guest_gets_a_private_copy_of_its_own_pools_cache_disk(self):
+        disk = self.lab / "lima/_disks/warm/datadisk"
+        size = 1024 ** 3
+
+        def attach():
+            disk.unlink(missing_ok=True)
+            done = self.bash("attach_warm", run="attach_warm")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(disk.stat().st_size, size)
+            with disk.open("rb") as stream:
+                return stream.read(5)
+
+        def save(name, length=size):
+            with (self.warm / name).open("wb") as stream:
+                stream.write(b"saved")
+                stream.truncate(length)
+
+        self.assertEqual(attach(), bytes(5))
+        self.assertLess(disk.stat().st_blocks * 512, 1024 ** 2)
+        save("other.raw")
+        self.assertEqual(attach(), bytes(5))
+        save("build.raw")
+        self.assertEqual(attach(), b"saved")
+        disk.write_bytes(b"changed by a job")
+        with (self.warm / "build.raw").open("rb") as stream:
+            self.assertEqual(stream.read(5), b"saved")
+        save("build.raw", size // 2)  # The operator changed the limit.
+        self.assertEqual(attach(), bytes(5))
+
+    def test_only_a_cleaned_disk_with_an_exact_request_is_offered(self):
+        disk = self.lab / "lima/_disks/warm/datadisk"
+        disk.parent.mkdir(parents=True)
+        offers = self.warm / "offers"
+        for request, scrub, ok in (("123 1", 0, True), ("123 1", 1, False), ("", 0, False), ("123", 0, False),
+                                   ("0 1", 0, False), ("123 1 2", 0, False), ("../a 1", 0, False),
+                                   ("123 1\n456 1", 0, False)):
+            with self.subTest(request=request, scrub=scrub):
+                disk.write_text("cache")
+                stubs = ('worker() { printf "%s\\n" "$REQUEST"; }; guest() { cat >/dev/null; return "$SCRUB"; }; '
+                         "lima() { :; }\n")
+                done = self.bash("offer_warm", run=stubs + "offer_warm", REQUEST=request, SCRUB=str(scrub))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                found = sorted(path.name for path in offers.glob("*"))
+                self.assertEqual(found, [NAME + ".offer", NAME + ".raw"] if ok else [])
+                if ok:
+                    self.assertEqual((offers / found[0]).read_text(), request + "\n")
+                    self.assertEqual((offers / found[0]).stat().st_mode & 0o777, 0o600)
+                    for name in found:
+                        (offers / name).unlink()
+
+    def test_a_disk_that_fails_to_start_is_not_used_again(self):
+        for code, kept in ((0, True), (1, False), (130, True)):
+            path = self.image()
+            done = self.bash("cleanup", run=f"remove_guest() {{ :; }}; suspect='{path}'; (exit {code}) || cleanup; cleanup")
+            self.assertEqual((done.returncode, path.exists()), (code, kept), done.stderr)
 
 
 if __name__ == "__main__":
