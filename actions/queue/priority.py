@@ -18,6 +18,8 @@ PASSES = 6
 POLL = 15
 RECHECK = 135
 LAST_DISPATCH = plan.STARTUP + plan.REPORT_MARGIN
+# The publisher normally refreshes after 45 seconds, on a 15-second poll.
+REPORT_CYCLE = 60
 
 
 def spread(tasks, free, pair=None, idle_only=frozenset()):
@@ -155,6 +157,8 @@ def query(stage, read):
 def allocate(env):
     step = env.get("QUEUE_PASS", "1")
     plan.valid(re.fullmatch(r"[1-6]", step) and env["QUEUE_SERIAL"] in ("true", "false"))
+    require_new = env.get("QUEUE_REQUIRE_NEW_REPORT", "false")
+    plan.valid(require_new in ("true", "false"))
     limit, attempt = wait_limit(env), int(step)
     handoff = handoff_seconds(env)
     now = int(time.time())
@@ -164,6 +168,19 @@ def allocate(env):
     if attempt > 1:
         _, original, last, _ = ticket(env["QUEUE_TICKET"])
         plan.valid(original == deadline and ts >= last)
+
+    # A coordinator can go offline right after publishing an idle report.
+    # Wait outside the admission lock for one new environment snapshot.
+    # Never use a ticket or an earlier attempt as proof the host is online.
+    if require_new == "true" and ts <= began:
+        now = int(time.time())
+        if attempt > 1 or deadline - now <= plan.STARTUP:
+            print("::notice::No report newer than this attempt. Using original runners.")
+            return {}
+        wake = min(deadline - plan.STARTUP, max(now, ts + REPORT_CYCLE))
+        print("::notice::Rechecking for a signed report newer than this attempt.")
+        return {"retry": json.dumps([wake, deadline, ts, 0], separators=(",", ":"))}
+    if attempt > 1:
         # The previous run may finish before the environment refreshes.
         if ts == last and not older:
             return retry(older, 45, int(time.time()), deadline, attempt, ts)

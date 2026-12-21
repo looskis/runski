@@ -13,6 +13,10 @@ on:
       share:
         type: string
         default: ''
+      require-new-report:
+        description: Require a verified forecast newer than the current workflow attempt.
+        type: boolean
+        default: false
       serial:
         type: boolean
         default: false
@@ -51,6 +55,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
       attempt: 1
@@ -66,6 +71,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
       attempt: 2
@@ -82,6 +88,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
       attempt: 3
@@ -98,6 +105,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
       attempt: 4
@@ -114,6 +122,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
       attempt: 5
@@ -130,6 +139,7 @@ jobs:
       plan: ${{ inputs.plan }}
       share: ${{ inputs.share }}
       serial: ${{ inputs.serial }}
+      require-new-report: ${{ inputs.require-new-report }}
       handoff-seconds: ${{ inputs.handoff-seconds }}
       max-wait: ${{ inputs.max-wait }}
       attempt: 6

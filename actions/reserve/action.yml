@@ -22,6 +22,9 @@ inputs:
   priority:
     description: Request the entire compatible plan before assigning workers.
     default: 'false'
+  require-new-report:
+    description: In priority mode, require a report newer than the current workflow attempt.
+    default: 'false'
   serial:
     description: Respect all older live runs of the same caller workflow.
     default: 'false'
@@ -54,6 +57,7 @@ runs:
         QUEUE_LIMIT: ${{ inputs.max-wait }}
         QUEUE_AFTER: ${{ inputs.after }}
         QUEUE_PRIORITY: ${{ inputs.priority }}
+        QUEUE_REQUIRE_NEW_REPORT: ${{ inputs.require-new-report }}
         QUEUE_SERIAL: ${{ inputs.serial }}
         QUEUE_HANDOFF_SECONDS: ${{ inputs.handoff-seconds }}
         QUEUE_PASS: ${{ inputs.pass }}
