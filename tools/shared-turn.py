@@ -44,7 +44,14 @@ def config(value):
     require(len({k.lower() for k in value}) == len(value))
     for repo, spec in value.items():
         forecast["repository"](repo)
-        require(isinstance(spec, dict) and set(spec) == {"workflow", "seconds"})
+        require(isinstance(spec, dict) and set(spec) - {"hosted-jobs"} == {"workflow", "seconds"})
+        if "hosted-jobs" in spec:
+            labels = spec["hosted-jobs"]
+            require(isinstance(labels, dict) and 1 <= len(labels) <= 64)
+            for name, label in labels.items():
+                require(isinstance(name, str) and 0 < len(name.strip()) <= 255
+                        and isinstance(label, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}", label)
+                        and label.lower() != "self-hosted")
         require(re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.ya?ml", spec["workflow"]))
         require(number(spec["seconds"]) <= 3600)
     return value
@@ -111,7 +118,7 @@ def candidates(repo, spec, now):
     return [v for v in (eligible(r, repo, spec, now) for r in rows) if v]
 
 
-def current(owner, configs):
+def current(owner, configs, check_jobs=True):
     repo = owner["repo"]
     row = read(repo, "/actions/runs/" + str(number(owner["run"])))
     require(identity(row, repo, configs[repo]) == owner)
@@ -123,13 +130,45 @@ def current(owner, configs):
         require(bool(row["conclusion"]))
         return False
     require(row["status"] in ACTIVE and row["conclusion"] is None)
-    return True
+    expected = configs[repo].get("hosted-jobs")
+    return not (check_jobs and expected and hosted_only(owner, job_list(owner), expected))
 
 
-def bypassed(entry):
+def job_list(entry):
     data = read(entry["repo"], f"/actions/runs/{entry['run']}/attempts/1/jobs?per_page=100")
     jobs = data["jobs"]
-    require(isinstance(jobs, list) and len(jobs) == data["total_count"])
+    require(isinstance(jobs, list) and type(data["total_count"]) is int and len(jobs) == data["total_count"])
+    return jobs
+
+
+def hosted_only(entry, jobs, expected):
+    """Require positive placement evidence for every possible Studio assignment."""
+    seen = set()
+    for job in jobs:
+        if not isinstance(job, dict) or not isinstance(job.get("name"), str):
+            return False
+        labels = job.get("labels")
+        if (not isinstance(labels, list) or any(not isinstance(label, str) or
+                label.lower() == "self-hosted" for label in labels)):
+            return False
+        name = job["name"]
+        if name not in expected:
+            continue
+        if (name in seen or labels != [expected[name]] or
+                type(job.get("run_id")) is not int or job["run_id"] != entry["run"] or
+                type(job.get("run_attempt")) is not int or job["run_attempt"] != 1 or
+                job.get("status") not in ("queued", "in_progress", "completed") or
+                job.get("conclusion") == "skipped"):
+            return False
+        seen.add(name)
+    return bool(expected) and seen == expected.keys()
+
+
+def bypassed(entry, spec=None):
+    jobs = job_list(entry)
+    require(all(isinstance(j, dict) for j in jobs))
+    if spec and spec.get("hosted-jobs") and hosted_only(entry, jobs, spec["hosted-jobs"]):
+        return True
     # A forced hosted dispatch skips the entire reusable selector.
     if any(j["name"] == ROUTE and j["conclusion"] == "skipped" for j in jobs):
         return True
@@ -151,8 +190,8 @@ def choose(configs, owner, now, ignored):
     for entry in pending:
         key = entry["repo"], entry["run"]
         if entry != owner and key not in ignored:
-            if current(entry, configs):
-                skip = bypassed(entry)
+            if current(entry, configs, check_jobs=False):
+                skip = bypassed(entry, configs[entry["repo"]])
                 if skip is None:
                     # Allow the oldest run one dispatch interval to expose its
                     # selector. Other workflows can proceed after that.

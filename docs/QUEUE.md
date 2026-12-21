@@ -270,9 +270,32 @@ creation time, then run ID. A brief grace period lets GitHub expand the
 selector. A skipped selector, a fork, Dependabot or a later attempt cannot
 obtain a turn. When occupied, the coordinator checks the exact owner every
 12 seconds. A durable owner record survives restarts, missing list entries
-and API errors. A new owner requires confirmation that the first attempt
-ended. A hosted fallback after admission can hold the turn until the end of
-that attempt.
+and API errors. By default it keeps the turn until the first attempt ends.
+
+If a workflow can fall back to GitHub after receiving a turn, you can
+release it as soon as GitHub confirms hosted placement. In the private
+configuration, list **every job that could use a Studio worker** with its
+exact displayed name and single hosted fallback label. For example, a
+workflow whose only routed jobs are `build` and `mac` can use this entry.
+
+~~~json
+{
+  "example/client": {
+    "workflow": "source-checks.yml",
+    "seconds": 220,
+    "hosted-jobs": {"build": "ubuntu-latest", "mac": "macos-15"}
+  }
+}
+~~~
+
+The operator checks the first attempt's job inventory when selecting or
+renewing that owner. Every configured job must appear once and have a
+confirmed hosted label. Any self-hosted assignment vetoes early release.
+Missing, ambiguous or incomplete placement keeps the existing turn.
+A fully hosted run also stays out of the queue after a restart. Keep the
+mapping in sync when adding or renaming routed jobs. Omit it if placement
+cannot be confirmed this way. This adds up to one job-list read per
+12-second owner check during an active run.
 
 Only the owning repository receives its exact run ID in the signed
 `RUNSKI_TURN` environment variable. Other callers receive an idle or waiting
