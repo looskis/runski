@@ -1080,10 +1080,48 @@ class IdleExpiry(unittest.TestCase):
             self.assertFalse(proof.matches(dict(self.row, os=os_name)))
 
     def test_refuse_duplicate_inventory(self):
-        for duplicate in (dict(self.row, id=24), dict(self.row, name="ci.new")):
-            self.api.return_value = b"\n".join(json.dumps(x).encode() for x in (self.row, duplicate))
-            with self.assertRaises(ValueError):
+        for rows in ([self.row, dict(self.row, id=76)], [self.row, dict(self.row, name="ci." + "c" * 20)]):
+            page = json.dumps(dict(total_count=2, runners=rows)).encode()
+            with patch.object(fleet.READER, "get", return_value=page), self.assertRaises(ValueError):
                 fleet.registrations("example/app", "ci.")
+
+
+class ConditionalReads(unittest.TestCase):
+    def test_unchanged_answers_reuse_the_last_body(self):
+        replies = []
+
+        def gh(args, **options):
+            self.assertEqual(options["stderr"], subprocess.DEVNULL)
+            self.calls.append(args[5:])
+            status, tag, body = replies.pop(0)
+            head = f"HTTP/2.0 {status}\nEtag: {tag}\r\nX-Other: 1\r\n\r\n" if status else ""
+            return subprocess.CompletedProcess(args, 0 if status.startswith("200") else 1, (head + body).encode())
+
+        self.calls = []
+        reader = fleet.Reader()
+        with patch.object(fleet.subprocess, "run", side_effect=gh):
+            replies += [("200 OK", 'W/"a"', "one"), ("304 Not Modified", 'W/"a"', ""), ("200 OK", 'W/"b"', "two"),
+                        ("304 Not Modified", 'W/"b"', "")]
+            self.assertEqual([reader.get("repos/a/b") for _ in range(4)], [b"one", b"one", b"two", b"two"])
+            self.assertEqual(self.calls, [["repos/a/b"]] + [["repos/a/b", "--header", f'If-None-Match: W/"{tag}"']
+                                                             for tag in "aab"])
+            for reply in (("403 Forbidden", '"c"', "{}"), ("500 Error", '"c"', ""), ("", "", "")):
+                replies.append(reply)
+                with self.assertRaises(OSError):
+                    reader.get("repos/a/b")
+            replies.append(("304 Not Modified", '"x"', ""))
+            with self.assertRaises(OSError):  # Never seen before, so there is no body to reuse.
+                reader.get("repos/a/other")
+
+    def test_inventory_needs_every_page(self):
+        def page(path):
+            number = int(path.rsplit("=", 1)[1])
+            rows = [dict(name=f"ci.{number}-{i}", id=number * 1000 + i, busy=i == 0) for i in range(100 if number < 3 else 5)]
+            return json.dumps(dict(total_count=205, runners=rows)).encode()
+        with patch.object(fleet.READER, "get", side_effect=page):
+            rows = fleet.inventory("example/app", "ci.")
+            self.assertEqual((len(rows), sum(rows.values())), (205, 3))
+            self.assertEqual(len(fleet.registrations("example/app", "ci.2-")), 100)
 
 
 class LocalProtocol(unittest.TestCase):
@@ -1095,7 +1133,7 @@ class LocalProtocol(unittest.TestCase):
 set -eu
 case "$*" in
   *registration-token*) echo sample-registration ;;
-  *per_page*) ;;
+  *per_page*) printf 'HTTP/2.0 200 OK\nEtag: "1"\r\n\r\n{"total_count":0,"runners":[]}' ;;
   *) exit 1 ;;
 esac
 """)

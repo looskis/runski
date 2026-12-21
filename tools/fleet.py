@@ -200,28 +200,60 @@ def locked(root, pool, cfg=None):
         yield prior
 
 
+class Reader:
+    """Read GitHub through gh. An unchanged answer uses none of the hourly requests."""
+    def __init__(self):
+        self.answers = {}
+
+    def get(self, path):
+        tag, body, _ = self.answers.get(path, (None, None, 0))
+        done = subprocess.run(["gh", "api", "--hostname", "github.com", "--include", path,
+                               *(["--header", "If-None-Match: " + tag] if tag else [])],
+                              timeout=30, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL)
+        head, _, latest = done.stdout.partition(b"\r\n\r\n")
+        status, *fields = head.decode("latin-1").splitlines() or [""]
+        if done.returncode == 0 and re.fullmatch(r"HTTP/[0-9.]+ 200\b.*", status):
+            tag, body = next((f[6:] for f in fields if f.lower().startswith("etag: ")), None), latest
+        elif not (tag and re.fullmatch(r"HTTP/[0-9.]+ 304\b.*", status)):
+            raise OSError("GitHub read failed")
+        now = time.monotonic()
+        self.answers[path] = tag, body, now
+        for old in [key for key, value in list(self.answers.items()) if now - value[2] > 1800]:
+            self.answers.pop(old, None)
+        return body
+
+
+READER = Reader()
+
+
+def runner_rows(repo):
+    rows = []
+    for page in range(1, 101):
+        data = json.loads(READER.get(f"repos/{repo}/actions/runners?per_page=100&page={page}"))
+        rows += data["runners"]
+        if len(rows) >= data["total_count"] or not data["runners"]:
+            return rows
+    raise ValueError("incomplete runner inventory")
+
+
 def api(repo, path, method, query):
     result = subprocess.run(["gh", "api", "--hostname", "github.com", "--method", method,
-                             "repos/" + repo + "/actions/runners" + path, *(["--jq", query] if query else []),
-                             *(["--paginate"] if method == "GET" and path.startswith("?") else [])],
+                             "repos/" + repo + "/actions/runners" + path, *(["--jq", query] if query else [])],
                             timeout=30, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=True)
     return result.stdout.strip()
 
 
 def inventory(repo, prefix):
-    rows = api(repo, "?per_page=100", "GET", '.runners[] | [.name, .busy] | @tsv')
-    return {name: busy == "true" for line in rows.decode().splitlines()
-            for name, busy in [line.split("\t")] if name.startswith(prefix)}
+    return {row["name"]: row["busy"] for row in runner_rows(repo) if row["name"].startswith(prefix)}
 
 
 def registrations(repo, prefix):
     # Reject duplicates even across pages. Never pick an ID by name after expiry.
-    rows = api(repo, "?per_page=100", "GET", ".runners[] | @json")
     seen = set()
     records = {}
-    for line in rows.splitlines():
-        row = json.loads(line)
+    for row in runner_rows(repo):
         name, rid = row["name"], row["id"]
         require(isinstance(name, str) and type(rid) is int and rid > 0
                 and rid not in seen and name not in records and type(row["busy"]) is bool,
