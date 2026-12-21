@@ -20,6 +20,8 @@ RECHECK = 135
 LAST_DISPATCH = plan.STARTUP + plan.REPORT_MARGIN
 # The publisher normally refreshes after 45 seconds, on a 15-second poll.
 REPORT_CYCLE = 60
+# Leave time for the shared coordinator to observe a new run on its next poll.
+TURN_RECHECK = 18
 
 
 def spread(tasks, free, pair=None, idle_only=frozenset()):
@@ -64,7 +66,26 @@ def handoff_seconds(env):
     return int(raw)
 
 
-def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, handoff=0):
+def shared_turn(env, began, now, attempt):
+    """Return the authenticated timestamp and seconds to wait (zero for this run)."""
+    issued, state = plan.forecast(env["QUEUE_TURN"], env["GITHUB_REPOSITORY"],
+                                  env["QUEUE_KEY"], now, 0)
+    plan.valid(len(state) == 1)
+    name, values = next(iter(state.items()))
+    if name == "waiting":
+        plan.valid(len(values) == 1 and 1 <= values[0] <= 120)
+        return issued, max(TURN_RECHECK, values[0] - max(0, now - issued))
+    plan.valid(values == [0])
+    if name == "idle":
+        return issued, TURN_RECHECK
+    plan.valid(re.fullmatch(r"turn-[1-9][0-9]{0,18}", name))
+    if name != "turn-" + env["GITHUB_RUN_ID"]:
+        return issued, TURN_RECHECK if attempt == 1 else REPORT_CYCLE
+    plan.valid(issued >= began - 1)
+    return issued, 0
+
+
+def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, handoff=0, turn_delay=0):
     """The time limit is shared by every pass, including time already queued."""
     budget = max(0, deadline - now)
     if budget <= plan.STARTUP or attempt >= PASSES:
@@ -74,7 +95,9 @@ def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, han
     # the remaining budget, earlier retries reserve time for a fresh job.
     pauses_left = PASSES - attempt
     remaining = budget - min(LAST_DISPATCH, max(plan.STARTUP, budget // 3))
-    if older and handoff:
+    if turn_delay:
+        seconds = turn_delay
+    elif older and handoff:
         # Keep polling this run outside the admission lock. A fixed recheck
         # can dispatch a selector just before the old worker is replaced.
         seconds = remaining
@@ -95,7 +118,7 @@ def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, han
     # Leave room in the last passes for a worker which stays busy.
     seconds = min(remaining, max(seconds, remaining - 180 * (pauses_left - 1)))
     wake = now + seconds
-    reason = f"earlier run {older}" if older else "worker replenishment"
+    reason = "shared Studio turn" if turn_delay else f"earlier run {older}" if older else "worker replenishment"
     print(f"::notice::Waiting for {reason}, up to {seconds}s this pass. {budget}s left in total.")
     return {"retry": json.dumps([wake, deadline, ts, older], separators=(",", ":"))}
 
@@ -159,28 +182,43 @@ def allocate(env):
     plan.valid(re.fullmatch(r"[1-6]", step) and env["QUEUE_SERIAL"] in ("true", "false"))
     require_new = env.get("QUEUE_REQUIRE_NEW_REPORT", "false")
     plan.valid(require_new in ("true", "false"))
+    shared = env.get("QUEUE_SHARED_TURN", "false")
+    plan.valid(shared in ("true", "false"))
+    if shared == "true" and env["GITHUB_RUN_ATTEMPT"] != "1":
+        return {}
     limit, attempt = wait_limit(env), int(step)
     handoff = handoff_seconds(env)
     now = int(time.time())
     ts, pools = plan.forecast(env["QUEUE_FORECAST"], env["GITHUB_REPOSITORY"], env["QUEUE_KEY"], now, 0)
-    began, older = query("Workflow order", lambda: order.position(env, int(time.time())))
+    # The Studio orders all participating runs. Only read our own run here,
+    # so an earlier GitHub-hosted retry cannot block a free Studio.
+    ordering = dict(env, QUEUE_SERIAL="false") if shared == "true" else env
+    began, older = query("Workflow order", lambda: order.position(ordering, int(time.time())))
     deadline = began + limit
     if attempt > 1:
         _, original, last, _ = ticket(env["QUEUE_TICKET"])
         plan.valid(original == deadline and ts >= last)
+
+    if shared == "true":
+        now = int(time.time())
+        issued, delay = shared_turn(env, began, now, attempt)
+        if delay:
+            return retry(0, 0, now, deadline, attempt, ts, turn_delay=delay)
 
     # A coordinator can go offline right after publishing an idle report.
     # Wait outside the admission lock for one new environment snapshot.
     # Never use a ticket or an earlier attempt as proof the host is online.
     if require_new == "true" and ts <= began:
         now = int(time.time())
-        if attempt > 1 or deadline - now <= plan.STARTUP:
+        # An early turn recheck can precede the normal capacity refresh.
+        if (attempt >= PASSES or deadline - now <= plan.STARTUP or
+                (attempt > 1 and (shared == "false" or now >= ts + REPORT_CYCLE))):
             print("::notice::No report newer than this attempt. Using original runners.")
             return {}
         wake = min(deadline - plan.STARTUP, max(now, ts + REPORT_CYCLE))
         print("::notice::Rechecking for a signed report newer than this attempt.")
         return {"retry": json.dumps([wake, deadline, ts, 0], separators=(",", ":"))}
-    if attempt > 1:
+    if attempt > 1 and shared == "false":
         # The previous run may finish before the environment refreshes.
         if ts == last and not older:
             return retry(older, 45, int(time.time()), deadline, attempt, ts)
@@ -191,6 +229,8 @@ def allocate(env):
     claims = query("Reservations", lambda: reservations.reservations(env, int(time.time())))
     now = int(time.time())
     plan.valid(-15 <= now - ts <= plan.MAX_AGE)
+    if shared == "true":
+        plan.valid(-15 <= now - issued <= plan.MAX_AGE)
     free = admit.available(pools, claims)
     routes, counts, eta = spread(tasks, free, pair, idle_only)
     if not counts or (limit and now >= deadline):

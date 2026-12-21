@@ -32,6 +32,104 @@ class Priority(unittest.TestCase):
     def allocate(self, slots, **kw):
         return p.allocate(dict(self.env, QUEUE_FORECAST=report({"big": slots}, self.clock.return_value), **kw))
 
+    def test_shared_turn_replaces_predecessor_scan_only_for_opted_in_runs(self):
+        grant = report({"turn-101": [0]})
+        self.assertIn("receipt", self.allocate([0], QUEUE_TURN="{}", QUEUE_SHARED_TURN="false"))
+        self.assertEqual(self.order.call_args[0][0]["QUEUE_SERIAL"], "true")
+        self.env.update(QUEUE_SHARED_TURN="true", QUEUE_TURN=grant)
+        self.assertIn("receipt", self.allocate([0]))
+        self.assertEqual(self.order.call_args[0][0]["QUEUE_SERIAL"], "false")
+        self.assertEqual(self.env["QUEUE_SERIAL"], "true")
+        self.order.reset_mock()
+        self.claims.reset_mock()
+        self.assertEqual(self.allocate([0], GITHUB_RUN_ATTEMPT="2"), {})
+        self.order.assert_not_called()
+        self.claims.assert_not_called()
+
+    def test_shared_turn_rejects_bad_signature_scope_timestamp_and_shape(self):
+        self.env["QUEUE_SHARED_TURN"] = "true"
+        grant = {"turn-101": [0]}
+        for raw in ("{}", report(grant).replace("101", "102"), report(grant, repo="other/project"),
+                    report(grant, NOW + 16), report(grant, NOW - 76), report(grant, NOW - 2),
+                    report({"turn-101": [1]}), report({"turn-101": [0, 0]}), report({"turn-0": [0]}),
+                    report({"other": [0]}), report({"idle": [1]}), report({"waiting": [0]}),
+                    report({"waiting": [121]}), report({"turn-101": [0], "waiting": [1]})):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.allocate([0], QUEUE_TURN=raw)
+        with self.assertRaises(KeyError):
+            self.allocate([0])
+        with self.assertRaises(ValueError):
+            self.allocate([0], QUEUE_SHARED_TURN="1")
+        self.claims.assert_not_called()
+        self.assertIn("receipt", self.allocate([0], QUEUE_TURN=report(grant, NOW-1)))
+
+    def test_shared_turn_never_replaces_capacity_pins_or_reservations(self):
+        self.env.update(QUEUE_SHARED_TURN="true", QUEUE_TURN=report({"turn-101": [0]}))
+        self.assertIn("retry", self.allocate([60]))
+        self.assertEqual(self.allocate([60], QUEUE_LIMIT="0"), {})
+        with self.assertRaises(ValueError):
+            p.allocate(dict(self.env, QUEUE_FORECAST=report({"big": [0]}, NOW-76)))
+        self.claims.return_value = [{"counts": {"big": 1}}]
+        self.assertIn("retry", self.allocate([0]))
+        self.claims.return_value = []
+        plan = json.loads(self.env["QUEUE_PLAN"])
+        plan["build"]["pin"] = {"path": "tool.toml", "sha256": "d"*64}
+        with patch.object(p.plan, "matches", return_value=False):
+            self.assertEqual(self.allocate([0], QUEUE_PLAN=json.dumps(plan), GITHUB_SHA="a"*40,
+                                           QUEUE_TOKEN="stub"), {})
+        self.assertIn("receipt", self.allocate([0], QUEUE_LIMIT="0"))
+
+    def test_shared_turn_must_still_be_fresh_after_inventory_reads(self):
+        self.order.return_value = (NOW-100, 0)
+        self.claims.side_effect = lambda *_: self.advance(2) or []
+        with self.assertRaises(ValueError):
+            self.allocate([0], QUEUE_SHARED_TURN="true", QUEUE_TURN=report({"turn-101": [0]}, NOW-74))
+
+    def test_wait_for_shared_turn_then_confirm_capacity_on_same_snapshot(self):
+        self.env.update(QUEUE_SHARED_TURN="true", QUEUE_FORECAST=report({"big": [0]}))
+        for state, delay in [({"waiting": [75]}, 75), ({"turn-102": [0]}, 18), ({"idle": [0]}, 18)]:
+            response = p.allocate(dict(self.env, QUEUE_TURN=report(state)))
+            self.assertEqual(list(response), ["retry"])
+            self.assertEqual(p.ticket(response["retry"]), [NOW+delay, NOW+600, NOW, 0])
+        self.claims.assert_not_called()
+        self.sleep.assert_not_called()
+        self.advance(20)
+        # The signed turn and capacity have independent publication clocks.
+        again = dict(self.env, QUEUE_TICKET=response["retry"], QUEUE_PASS="2")
+        self.assertIn("retry", p.allocate(dict(again, QUEUE_TURN=report({"turn-102": [0]}, NOW+20))))
+        self.assertIn("receipt", p.allocate(dict(again, QUEUE_TURN=report({"turn-101": [0]}, NOW+20))))
+
+    def test_early_shared_turn_still_needs_new_capacity_if_required(self):
+        self.env.update(QUEUE_SHARED_TURN="true", QUEUE_REQUIRE_NEW_REPORT="true",
+                        QUEUE_FORECAST=report({"big": [0]}), QUEUE_TURN=report({"idle": [0]}))
+        first = p.allocate(self.env)["retry"]
+        p.pause(dict(self.env, QUEUE_TICKET=first))
+        self.assertEqual(self.clock.return_value, NOW+18)
+        self.env.update(QUEUE_PASS="2", QUEUE_TICKET=first, QUEUE_TURN=report({"turn-101": [0]}, NOW+16))
+        second = p.allocate(self.env)["retry"]
+        self.claims.assert_not_called()
+        p.pause(dict(self.env, QUEUE_TICKET=second))
+        self.env.update(QUEUE_PASS="3", QUEUE_TICKET=second)
+        self.assertEqual(p.allocate(self.env), {})
+        self.assertIn("receipt", p.allocate(dict(self.env, QUEUE_FORECAST=report({"big": [0]}, NOW+50))))
+
+    def test_shared_wait_remains_bounded_and_does_not_restart_deadline(self):
+        self.env.update(QUEUE_SHARED_TURN="true", QUEUE_TURN=report({"waiting": [100]}))
+        self.assertEqual(self.allocate([0], QUEUE_LIMIT="0"), {})
+        for step in range(1, p.PASSES+1):
+            raw = report({"waiting": [100]}, self.clock.return_value)
+            reply = self.allocate([0], QUEUE_TURN=raw, QUEUE_PASS=str(step))
+            if not reply:
+                break
+            self.env["QUEUE_TICKET"] = reply["retry"]
+            wake, deadline, _, older = p.ticket(reply["retry"])
+            self.assertEqual((deadline, older), (NOW+600, 0))
+            self.assertLess(wake, deadline)
+            p.pause(self.env)
+        self.assertEqual(reply, {})
+        self.assertLessEqual(self.clock.return_value, NOW+600)
+        self.claims.assert_not_called()
+
     def test_transient_inventory_read_recovers_before_assignment(self):
         self.order.side_effect = [ValueError("temporarily inconsistent"), (NOW, 0)]
         self.assertIn("receipt", self.allocate([0]))
