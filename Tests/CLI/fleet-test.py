@@ -120,6 +120,34 @@ class Fleet(unittest.TestCase):
         self.assertEqual(fleet.run(self.cfg, self.root, True, Stop(3)), 1)
         self.assertIn("supervisor exited 124", self.stdout.getvalue())
 
+    def test_rosetta_is_an_explicit_linux_option(self):
+        for change in (dict(rosetta=1), dict(rosetta="false"), dict(rosetta=None),
+                       dict(labels=["RUNSKI-ROSETTA"]),
+                       dict(rosetta=True, platform="macos",
+                            image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                fleet.config(dict(example(), **change))
+        for setting in ({}, dict(rosetta=False), dict(rosetta=True)):
+            cfg = fleet.config(dict(example(), **setting))
+            expected = setting.get("rosetta", False)
+            remote = fleet.command(cfg, cfg["hosts"][0], "ci.test")
+            self.assertEqual("--rosetta" in shlex.split(remote[-1])[-1], expected)
+            local = fleet.command(dict(cfg, local=True), cfg["hosts"][0], "ci.test")
+            self.assertEqual("--rosetta" in local, expected)
+
+    def test_operator_can_pin_a_local_linux_binary(self):
+        cfg = dict(self.cfg, local=True)
+        host = cfg["hosts"][0]
+        with patch.dict(os.environ, RUNSKI_BIN="/opt/tools/runski"):
+            self.assertEqual(fleet.command(cfg, host, "ci.test")[0], "/opt/tools/runski")
+            self.assertNotIn("/opt/tools/runski", fleet.command(self.cfg, host, "ci.test")[-1])
+            self.assertTrue(fleet.command(dict(cfg, platform="macos", image="test"), host,
+                                          "ci.test")[0].endswith("/macos-worker.sh"))
+        with patch.dict(os.environ, RUNSKI_BIN="./runski"), self.assertRaises(ValueError):
+            fleet.command(cfg, host, "ci.test")
+        with self.assertRaises(ValueError):
+            fleet.config(dict(example(), RUNSKI_BIN="/opt/tools/runski"))
+
     def test_web_profile_linux_only_and_labels_are_reserved(self):
         cfg = fleet.config(dict(example(), profile="web"))
         self.assertEqual(fleet.run(cfg, self.root, True, Stop(3)), 0)

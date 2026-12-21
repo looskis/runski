@@ -47,6 +47,39 @@ native artifacts, use the same architecture and working directory for
 every consumer, including partial reruns. Leave an x64-only job on a
 compatible hosted runner. A Mac runner cannot claim a Linux job on its behalf.
 
+## Build amd64 images on Apple Silicon
+
+Use a dedicated Linux pool for jobs that must execute amd64 binaries. On
+a Mac with Rosetta for Linux already installed, pass `--rosetta` to
+`runski linux` or set `"rosetta": true` in a Linux fleet configuration.
+Check availability before starting the pool. This command should print
+`true` on the operator Mac.
+
+```bash
+swift -e 'import Virtualization; print(VZLinuxRosettaDirectoryShare.availability == .installed)'
+```
+
+The option is off by default. Runski never installs Rosetta or accepts
+its license. An opted-in worker requires the translation service and
+checks the Linux binfmt handler before registration. Only Apple's
+synthetic translator share is allowed, mounted read-only in the guest.
+Host directories, credentials and SSH agents remain unavailable.
+
+The guest is still Linux ARM64. Use its reserved `runski-rosetta` label
+and explicitly select the image architecture. No additional QEMU
+installer is needed.
+
+```yaml
+runs-on: [self-hosted, Linux, ARM64, runski-linux-arm64, runski-rosetta]
+steps:
+  - uses: actions/checkout@v4
+  - run: docker build --platform linux/amd64 -t app:ci .
+  - run: test "$(docker image inspect app:ci --format '{{.Architecture}}')" = amd64
+```
+
+To opt out, drain the pool, remove the option and adjust any workflow
+that requires the label. Do not advertise x64 for these workers.
+
 ## Prewarm a Rust pool
 
 To install the compiler and its development libraries before registration,

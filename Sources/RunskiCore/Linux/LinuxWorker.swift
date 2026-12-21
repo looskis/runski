@@ -1,12 +1,17 @@
 import Darwin
 import Foundation
+#if arch(arm64)
+import Virtualization
+#endif
 
 /// One disposable Linux registration. The host never accepts a Linux job itself.
 public struct LinuxWorker: Sendable {
     let arguments: [String]
+    let rosetta: Bool
 
     public init(url: String, name: String, labels: String, cpus: Int, memory: Int, disk: Int,
-                profile: String, lifetime: Int, cache: String, operatorHome: URL? = nil) throws {
+                profile: String, lifetime: Int, cache: String, operatorHome: URL? = nil,
+                rosetta: Bool = false) throws {
         guard url.range(of: #"\Ahttps://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+\z"#,
                         options: .regularExpression) != nil,
               ![".", ".."].contains(String(url.split(separator: "/").last ?? "")) else {
@@ -18,11 +23,12 @@ public struct LinuxWorker: Sendable {
         var tags = ["runski-linux", "runski-linux-arm64"]
         // Web guests have the Rust tools, but belong to a separate scheduling pool.
         if profile == "rust" || profile == "web" { tags.append("runski-\(profile)") }
+        if rosetta { tags.append("runski-rosetta") }
         for label in labels.split(separator: ",") {
             let tag = String(label)
             guard tag.range(of: #"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\z"#, options: .regularExpression) != nil,
                   !["macos", "windows", "x64", "x86", "arm", "runski-macos-arm64", "runski-rust",
-                    "runski-web", "self-hosted", "linux", "arm64"].contains(tag.lowercased()) else {
+                    "runski-web", "runski-rosetta", "self-hosted", "linux", "arm64"].contains(tag.lowercased()) else {
                 throw WorkerError("Invalid or reserved Linux runner label.")
             }
             if !tags.contains(where: { $0.lowercased() == tag.lowercased() }) { tags.append(tag) }
@@ -39,6 +45,7 @@ public struct LinuxWorker: Sendable {
            let pin = try Self.toolchain(in: home, pool: String(name.prefix { $0 != "." })) {
             args.append(pin)
         }
+        self.rosetta = rosetta
         arguments = args
     }
 
@@ -85,9 +92,14 @@ public struct LinuxWorker: Sendable {
         #if arch(arm64)
         guard isatty(STDIN_FILENO) == 0 else { throw WorkerError("Pipe a repository registration token to stdin.") }
         guard getuid() != 0 else { throw WorkerError("Run the VM as a non-root operator.") }
+        // Never prompt or install software from an unattended worker.
+        if rosetta && VZLinuxRosettaDirectoryShare.availability != .installed {
+            throw WorkerError("Rosetta for Linux is not installed. Omit --rosetta on this host.")
+        }
         // A foreground supervisor owns cleanup even when the coordinator disconnects.
         let command = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "USER=" + NSUserName(),
-                       "LANG=en_US.UTF-8", "/bin/bash", "-c", Self.supervisor, "runski-linux"] + arguments
+                       "LANG=en_US.UTF-8", rosetta ? "RUNSKI_ROSETTA=1" : "RUNSKI_ROSETTA=0",
+                       "/bin/bash", "-c", Self.supervisor, "runski-linux"] + arguments
         var argv = command.map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         guard !argv.dropLast().contains(nil) else { throw WorkerError("Could not allocate VM arguments.") }

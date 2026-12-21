@@ -13,6 +13,7 @@ extension Runski {
         @Option(help: "RAM per guest in GiB.") var memory = 8
         @Option(help: "Sparse guest disk limit in GiB.") var disk = 60
         @Option(help: "Guest toolset, base, rust or web.") var profile = "base"
+        @Flag(help: "Use the Mac's installed Rosetta for x86_64 Linux executables.") var rosetta = false
         @Option(help: "Maximum minutes after provisioning, including queue and execution.") var lifetime = 120
         @Option(help: "Operator-owned cache for verified downloads.") var cache: String?
 
@@ -21,7 +22,7 @@ extension Runski {
             try LinuxWorker(url: url, name: name, labels: labels, cpus: cpus, memory: memory, disk: disk,
                             profile: profile, lifetime: lifetime,
                             cache: cache ?? home.appendingPathComponent("Library/Caches/dev.runski/linux").path,
-                            operatorHome: home).run()
+                            operatorHome: home, rosetta: rosetta).run()
         }
     }
 }

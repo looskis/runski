@@ -93,6 +93,44 @@ class Selection(unittest.TestCase):
 
 
 class Guest(unittest.TestCase):
+    def test_guest_shares_and_translation_handler(self):
+        # Exercise the real guest guard against a synthetic mount table.
+        guard = SCRIPT[SCRIPT.index("shares=$(findmnt"):SCRIPT.index("sudo -n apt-get update")]
+        self.assertLess(SCRIPT.index(guard), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
+        allowed = "vz-rosetta /mnt/lima-rosetta virtiofs"
+        handler = "enabled\ninterpreter /mnt/lima-rosetta/rosetta\nflags: OCF\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "handler"
+            script = r"""
+set -euo pipefail
+findmnt() {
+  if [[ "$*" == "-rn -o SOURCE,TARGET,FSTYPE" ]]; then
+    printf '%s\n' "$MOUNTS"
+  else
+    [[ "$*" == "-rn -M /mnt/lima-rosetta -O ro" && "$READONLY" == yes ]]
+  fi
+}
+sudo() { [[ "$*" == "-n mount -o remount,ro /mnt/lima-rosetta" ]]; }
+""" + guard.replace("/proc/sys/fs/binfmt_misc/rosetta", '"$HANDLER"')
+
+            def accepts(enabled, mounts, contents=handler, readonly="yes"):
+                path.write_text(contents)
+                env = dict(MOUNTS="root / ext4\n" + mounts, HANDLER=str(path),
+                           READONLY=readonly, PATH="/usr/bin:/bin")
+                return subprocess.run(["/bin/bash", "-c", script, "_", str(enabled)], env=env,
+                                      capture_output=True, timeout=5).returncode == 0
+
+            self.assertTrue(accepts(0, ""))
+            self.assertTrue(accepts(1, allowed))
+            self.assertFalse(accepts(0, allowed))
+            self.assertFalse(accepts(1, ""))
+            self.assertFalse(accepts(1, allowed, readonly="no"))
+            for extra in ("home /home virtiofs", "other /mnt/data 9p", allowed):
+                self.assertFalse(accepts(1, allowed + "\n" + extra))
+            for invalid in (handler.replace("enabled", "disabled"), handler.replace("OCF", "OC"),
+                            handler.replace("lima-rosetta", "other")):
+                self.assertFalse(accepts(1, allowed, invalid))
+
     def test_boundaries(self):
         subprocess.run(["/bin/bash", "-n"], input=SCRIPT.encode(), check=True)
         self.assertLess(SCRIPT.index('worker bash -se --'), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))

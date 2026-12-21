@@ -145,6 +145,13 @@ the host OS, cache and guest disks. Reserve headroom for all other workloads.
 `lifetime` sets the worker's time limit in minutes after provisioning,
 including queue and execution. It defaults to 120. `profile` defaults to
 `rust`. Choose `base` for the smaller toolset. The labels list is optional.
+Linux pools may opt into [Rosetta for Linux](LINUX.md#build-amd64-images-on-apple-silicon)
+with `"rosetta": true`. All hosts in that pool must have Rosetta installed.
+The CLI sets the reserved `runski-rosetta` label automatically.
+To trial a worker build in one local Linux pool, set `RUNSKI_BIN` in
+that pool's operator environment to the absolute path of a trusted CLI.
+It defaults to `~/.local/bin/runski`. Never point it into a job workspace.
+Remote pools and macOS supervisors ignore this setting.
 
 ```bash
 python3 tools/fleet.py ~/fleet.json --check

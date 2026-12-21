@@ -15,6 +15,16 @@ final class LinuxWorkerTests: XCTestCase {
         XCTAssertFalse(rust.arguments.contains("macOS"))
     }
 
+    func testTranslationIsAnOperatorOptInAndTheGuestStillAdvertisesARM64() throws {
+        XCTAssertFalse(try worker().rosetta)
+        let guest = try LinuxWorker(url: "https://github.com/example/app", name: "build-1",
+                                    labels: "images", cpus: 4, memory: 8, disk: 40, profile: "base",
+                                    lifetime: 90, cache: "/tmp/fixture", rosetta: true)
+        XCTAssertTrue(guest.rosetta)
+        XCTAssertEqual(guest.arguments[2], "runski-linux,runski-linux-arm64,runski-rosetta,images")
+        XCTAssertThrowsError(try worker(labels: "RUNSKI-ROSETTA"))
+    }
+
     func testWebProfileIsSeparateFromRustCapacity() throws {
         let web = try worker(profile: "web", labels: "pool-web,pool-web")
         XCTAssertEqual(web.arguments[2], "runski-linux,runski-linux-arm64,runski-web,pool-web")

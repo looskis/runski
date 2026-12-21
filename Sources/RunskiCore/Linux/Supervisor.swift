@@ -123,14 +123,36 @@ portForwards:
   guestPortRange: [1, 65535]
   ignore: true
 VM
+if [[ $RUNSKI_ROSETTA == 1 ]]; then
+    cat >>"$lab/ci.yaml" <<'ROSETTA'
+vmOpts:
+  vz:
+    rosetta:
+      enabled: true
+      binfmt: true
+ROSETTA
+fi
 "$lima" create -y --name ci --cpus "$cpus" --memory "$memory" --disk "$disk" --mount-none "$lab/ci.yaml"
 "$lima" start -y ci
 guest() { "$lima" shell --workdir /tmp ci -- "$@"; }
-guest bash -se <<'GUEST'
+guest bash -se -- "$RUNSKI_ROSETTA" <<'GUEST'
 set -euo pipefail
 test "$(uname -m)" = aarch64
 test -z "${SSH_AUTH_SOCK:-}"
-if findmnt -rn -t virtiofs,9p; then echo 'Unexpected host mount' >&2; exit 1; fi
+# Keep ordinary host shares disabled. VZ's synthetic translation share is
+# the only exception, only when explicitly requested by the operator.
+shares=$(findmnt -rn -o SOURCE,TARGET,FSTYPE | awk '$3 == "virtiofs" || $3 == "9p"')
+if [[ $1 == 1 ]]; then
+    test "$shares" = "vz-rosetta /mnt/lima-rosetta virtiofs"
+    sudo -n mount -o remount,ro /mnt/lima-rosetta
+    findmnt -rn -M /mnt/lima-rosetta -O ro >/dev/null
+    handler=/proc/sys/fs/binfmt_misc/rosetta
+    grep -Fxq enabled "$handler"
+    grep -Fxq 'interpreter /mnt/lima-rosetta/rosetta' "$handler"
+    grep -Eq '^flags: [A-Z]*F' "$handler"
+else
+    test -z "$shares"
+fi
 sudo -n apt-get update -qq
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
   ca-certificates curl git jq unzip zip zstd rsync libicu74 libssl3t64 libkrb5-3 \
