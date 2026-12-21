@@ -141,6 +141,52 @@ class Files(Case):
         self.assertRegex(runs[0], r"^R/\w+/runski linux --url https://github.com/Example/api --name build\.[0-9a-f]{20} .*--prepared")
 
 
+    def test_a_new_mac_gets_tart_and_its_own_macos_image_once(self):
+        image = "ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64
+        cfg = studio.fleet["config"](dict(repository=REPO, pool="mac", platform="macos", image=image,
+                                          hosts=[dict(alias="localhost", slots=1)]))
+        base, archive, prepared = "runski-base-" + "b" * 24, b"tart", 0
+
+        def command(args, **options):
+            args = list(map(str, args))
+            self.events.append(("run", Path(args[0]).name, args[1:]))
+            if args[0].endswith("curl"):
+                Path(args[-1]).write_bytes(archive)
+            elif args[0].endswith("tar"):
+                tart = Path(args[2]) / "tart.app/Contents/MacOS/tart"
+                tart.parent.mkdir(parents=True)
+                tart.touch()
+            elif args[0].endswith("macos-worker.sh"):
+                receipt = studio.SHARE / (base + ".json")
+                receipt.write_text(json.dumps(dict(pool="mac", source=image, base=base)))
+                (studio.SHARE / "tart/vms" / base).mkdir(parents=True)
+                return result(prepared, f"Preparing {base}\nVerified {receipt}\n")
+            return result()
+
+        self.commands.side_effect = command
+        folder = studio.private(studio.RELEASES / "test")
+        with self.assertRaisesRegex(studio.Stop, "pinned digest"):
+            self.quiet(studio.prepare_macos, folder, cfg)
+        self.assertFalse((studio.SHARE / "tart.app").exists())
+        digest = studio.hashlib.sha256(archive).hexdigest()
+        with patch.object(studio, "TART", (studio.TART[0], digest)):
+            prepared = 1
+            with self.assertRaisesRegex(studio.Stop, "could not be prepared"):
+                self.quiet(studio.prepare_macos, folder, cfg)
+            marker = studio.SHARE / "prepared-mac.json"
+            self.assertFalse(marker.exists())
+            prepared = 0
+            (studio.SHARE / "tart/vms" / base).rmdir()
+            self.quiet(studio.prepare_macos, folder, cfg)
+        self.assertEqual(json.loads(marker.read_text()), dict(pool="mac", source=image, base=base))
+        self.assertFalse(marker.stat().st_mode & 0o077)
+        self.assertEqual([name for _, name, _ in self.events], ["curl", "curl", "tar", "codesign", "tart",
+                                                                "macos-worker.sh", "tart", "macos-worker.sh"])
+        self.events.clear()
+        self.quiet(studio.prepare_macos, folder, cfg)
+        self.assertFalse(self.events)
+
+
 class Switching(Case):
     def test_running_jobs_finish_before_their_pool_moves(self):
         self.by_hand("build", "old")
@@ -246,14 +292,15 @@ class Moving(Case):
     def test_check_names_what_this_mac_cannot_run(self):
         big = json.loads(json.dumps(DATA))
         big["pools"][0]["hosts"][0].update(cpus=128)
-        big["pools"][1].update(platform="macos")
-        answers = lambda *args, **_: str(64 << 30) if "hw.memsize" in args else " sleep 1\n autorestart 0\n"
+        answers = lambda *args, **_: str(64 << 30) if "hw.memsize" in args else (
+            "FileVault is On.\n" if "status" in args else " sleep 1\n autorestart 0\n")
         with patch.object(studio, "output", side_effect=answers), patch.object(studio, "launchctl", return_value=result()), \
+                patch.object(studio.shutil, "which", return_value=None), \
                 patch.object(studio.platform, "system", return_value="Darwin"), \
                 patch.object(studio.platform, "machine", return_value="arm64"):
             problems, advice = studio.inspect(big)
-        self.assertRegex(" ".join(problems), "build needs 128 CPUs and 4 GiB.*docs needs Tart")
-        self.assertRegex(" ".join(advice), "pmset -a sleep 0.*pmset -a autorestart 1")
+        self.assertRegex(" ".join(problems), "build needs 128 CPUs and 4 GiB.*GitHub CLI is missing")
+        self.assertRegex(" ".join(advice), "pmset -a sleep 0.*pmset -a autorestart 1.*FileVault is on")
 
     def test_status_reads_only_local_records(self):
         self.by_hand("build")

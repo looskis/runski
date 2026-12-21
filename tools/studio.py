@@ -37,6 +37,8 @@ PREFIX = "dev.runski.local."
 FIELDS = {"pools", "turns", "seconds", "forecasts", "prewarm-macos"}
 SCRIPTS = ("fleet.py", "shared-turn.py", "publish-forecast.py", "publish-capacity.py", "local-agents.py",
            "studio.py", "macos-worker.sh")
+TART = ("https://github.com/cirruslabs/tart/releases/download/2.43.0/tart.tar.gz",
+        "5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411")
 TROUBLE = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 # A long job may still be running when a switch starts.
 PATIENCE = 5400
@@ -156,10 +158,45 @@ def build(data):
     return folder
 
 
+def prepare_macos(folder, cfg):
+    """Install Tart and the pinned macOS image, then build this pool's own clean copy."""
+    app, storage, marker = SHARE / "tart.app", private(SHARE / "tart"), SHARE / f"prepared-{cfg['pool']}.json"
+    tart = app / "Contents/MacOS/tart"
+    if not tart.exists():
+        say("Installing Tart")
+        with tempfile.TemporaryDirectory(dir=SHARE) as tmp:
+            file = Path(tmp) / "tart.tar.gz"
+            subprocess.run(["/usr/bin/curl", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-fsSL",
+                            TART[0], "-o", str(file)], check=True, timeout=900)
+            if hashlib.sha256(file.read_bytes()).hexdigest() != TART[1]:
+                raise Stop("The Tart download does not match its pinned digest")
+            subprocess.run(["/usr/bin/tar", "-C", tmp, "-xzf", str(file)], check=True, timeout=300)
+            subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(Path(tmp) / "tart.app")],
+                           check=True, timeout=300)
+            (Path(tmp) / "tart.app").rename(app)
+    selected = json.loads(marker.read_text()) if marker.exists() else {}
+    if selected.get("source") == cfg["image"] and (storage / "vms" / selected["base"]).is_dir():
+        return
+    say(f"{cfg['pool']}: downloading its macOS image. The first time can take an hour")
+    subprocess.run([str(tart), "pull", cfg["image"]], stdin=subprocess.DEVNULL, check=True, env=dict(
+        HOME=str(HOME), PATH="/usr/bin:/bin:/usr/sbin:/sbin", TART_HOME=str(storage), TART_NO_AUTO_PRUNE="1"))
+    if cfg["profile"] != "rust":
+        return  # Only Rust pools start from a prepared copy.
+    say(f"{cfg['pool']}: preparing its macOS guest")
+    done = subprocess.run([str(folder / "tools/macos-worker.sh"), "--prepare-image", cfg["pool"], cfg["image"]],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    receipt = re.search(r"^Verified (/.+\.json)$", done.stdout, re.M)
+    if done.returncode or not receipt:
+        raise Stop("The macOS guest could not be prepared:\n" + done.stdout[-3000:])
+    store(marker, json.loads(Path(receipt[1]).read_text()))
+
+
 def prepare(folder, data):
     """Build missing guest disks first, so new workers start in seconds after the switch."""
     for pool in data["pools"]:
         cfg = dict(fleet["config"](json.loads(json.dumps(pool))), local=True)
+        if cfg["platform"] == "macos":
+            prepare_macos(folder, cfg)
         if not cfg.get("prepared"):
             continue
         say(f"{cfg['pool']}: checking its {cfg['profile']} guest disk")
@@ -331,10 +368,10 @@ def inspect(data):
         if host.get("cpus", 4) > cpus or host.get("memory", 8) > memory:
             problems.append(f"{pool['pool']} needs {host.get('cpus', 4)} CPUs and {host.get('memory', 8)} GiB. "
                             f"This Mac has {cpus} and {memory}")
-        if pool.get("platform") == "macos" and not (SHARE / "tart.app/Contents/MacOS/tart").exists():
-            problems.append(f"{pool['pool']} needs Tart and its macOS image. Follow docs/MACOS-VM.md once")
     if any(pool.get("rosetta") for pool in data["pools"]) and not Path("/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta").exists():
         problems.append("Rosetta is missing. Run: softwareupdate --install-rosetta --agree-to-license")
+    if not github_cli():
+        problems.append("GitHub CLI is missing. Install it, for example with: brew install gh. Then run: gh auth login")
     free = shutil.disk_usage(HOME).free >> 30
     if free < 200:
         advice.append(f"Only {free} GiB are free. Guests and caches can need 200")
@@ -343,7 +380,15 @@ def inspect(data):
         advice.append("The Mac can fall asleep. Run: sudo pmset -a sleep 0")
     if re.search(r"^\s*autorestart\s+0\b", power, re.M):
         advice.append("The Mac stays off after a power cut. Run: sudo pmset -a autorestart 1")
+    if "FileVault is On" in output("/usr/bin/fdesetup", "status"):
+        advice.append("FileVault is on. After a restart, runs use GitHub until someone signs in to this Mac")
     return problems, advice
+
+
+def github_cli():
+    """Services find gh in ~/.local/bin. Homebrew's folder is not on their path."""
+    local = HOME / ".local/bin/gh"
+    return str(local) if local.exists() else shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin")
 
 
 def rivals(data):
@@ -573,9 +618,13 @@ def main():
         if "SSH_CONNECTION" in os.environ and "RUNSKI_DESKTOP" not in os.environ:
             return relay()
         os.environ.update(environment())
-        if subprocess.run(["gh", "api", "user"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        local, found = HOME / ".local/bin/gh", github_cli()
+        if found and not local.exists():
+            local.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            local.symlink_to(found)
+        if not found or subprocess.run(["gh", "api", "user"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, timeout=30).returncode:
-            raise Stop("GitHub CLI is not signed in. Run gh auth login in this Mac's Terminal")
+            raise Stop("GitHub CLI is missing or not signed in. Install it and run gh auth login in this Mac's Terminal")
     actions = dict(check=check, install=install, status=status, restore=restore, remove=remove,
                    pause=lambda a: pause(a.minutes), resume=lambda a: resume())
     return actions[args.command](args) or 0
