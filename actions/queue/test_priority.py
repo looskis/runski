@@ -113,6 +113,14 @@ class Priority(unittest.TestCase):
         self.assertEqual(p.allocate(self.env), {})
         self.assertIn("receipt", p.allocate(dict(self.env, QUEUE_FORECAST=report({"big": [0]}, NOW+50))))
 
+    def test_late_shared_turn_hint_is_not_stretched_to_fill_the_budget(self):
+        for step in (4, 5):
+            ticket = p.retry(0, 0, NOW, NOW + 374, step, NOW, turn_delay=20)
+            self.assertEqual(p.ticket(ticket["retry"]), [NOW + 20, NOW + 374, NOW, 0])
+        # A normal worker replenishment still uses the original retry schedule.
+        ticket = p.retry(0, 20, NOW, NOW + 374, 4, NOW)
+        self.assertEqual(p.ticket(ticket["retry"])[0], NOW + 165)
+
     def test_shared_wait_remains_bounded_and_does_not_restart_deadline(self):
         self.env.update(QUEUE_SHARED_TURN="true", QUEUE_TURN=report({"waiting": [100]}))
         self.assertEqual(self.allocate([0], QUEUE_LIMIT="0"), {})

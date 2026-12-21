@@ -115,8 +115,12 @@ def retry(older, eta, now, deadline, attempt, ts, expected=None, began=None, han
             used = now - began if began is not None else 0
             cap = 60 if attempt == 1 else max(45, min(75, RECHECK - used))
             seconds = min(seconds, cap)
-    # Leave room in the last passes for a worker which stays busy.
-    seconds = min(remaining, max(seconds, remaining - 180 * (pauses_left - 1)))
+    # Capacity retries spread out their last passes. A shared turn has its
+    # own release estimate. Stretching it to fill the budget can leave the
+    # entire host idle for minutes after a short predecessor finishes.
+    if not turn_delay:
+        seconds = max(seconds, remaining - 180 * (pauses_left - 1))
+    seconds = min(remaining, seconds)
     wake = now + seconds
     reason = "shared Studio turn" if turn_delay else f"earlier run {older}" if older else "worker replenishment"
     print(f"::notice::Waiting for {reason}, up to {seconds}s this pass. {budget}s left in total.")
