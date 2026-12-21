@@ -93,6 +93,8 @@ runs:
         QUEUE_KEY: ${{ inputs.discovery-key }}
         QUEUE_FORECAST: ${{ inputs.forecast }}
         QUEUE_TOKEN: ${{ github.token }}
+        QUEUE_SHARED_TURN: ${{ inputs.shared-turn }}
+        QUEUE_TURN: ${{ inputs.turn }}
         QUEUE_RECEIPT: ${{ steps.plan.outputs.receipt }}
         QUEUE_CANDIDATE: ${{ steps.plan.outputs.candidate }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/../queue/admit.py" confirm
