@@ -98,8 +98,9 @@ lint and container builds when a worker is scarce.
 The [Studio-first queue](docs/QUEUE.md#studio-first-queue) can run heavy
 workflows one at a time while keeping jobs within a build parallel. It
 defaults to a shared ten-minute wait budget before hosted fallback.
-For repeatable CI, [worker recovery](actions/recover/README.md) can request
-one hosted rerun if a Linux guest loses contact during an active step.
+For repeatable CI, [worker recovery](actions/recover/README.md) can retry
+failed jobs and their dependents on hosted runners if a Linux or macOS
+guest loses contact during an active step.
 Use the [runner picker](actions/pick-runner/README.md) for a variable-driven
 switch and fallback before dispatch. Hard-coded labels queue when no runner
 matches. [Linux workers](docs/LINUX.md) receive native Docker jobs, including

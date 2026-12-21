@@ -46,6 +46,7 @@ class Fake:
                         head_branch="ci/test", head_sha=HEAD, path=PATH, id=1234, workflow_id=76,
                         pull_requests=[{"number": 45}])
         self.matches = []
+        self.comparison = {"status": "ahead", "merge_base_commit": {"sha": HEAD}}
         self.pr = dict(number=45, state="open", merged_at=None, created_at="2026-02-01T03:05:06Z",
                        head=dict(repo=SOURCE.copy(), ref="ci/test", sha=HEAD),
                        base=dict(repo=SOURCE.copy()), user={"login": "dev"})
@@ -56,6 +57,7 @@ class Fake:
         self.notes = [note()]
         self.gets = []
         self.writes = []
+        self.modes = []
 
     def get(self, path):
         self.gets.append(path)
@@ -63,26 +65,30 @@ class Fake:
             "/actions/workflows/check.yml": self.workflow,
             RUN: self.run,
             RUN + "/attempts/1/jobs?per_page=100": dict(total_count=len(self.jobs), jobs=self.jobs),
-            "/pulls?state=open&head=Example%3Aci%2Ftest&per_page=2": self.matches,
+            "/pulls?state=all&head=Example%3Aci%2Ftest&per_page=20": self.matches,
             "/pulls/45": self.pr, "/git/ref/heads/ci/test": self.branch,
+            "/git/ref/heads/main": self.branch,
+            f"/compare/{HEAD}...{'b'*40}?per_page=1": self.comparison,
             "/check-runs/3/annotations?per_page=100": self.notes,
             "/check-runs/4/annotations?per_page=100": self.notes,
         }[path]
 
-    def rerun(self, value):
+    def rerun(self, value, retry):
         self.writes.append(value)
+        self.modes.append(retry)
 
 
 class Recovery(unittest.TestCase):
     def setUp(self):
         self.case = Fake()
 
-    def apply(self, case):
-        r.recover(case, REPO, 123, "check.yml", 1234)
+    def apply(self, case, **env):
+        policy = r.Policy.from_env(env)
+        r.recover(case, REPO, 123, "check.yml", 1234, policy)
 
-    def reject(self, case):
+    def reject(self, case, **env):
         with self.assertRaises(r.Skip):
-            self.apply(case)
+            self.apply(case, **env)
         self.assertFalse(case.writes)
 
     def test_one_full_retry_for_multiple_lost_guests(self):
@@ -91,7 +97,99 @@ class Recovery(unittest.TestCase):
         self.case.notes.extend([note(annotation_level="warning"), note(annotation_level="notice")])
         self.apply(self.case)
         self.assertEqual(self.case.writes, [1234])
+        self.assertEqual(self.case.modes, ["full"])
         self.assertEqual(self.case.gets[-2:], ["/pulls/45", RUN])
+
+    def test_failed_only_mode_handles_multiple_lost_platforms_in_one_post(self):
+        c = self.case
+        c.jobs[0]["name"] = "Studio selective attempt / retry1 / select"
+        c.notes = [note(MESSAGE.replace(": " + GUEST, ""))]
+        c.jobs.append(job(4, runner_name="native." + "f"*20,
+                          labels=["self-hosted", "macOS", "ARM64", "runski-macos-arm64", "mac-vm"]))
+        self.reject(c)
+        self.apply(c, RECOVERY_RETRY="failed", RECOVERY_ALIASES='{"native":"mac-vm"}')
+        self.assertEqual(c.writes, [1234])
+        self.assertEqual(c.modes, ["failed"])
+
+    def test_older_workflows_cannot_reuse_their_studio_route_on_retry(self):
+        c = self.case
+        self.apply(c, RECOVERY_RETRY="failed")
+        self.assertEqual(c.modes, ["full"])
+        c.writes.clear()
+        c.jobs.append(job(5, "success", name="Studio selective attempt / initial / select",
+                          labels=["ubuntu-latest"]))
+        self.reject(c, RECOVERY_RETRY="failed")
+
+    def test_require_matching_pool_binding_platform_and_arch(self):
+        for labels in (["macOS", "runski-linux-arm64", "native"], ["macOS", "linux", "runski-macos-arm64", "native"],
+                       ["macOS", "runski-macos-arm64", "native", "x64"], ["macOS", "runski-macos-arm64"],
+                       ["macOS", "runski-macos-arm64", "unrelated"], ["windows", "runski-linux-arm64", "native"]):
+            c = Fake()
+            c.jobs[-1].update(runner_name="native." + "f"*20, labels=["self-hosted", "ARM64", *labels])
+            self.reject(c, RECOVERY_ALIASES='{"native":"mac-vm"}')
+        c = Fake()
+        c.jobs[-1]["labels"][-1] = "build-worker"
+        self.reject(c)
+        self.reject(c, RECOVERY_ALIASES='{"wrong":"build-worker"}')
+        self.apply(c, RECOVERY_ALIASES='{"large":"build-worker"}')
+        self.assertEqual(c.writes, [1234])
+
+    def test_main_push_requires_explicit_opt_in_and_preserved_ancestry(self):
+        c = self.case
+        c.run.update(event="push", pull_requests=[])
+        self.reject(c, RECOVERY_MAIN_PUSH="true")  # Original branch is not main.
+        c.run["head_branch"] = "main"
+        c.branch["ref"] = "refs/heads/main"
+        self.reject(c)
+        self.apply(c, RECOVERY_MAIN_PUSH="true")
+        self.assertEqual(c.writes, [1234])
+        c.writes.clear()
+        c.branch["object"]["sha"] = "b"*40
+        self.apply(c, RECOVERY_MAIN_PUSH="true")
+        self.assertEqual(c.writes, [1234])
+        c.writes.clear()
+        c.comparison["status"] = "diverged"
+        self.reject(c, RECOVERY_MAIN_PUSH="true")
+        c.comparison.update(status="ahead", merge_base_commit={"sha": "d"*40})
+        self.reject(c, RECOVERY_MAIN_PUSH="true")
+        c.run["event"] = "workflow_dispatch"
+        self.reject(c, RECOVERY_MAIN_PUSH="true")
+
+    def test_allow_known_downstream_failure_only_with_its_lost_parent(self):
+        c = self.case
+        c.jobs[0]["name"] = "Studio selective attempt / initial / select"
+        gate = job(4, name="validation", labels=["ubuntu-slim"], runner_name="GitHub Actions",
+                   steps=[dict(status="completed", name="Report failed prerequisite", conclusion="failure"),
+                          dict(status="completed", name="Verify proof", conclusion="skipped")])
+        c.jobs.append(gate)
+        options = dict(RECOVERY_CHECKS='{"validation":["Compile","Build"]}', RECOVERY_RETRY="failed")
+        self.reject(c)
+        self.reject(c, RECOVERY_CHECKS='{"validation":["Other"]}')
+        self.apply(c, **options)
+        self.assertEqual(c.modes, ["failed"])
+        c.writes.clear()
+        gate["labels"] = ["self-hosted"]
+        self.reject(c, **options)
+        gate["labels"] = ["ubuntu-slim"]
+        gate["steps"][1]["conclusion"] = "failure"
+        self.reject(c, **options)
+        gate["steps"][0]["conclusion"] = "skipped"
+        self.reject(c, **options)
+        gate["steps"][0]["conclusion"] = "failure"
+        gate["steps"][1]["conclusion"] = "skipped"
+        c.notes = [note("Assertion failed")]
+        self.reject(c, **options)
+        c.jobs[-2]["conclusion"] = "success"
+        self.reject(c, **options)
+
+    def test_reject_invalid_recovery_options_before_get(self):
+        for env in [dict(RECOVERY_RETRY="unknown"), dict(RECOVERY_MAIN_PUSH="yes"),
+                    dict(RECOVERY_ALIASES='{"a":"linux"}'), dict(RECOVERY_ALIASES='{"a":"mac-vm","a":"web"}'),
+                    dict(RECOVERY_ALIASES='{"a":"mac-vm","b":"mac-vm"}'), dict(RECOVERY_CHECKS='[]'),
+                    dict(RECOVERY_CHECKS='{"verdict":["verdict"]}'), dict(RECOVERY_CHECKS='{"lint":"test"}'),
+                    dict(RECOVERY_CHECKS='{"gate":[]}')]:
+            self.reject(self.case, **env)
+        self.assertEqual(self.case.gets, [])
 
     def test_manual_commit_must_still_be_current(self):
         self.case.run.update(event="workflow_dispatch", pull_requests=[])
@@ -130,13 +228,24 @@ class Recovery(unittest.TestCase):
 
     def test_no_pr_in_run_requires_one_matching_current_pr(self):
         self.case.run["pull_requests"] = []
-        self.case.matches = [dict(number=45), dict(number=46)]
+        active = dict(number=45, state="open", created_at="2026-01-01T01:00:00Z", closed_at=None)
+        self.case.matches = [active, dict(active, number=46)]
         self.reject(self.case)
         self.case.matches.pop()
+        self.case.matches.append(dict(active, number=47, state="closed", closed_at="2026-01-03T00:00:00Z"))
         self.apply(self.case)
         self.assertEqual(self.case.writes, [1234])
         self.case.writes.clear()
         self.case.pr["head"]["sha"] = "b" * 40
+        self.reject(self.case)
+
+    def test_closed_pr_cannot_be_replaced_with_another_pr_on_the_same_branch(self):
+        self.case.run["pull_requests"] = []
+        active = dict(number=45, state="open", created_at="2026-01-01T01:00:00Z", closed_at=None)
+        self.case.matches = [active, dict(active, number=46, state="closed", closed_at="2026-02-03T00:00:00Z")]
+        self.reject(self.case)
+        self.case.matches = [active] + [dict(active, number=i, state="closed", closed_at="2026-01-02T00:00:00Z")
+                                        for i in range(19)]
         self.reject(self.case)
 
     def test_any_other_failure_or_ambiguous_result_vetoes_recovery(self):
@@ -215,6 +324,16 @@ class Recovery(unittest.TestCase):
             send.assert_called_once()
             req = send.call_args.args[0]
             self.assertEqual((req.get_method(), req.full_url), ("POST", BASE + RUN + "/rerun"))
+
+    def test_failed_jobs_endpoint_is_selected_explicitly(self):
+        client = r.GitHub(REPO, "test-value")
+        with patch.object(r, "build_opener") as factory:
+            send = factory.return_value.open
+            send.return_value.__enter__.return_value.status = 201
+            client.rerun(1234, "failed")
+            send.assert_called_once()
+            req = send.call_args.args[0]
+            self.assertEqual((req.get_method(), req.full_url), ("POST", BASE + RUN + "/rerun-failed-jobs"))
 
     def test_inputs_cannot_change_the_request_origin(self):
         for change in [dict(GITHUB_REPOSITORY="../path"), dict(RECOVERY_RUN="../bad"),
