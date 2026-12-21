@@ -129,6 +129,8 @@ def matches(cfg, row):
     required = {"self-hosted", "arm64", platform, f"runski-{platform}", f"runski-{platform}-arm64"}
     if cfg["profile"] != "base":
         required.add("runski-" + cfg["profile"])
+    if cfg.get("rosetta"):
+        required.add("runski-rosetta")
     required.update(label.lower() for label in cfg["labels"])
     actual = {label["name"].lower() for label in row["labels"]}
     extra = actual - required
