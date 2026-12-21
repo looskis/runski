@@ -158,12 +158,13 @@ def key(entry):
 
 
 def recent(repo, spec):
-    """The workflow's own list shows a new run first."""
-    return listing(repo, f"/actions/workflows/{spec['workflow']}/runs?per_page=20&exclude_pull_requests=true")
+    """A workflow's own list shows a new run first."""
+    return [row for name in (spec["workflow"], *spec.get("also", ()))
+            for row in listing(repo, f"/actions/workflows/{name}/runs?per_page=20&exclude_pull_requests=true")]
 
 
 def running(repo):
-    """This list adds small workflows, bursts and new attempts of old runs, a few seconds later."""
+    """This list adds bursts and new attempts of old runs, a few seconds later."""
     return listing(repo, "/actions/runs?status=in_progress&per_page=100&exclude_pull_requests=true")
 
 
@@ -338,7 +339,7 @@ class Studio:
         self.active = {}       # Each repository's last list of running workflows.
         self.checked = 0       # When the current turn was last verified.
         self.ready = {}        # Worker observations per repository.
-        self.pause = {}        # Give a small run's jobs time to claim their workers.
+        self.claim = {}        # Give a small run's jobs time to claim their workers.
         self.known, self.published = {}, {}
         self.queue = []
         self.status = None
@@ -348,7 +349,17 @@ class Studio:
         def stray(repo):
             for row in read(repo, "/git/matching-refs/" + REFS[5:] + "?per_page=100"):
                 self.trash[repo, row["ref"]] = 0
-        self.each(stray, self.configs)
+        self.each("Old answers", stray, self.configs)
+
+    def paused(self, now):
+        """Seconds until the operator's pause ends. It never interrupts a run that has its workers."""
+        try:
+            until = json.loads((self.folder / "pause.json").read_text())["until"]
+            return min(86400, max(0, int(until) - now))
+        except FileNotFoundError:
+            return 0
+        except ERRORS:
+            return 60  # An unreadable request is still a request.
 
     def workers(self, repo):
         report = forecast["snapshot"](repo, self.pools, self.folder.parent, None,
@@ -364,13 +375,13 @@ class Studio:
         found = [eligible(row, repo, self.configs[repo], now) for row in [*stamped[1], *rows]]
         return {key(entry): entry for entry in found if entry}
 
-    def each(self, call, items):
+    def each(self, what, call, items):
         """Run calls together. One repository's failure must not stop the others."""
         def attempt(item):
             try:
                 return call(item)
             except ERRORS as error:
-                print(f"{getattr(call, '__name__', 'call')} unavailable ({type(error).__name__})", file=sys.stderr, flush=True)
+                print(f"{what} unavailable ({type(error).__name__})", file=sys.stderr, flush=True)
                 return None
         items = list(items)
         with ThreadPoolExecutor(max(1, min(8, len(items)))) as pool:
@@ -401,18 +412,18 @@ class Studio:
         """Give a free Studio to the oldest waiting run. Return small runs, which never need the turn."""
         if self.owner:
             self.checked = self.checked or now
-            self.each(self.verify, [now])
+            self.each("Current turn", self.verify, [now])
             if self.owner and now - self.checked > UNREADABLE:
                 self.release(now, "unreadable")
         found = {}
-        for _, entries in self.each(lambda repo: self.discover(repo, now), self.configs):
+        for _, entries in self.each("Run list", lambda repo: self.discover(repo, now), self.configs):
             found.update(entries or {})
         current = self.owner and key(self.owner)
         self.settled &= found.keys()
         self.queue, small = [], []
         pending = sorted((entry for name, entry in found.items() if name not in self.settled and name != current),
                          key=lambda e: (e["created"], e["run"], e["repo"]))
-        for entry, jobs in self.each(job_list, pending):
+        for entry, jobs in self.each("Job list", job_list, pending):
             state, workers = progress(jobs or ())
             entry["older"] = state == "older"
             if entry["light"] and state == "waiting":
@@ -421,9 +432,9 @@ class Studio:
                 self.queue.append(entry)
             elif state != "unknown":
                 if entry["light"] and workers:
-                    self.pause[entry["repo"]] = now + 10
+                    self.claim[entry["repo"]] = now + 10
                 self.settled.add(key(entry))
-        if not self.owner and self.queue:
+        if not self.owner and self.queue and not self.paused(now):
             self.owner, self.checked = dict(self.queue.pop(0), granted=now, workers=0), now
             commit(self.folder / "owner.json", self.owner)
             print(f"Granted {self.owner['repo']} run {self.owner['run']} attempt {self.owner['attempt']} "
@@ -432,8 +443,8 @@ class Studio:
 
     def answers(self, small, now):
         """Decide what each waiting run should read now. Older callers read the variable instead."""
-        wanted, owner = {}, self.owner
-        ahead = self.history.remaining(owner, now) if owner else 0
+        wanted, owner, pause = {}, self.owner, self.paused(now)
+        ahead = max(pause, self.history.remaining(owner, now) if owner else 0)
         for entry in self.queue:
             entry["wait"] = ahead
             if not entry["older"]:
@@ -442,12 +453,14 @@ class Studio:
         ready = [owner] if owner and not owner["workers"] and not owner["older"] else []
         for entry in small:
             # One at a time, so two small runs never count the same worker.
-            if now >= self.pause.get(entry["repo"], 0):
-                self.pause[entry["repo"]] = now + 1
+            if pause:
+                wanted[key(entry)] = entry, f"wait.{pause}"
+            elif now >= self.claim.get(entry["repo"], 0):
+                self.claim[entry["repo"]] = now + 1
                 ready.append(entry)
             else:
                 wanted[key(entry)] = entry, "wait.10"
-        for entry, body in self.each(lambda entry: self.workers(entry["repo"]), ready):
+        for entry, body in self.each("Workers", lambda entry: self.workers(entry["repo"]), ready):
             if body:
                 wanted[key(entry)] = entry, body
         return wanted
@@ -480,17 +493,20 @@ class Studio:
             change_ref(*item)
             self.trash.pop(item, None)
 
-        self.each(post, [name for name, (_, body) in wanted.items() if changed(name, body)])
+        self.each("Answer", post, [name for name, (_, body) in wanted.items() if changed(name, body)])
         for name in set(self.sent) - set(wanted):
             self.trash[name[0], self.sent.pop(name)[2]] = 0
-        self.each(remove, self.trash)
+        self.each("Answer removal", remove, self.trash)
 
     def announce(self, now):
         """Report the same turn to older callers. A fresh report also shows that the Studio is online."""
-        remaining = self.history.remaining(self.owner, now) if self.owner else 0
+        pause = self.paused(now)
+        remaining = max(pause, self.history.remaining(self.owner, now) if self.owner else 0)
 
         def update(repo):
             pools = signal_for(repo, self.owner, remaining)
+            if pause and pools == {"idle": [0]}:
+                pools = {"waiting": [min(120, max(20, pause))]}
             prior = self.published.get(repo)
             if prior and prior["pools"].keys() == pools.keys() and 0 <= now - prior["ts"] < 40:
                 return
@@ -505,12 +521,12 @@ class Studio:
                 raise
             self.known[repo] = True
             self.published[repo] = payload
-        self.each(update, self.configs)
+        self.each("Report", update, self.configs)
 
     def record(self, now):
         """Keep a readable copy of the queue for the operator."""
         fields = "repo", "run", "attempt", "created", "wait"
-        status = dict(owner=self.owner and dict(self.owner),
+        status = dict(owner=self.owner and dict(self.owner), paused=self.paused(now) > 0,
                       queue=[{name: entry[name] for name in fields} for entry in self.queue])
         if not self.status or status != self.status[1] or now - self.status[0] >= 60:
             commit(self.folder / "status.json", dict(status, ts=now))

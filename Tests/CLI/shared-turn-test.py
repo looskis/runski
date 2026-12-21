@@ -266,6 +266,25 @@ class Turns(Case):
         self.tick(10)
         self.assertEqual(self.answer(B, 3), "go.docs_1")
 
+    def test_operator_pause_finishes_the_current_run_and_holds_the_rest(self):
+        self.hub.run(A, 1, age=3)
+        self.tick()
+        self.hub.jobs[A, 1] = [selector(2, done=True), *studio_jobs(2)]
+        (self.root / "pause.json").write_text(json.dumps(dict(until=NOW + 900)))
+        self.hub.run(B, 2)
+        self.hub.run(B, 3, file="docs.yml")
+        self.assertEqual(self.tick(4), 1)
+        self.assertEqual([self.answer(B, 2), self.answer(B, 3)], ["wait.896", "wait.896"])
+        self.hub.finish(A, 1)
+        self.assertIsNone(self.tick(56))
+        self.assertEqual([self.answer(B, 2), self.signal(C)], ["wait.840", {"waiting": [120]}])
+        self.assertTrue(json.loads((self.root / "status.json").read_text())["paused"])
+        (self.root / "pause.json").write_text("{")
+        self.assertIsNone(self.tick(4))
+        (self.root / "pause.json").unlink()
+        self.assertEqual(self.tick(4), 2)
+        self.assertEqual(self.answer(B, 3), "go.main_3")
+
     def test_ignores_forks_bots_old_runs_other_events_and_skipped_routes(self):
         self.hub.run(A, 1, [job(turn.ROUTE, "", "completed", "skipped")])
         self.hub.run(A, 2, event="schedule")
@@ -318,7 +337,7 @@ class Turns(Case):
             self.hub.rows[A, 1].update(change)
             with self.subTest(change):
                 self.assertEqual(self.tick(4), 1)
-                self.assertIn("verify unavailable", self.said.getvalue())
+                self.assertIn("Current turn unavailable", self.said.getvalue())
             self.hub.rows[A, 1] = original
         self.hub.broken.add(A)
         for _ in range(19):
