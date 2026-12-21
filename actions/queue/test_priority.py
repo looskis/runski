@@ -38,6 +38,48 @@ class Priority(unittest.TestCase):
         self.assertEqual(self.order.call_count, 2)
         self.sleep.assert_called_once_with(2)
 
+    def test_new_report_prevents_idle_dispatch_after_shutdown(self):
+        self.env["QUEUE_REQUIRE_NEW_REPORT"] = "true"
+        for age in (0, 2, 61):
+            with self.subTest(age=age):
+                self.clock.return_value = NOW
+                raw = report({"big": [0]}, NOW - age)
+                first = p.allocate(dict(self.env, QUEUE_FORECAST=raw))
+                self.assertEqual(list(first), ["retry"])
+                wake, deadline, ts, older = p.ticket(first["retry"])
+                self.assertEqual((deadline, ts, older), (NOW + 600, NOW - age, 0))
+                self.assertTrue(NOW <= wake <= NOW + 60)
+                again = dict(self.env, QUEUE_PASS="2", QUEUE_TICKET=first["retry"])
+                self.clock.return_value = max(NOW + 1, wake)
+                self.assertEqual(p.allocate(dict(again, QUEUE_FORECAST=raw)), {})
+                self.assertEqual(p.allocate(dict(again, QUEUE_FORECAST=report({"big": [0]}, NOW))), {})
+        self.claims.assert_not_called()
+        self.sleep.assert_not_called()
+
+    def test_new_report_rechecks_order_and_capacity_before_grant(self):
+        self.env["QUEUE_REQUIRE_NEW_REPORT"] = "true"
+        token = self.allocate([0])["retry"]
+        self.assertEqual(p.pause({"QUEUE_TICKET": token}), {"ready": "true"})
+        follow = dict(QUEUE_PASS="2", QUEUE_TICKET=token)
+        self.assertIn("retry", self.allocate([90], **follow))
+        self.order.return_value = (NOW, 100)
+        self.assertIn("retry", self.allocate([0], **follow))
+        self.order.return_value = (NOW, 0)
+        self.assertIn("receipt", self.allocate([0], **follow))
+        self.assertIn("receipt", self.allocate([0]))
+
+    def test_new_report_budget_and_default_compatibility(self):
+        self.assertIn("candidate", self.allocate([0]))
+        self.assertIn("candidate", self.allocate([0], QUEUE_REQUIRE_NEW_REPORT="false"))
+        self.env["QUEUE_REQUIRE_NEW_REPORT"] = "true"
+        for limit in ("0", "10"):
+            self.assertEqual(self.allocate([0], QUEUE_LIMIT=limit), {})
+        wake, deadline, _, _ = p.ticket(self.allocate([0], QUEUE_LIMIT="30")["retry"])
+        self.assertLessEqual(wake, deadline - p.plan.STARTUP)
+        self.assertEqual(deadline, NOW + 30)
+        with self.assertRaises(ValueError):
+            self.allocate([0], QUEUE_REQUIRE_NEW_REPORT="yes")
+
     def test_permanent_inventory_error_never_proposes(self):
         self.order.side_effect = ValueError("invalid report")
         with self.assertRaises(ValueError):
