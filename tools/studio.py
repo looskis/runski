@@ -333,7 +333,7 @@ def inspect(data):
                             f"This Mac has {cpus} and {memory}")
         if pool.get("platform") == "macos" and not (SHARE / "tart.app/Contents/MacOS/tart").exists():
             problems.append(f"{pool['pool']} needs Tart and its macOS image. Follow docs/MACOS-VM.md once")
-    if any(pool.get("rosetta") for pool in data["pools"]) and not Path("/Library/Apple/usr/libexec/oah/libRosettaRuntime").exists():
+    if any(pool.get("rosetta") for pool in data["pools"]) and not Path("/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta").exists():
         problems.append("Rosetta is missing. Run: softwareupdate --install-rosetta --agree-to-license")
     free = shutil.disk_usage(HOME).free >> 30
     if free < 200:

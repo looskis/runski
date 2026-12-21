@@ -250,7 +250,7 @@ def inventory(repo, prefix):
 
 
 def registrations(repo, prefix):
-    # Reject duplicates even across pages. Never pick an ID by name after expiry.
+    # Reject duplicates even across pages. Leftover runners are removed by these IDs.
     seen = set()
     records = {}
     for row in runner_rows(repo):
@@ -262,58 +262,6 @@ def registrations(repo, prefix):
         if name.startswith(prefix):
             records[name] = row
     return records
-
-
-@dataclass
-class Expiry:
-    # Exists only for this live launch. Never reconstruct authority from disk.
-    repo: str
-    alias: str
-    name: str
-    label: str
-    earliest: float
-    runner_id: int = None
-    last_seen: float = 0
-    offline: float = None
-    platform: str = "linux"
-
-    def matches(self, row, *, busy=False):
-        return (isinstance(row, dict) and row.get("name") == self.name
-                and type(row.get("id")) is int and row["id"] > 0
-                and (self.runner_id is None or self.runner_id == row["id"])
-                and row.get("busy") is busy and isinstance(row.get("os"), str)
-                and row["os"].lower() == self.platform
-                and isinstance(row.get("labels"), list)
-                and all(isinstance(label, dict) for label in row["labels"])
-                and {self.label, f"runski-{self.platform}-arm64"} <= {label.get("name") for label in row["labels"]})
-
-    def observe(self, row, retired):
-        now = time.monotonic()
-        if row is None and not retired and self.runner_id is None:
-            return True  # Still provisioning.
-        if not self.matches(row) or (self.runner_id and now - self.last_seen > 90):
-            return False
-        self.last_seen = now
-        if not retired:
-            if row.get("status") == "online":
-                self.runner_id = row["id"]
-                return True
-            return row.get("status") == "offline" and (self.runner_id is None or now >= self.earliest)
-        # Only an acknowledged, timed-out VM with a previously seen online
-        # registration reaches this point. Two offline samples, then re-read by ID.
-        if self.runner_id is None or now < self.earliest or row.get("status") != "offline":
-            return False
-        if self.offline is None:
-            self.offline = now
-            return True
-        if now - self.offline < 15:
-            return True
-        path = "/" + str(self.runner_id)
-        current = json.loads(api(self.repo, path, "GET", None))
-        if self.matches(current) and current.get("status") == "offline":
-            api(self.repo, path, "DELETE", None)
-            print(f"{self.alias}: retired expired {self.name} (id {self.runner_id})", flush=True)
-        return False
 
 
 def cleanup_marker(cfg):
@@ -503,36 +451,66 @@ class Slot:
     ready: float = 0
     failures: int = 0
     retired: Path = None
+    leftover: float = None
     notified: bool = False
-    expiry: Expiry = None
     output: LocalOutput = None
     standby_stat: object = None
+    record: str = ""
+    started: float = 0
+    offline: float = None
+    spared: bool = False
+    replaced: bool = False
 
-    def reconcile(self, runners, records=None):
-        if self.expiry:
-            try:
-                if (self.retired and (self.retired.stem != self.name or
-                        self.retired.read_text().split() != [self.expiry.repo, self.expiry.alias])):
-                    self.expiry = None
-                elif not self.expiry.observe(records.get(self.name), self.retired is not None):
-                    self.expiry = None
-                    if self.retired and self.name in runners:
-                        return  # Allow a refresh before reporting a lingering registration.
-            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-                self.expiry = None
+    def reconcile(self, cfg, runners, records=None):
+        """Free this slot once GitHub no longer lists the runner of its finished VM."""
         if not self.retired:
             return
-        name = self.retired.stem
+        name, now = self.retired.stem, time.monotonic()
+        automatic = cfg.get("retire_expired")
+        if name in runners:
+            if self.leftover is None:
+                self.leftover = now
+            row = (records or {}).get(name, {})
+            if (automatic and now - self.leftover >= 15
+                    and row.get("busy") is False and row.get("status") == "offline"):
+                # This lease proves that the VM is gone, and no other VM ever had its random
+                # name. GitHub drops a used runner itself and refuses to remove one with a job.
+                try:
+                    api(cfg["repository"], f"/{row['id']}", "DELETE", None)
+                    del runners[name]
+                    print(f"{self.host['alias']}: removed the leftover runner {name}", flush=True)
+                except (OSError, subprocess.SubprocessError):
+                    pass  # Try again on the next pass.
         if name not in runners:
             self.retired.unlink()
-            self.retired = None
+            self.retired = self.leftover = None
             self.notified = False
-        elif not self.expiry and not self.notified:
+        elif not self.notified and now - self.leftover >= (300 if automatic else 0):
             print(f"{self.host['alias']}: slot paused for {name} after VM teardown. "
                   "If the registration persists, verify it is offline and remove only that exact "
                   "runner in GitHub Actions settings. This slot resumes when it disappears.",
                   file=sys.stderr)
             self.notified = True
+
+    def outdated(self, cfg, row):
+        """Whether an idle VM should make room for a new one."""
+        now = time.monotonic()
+        self.offline = None if row.get("status") == "online" else self.offline or now
+        # A VM ends at its lifetime, even in the middle of a job it started late.
+        return row.get("busy") is False and (now - self.started > cfg["lifetime"] * 45
+                                             or self.offline is not None and now - self.offline > 600)
+
+    def replace(self, cfg, row):
+        try:
+            api(cfg["repository"], f"/{row['id']}", "DELETE", None)  # Refused if it just received a job.
+        except (OSError, subprocess.SubprocessError):
+            return
+        self.replaced = True
+        print(f"{self.host['alias']}: replacing the idle VM {self.name}", flush=True)
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
     def backoff(self):
         self.failures = min(6, self.failures + 1)
@@ -548,15 +526,12 @@ class Slot:
         self.lease = root / (self.name + (".standby" if standby else ".active"))
         if standby:
             require(not any(root.glob(self.name + ".*")), "conflicting standby identity")
-        self.notified = False
-        if cfg.get("retire_expired"):
-            label = "runski-lease-" + secrets.token_hex(12)
-            cfg = dict(cfg, labels=cfg["labels"] + [label])
-            self.expiry = Expiry(cfg["repository"], self.host["alias"], self.name, label,
-                                 time.monotonic() + cfg["lifetime"] * 60, platform=cfg["platform"])
+        self.notified = self.spared = self.replaced = False
+        self.offline, self.started = None, time.monotonic()
+        self.record = cfg["repository"] + " " + self.host["alias"] + "\n"
         # Write before spawning. On a crash a subsequent invocation must stop for reconciliation.
         with self.lease.open("x") as f:
-            f.write(cfg["repository"] + " " + self.host["alias"] + "\n")
+            f.write(self.record)
             if standby:
                 os.fchmod(f.fileno(), 0o600)
                 f.flush()
@@ -571,7 +546,6 @@ class Slot:
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError:
-            self.expiry = None
             self.lease.unlink()
             raise
         if cfg.get("local"):
@@ -594,7 +568,7 @@ class Slot:
         info = private_file(self.lease)
         require(self.lease.name == self.name + ".standby" and os.path.samestat(info, self.standby_stat)
                 and info.st_mtime_ns == self.standby_stat.st_mtime_ns
-                and self.lease.read_text() == self.expiry.repo + " localhost\n",
+                and self.lease.read_text() == self.record,
                 f"inspect changed standby lease {self.lease}")
 
     def promote(self, cfg, stop):
@@ -612,14 +586,14 @@ class Slot:
         check_reservations()
         if stop.is_set() or self.proc.poll() is not None:
             return False
-        # The forecast's lease age and expiry both start at admission. A
+        # The forecast's lease age and the lifetime both start at admission. A
         # crash after the rename leaves the ordinary active reservation.
         path = self.lease.with_suffix(".active")
         require(not os.path.lexists(path), f"inspect existing reservation {path}")
         self.lease = self.lease.rename(path)
         self.standby_stat = None
         os.utime(self.lease, follow_symlinks=False)
-        self.expiry.earliest = time.monotonic() + cfg["lifetime"] * 60
+        self.started = time.monotonic()
         self.register(token)
         return True
 
@@ -644,8 +618,6 @@ class Slot:
             self.lease.unlink()
             print(f"{self.name}: unregistered standby exited {code}", flush=True)
             return code
-        if code != 124 or (self.expiry and time.monotonic() < self.expiry.earliest):
-            self.expiry = None
         if once:
             self.lease.unlink()
         else:
@@ -738,7 +710,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 if code is None:
                     continue
                 code = s.finish(code, once)
-                if code:
+                if code and not s.replaced:
                     failed = True
                     s.backoff()
                 else:
@@ -759,21 +731,18 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 else:
                     runners = inventory(cfg["repository"], prefix)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-                for s in slots:
-                    s.expiry = None
                 if once:
                     raise
                 print("Runner inventory unavailable. Pausing new starts.", file=sys.stderr)
                 stop.wait(30)
                 continue
-            # A busy observation consumes the active registration's expiry
-            # proof below. It can therefore trigger at most one preparation.
+            # Each guest's job triggers at most one preparation.
             owner = slots[0]
-            prepare = (prewarm and not standby and not standby_failed and owner.proc and owner.expiry
-                       and owner.expiry.matches(records.get(owner.name), busy=True)
-                       and records[owner.name].get("status") == "online")
+            row = records.get(owner.name, {}) if prewarm else {}
+            prepare = (not standby and not standby_failed and owner.proc and not owner.spared
+                       and row.get("busy") is True and row.get("status") == "online")
             for s in slots:
-                s.reconcile(runners, records)
+                s.reconcile(cfg, runners, records)
             refresh.poll(any(runners.values()))
             if warm:
                 try:
@@ -794,6 +763,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 stop.wait(30)
                 continue
             if prepare and not stop.is_set() and owner.proc.poll() is None:
+                owner.spared = True
                 standby = Slot(owner.host)
                 try:
                     standby.start(cfg, prefix, root, standby=True)
@@ -803,8 +773,17 @@ def run(cfg, root, once, stop, prior=frozenset()):
                     standby_failed = any(root.glob(prefix + "*.standby"))
                     standby = None
                     print("Standby preparation unavailable. Leaving the active guest alone.", file=sys.stderr)
-            # Booting or offline children consume a slot and an idle reservation.
-            needed = target - sum(not runners.get(name, False) for name in active)
+            # Booting children consume a slot and an idle reservation. Idle ones that are
+            # due for replacement do not, so each leaves only after its replacement is
+            # online, or when no slot is free, and never while this pool has a job.
+            old = [s for s in slots if cfg.get("local") and cfg.get("retire_expired") and s.proc and not s.replaced
+                   and s.name in runners and s.outdated(cfg, records[s.name])]
+            current = [s.name for s in slots if s.proc and s not in old and not s.replaced]
+            needed = target - sum(not runners.get(name, False) for name in current)
+            if (old and not any(runners.values()) and not any(s.replaced and s.proc for s in slots)
+                    and (needed <= 0 or all(s.proc or s.retired for s in slots))
+                    and all(records.get(name, {}).get("status") == "online" for name in current)):
+                old[0].replace(cfg, records[old[0].name])
             for index, s in enumerate(slots):
                 if stop.is_set() or needed <= 0:
                     break
@@ -839,9 +818,8 @@ def run(cfg, root, once, stop, prior=frozenset()):
             elif (not once and cfg.get("local") and len(active) == len(slots)
                   and set(runners) == active):
                 # No room for another VM until a supervisor exits. Wake on
-                # that local event, keeping the inventory heartbeat inside
-                # the 90s expiry-proof window. Never slow down reconciliation
-                # while a runner is registering or being retired.
+                # that local event. Never slow down reconciliation while a
+                # runner is registering or being retired.
                 watch = slots
                 interval = 60
             wait_for_refresh(stop, interval, watch)
@@ -876,7 +854,8 @@ def main():
     for name in ("check", "once", "serve"):
         mode.add_argument("--" + name, action="store_true")
     parser.add_argument("--retire-expired", action="store_true",
-                        help="In serve mode, remove verified offline registrations of this process's expired idle VMs")
+                        help="In serve mode, replace idle local VMs well before their lifetime ends, and remove the "
+                             "offline runners that finished VMs left behind")
     parser.add_argument("--prewarm-macos", action="store_true",
                         help="Prepare an unregistered standby for one local macOS slot during a busy job")
     parser.add_argument("--recover-after-reboot", action="store_true",
