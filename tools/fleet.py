@@ -39,7 +39,7 @@ def number(value, low, high):
 
 
 def config(data):
-    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image", "rosetta",
+    fields = {"repository", "pool", "hosts", "idle", "spare", "profile", "labels", "lifetime", "platform", "image", "rosetta",
               "prepared", "warm"}
     require(isinstance(data, dict) and set(data) <= fields, "unknown fleet setting")
     repo = data["repository"]
@@ -80,6 +80,7 @@ def config(data):
         number(h.setdefault("cpus", 4), 2, 128)
         number(h.setdefault("memory", 8), 4, 1024)
     number(data.setdefault("idle", 1), 1, sum(h["slots"] for h in data["hosts"]))
+    number(data.setdefault("spare", data["idle"]), 1, data["idle"])
     return data
 
 
@@ -851,7 +852,9 @@ def run(cfg, root, once, stop, prior=frozenset()):
             old = [s for s in slots if cfg.get("local") and cfg.get("retire_expired") and s.proc and not s.replaced
                    and s.name in runners and s.outdated(cfg, records[s.name], renewed)]
             current = [s.name for s in slots if s.proc and s not in old and not s.replaced]
-            needed = target - sum(not runners.get(name, False) for name in current)
+            # Many virtual CPUs that boot beside a guest at full load can slow both down for minutes.
+            wanted = cfg["spare"] if not once and any(runners.values()) else target
+            needed = wanted - sum(not runners.get(name, False) for name in current)
             if (old and not any(runners.values()) and not any(s.replaced and s.proc for s in slots)
                     and (needed <= 0 or all(s.proc or s.retired for s in slots))
                     and all(records.get(name, {}).get("status") == "online" for name in current)):

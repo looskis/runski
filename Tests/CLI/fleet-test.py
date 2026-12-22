@@ -1228,6 +1228,22 @@ class Lifetimes(unittest.TestCase):
         self.assertTrue(all(at >= 90 * 60 for at, what, _ in events if what in ("deleted", "stopped")))
         self.assertNotIn(("deleted", 0), [(what, n) for _, what, n in events])
 
+    def test_a_pool_with_a_job_keeps_only_its_spare_guests(self):
+        def script():
+            for child, start, end in zip(self.children, (10, 12, 12), (20, 30, 30)):
+                self.busy.setdefault(child.name, (start * 60, end * 60))
+
+        def started(**settings):
+            self.children, self.events, self.busy, self.now = [], [], {}, 0
+            return [at // 60 for at, what, _ in self.serve(40, slots=6, idle=3, script=script, **settings)
+                    if what == "started"]
+
+        # One job leaves two idle guests, so nothing boots beside it. The jobs that take those two
+        # leave none, so a single guest boots. The rest follow when the last job has ended.
+        self.assertEqual(started(spare=1), [0, 0, 0, 12, 30, 30])
+        # Without the setting, each job's replacement boots at once.
+        self.assertEqual(started(), [0, 0, 0, 10, 12, 12])
+
     def test_a_guest_that_just_received_a_job_stays(self):
         self.refuse = True
         events = self.serve(78)
