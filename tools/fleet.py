@@ -84,6 +84,17 @@ def config(data):
     return data
 
 
+def discovery_hosts(cfg):
+    """Slot limits for a single signed pool, after config() checked the aliases."""
+    hosts = {host["alias"]: host["slots"] for host in cfg["hosts"]}
+    require(sum(hosts.values()) <= 64, "discovery supports up to 64 slots per pool")
+    if any(alias.lower() == "localhost" for alias in hosts):
+        require(list(hosts) == ["localhost"], "keep local and SSH workers in separate pools")
+    else:
+        require("warm" not in cfg, "a warm cache disk requires --local")
+    return hosts
+
+
 def boot_identity():
     """Keep the hardware fingerprint and boot session on the operator Mac."""
     def read(*args):
@@ -97,10 +108,10 @@ def boot_identity():
     return hashlib.sha256(machine.bytes).hexdigest(), str(boot), int(start[1])
 
 
-def private_file(path):
+def private_file(path, limit=2048):
     meta = path.lstat()
     require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-            and meta.st_nlink == 1 and not meta.st_mode & 0o077 and meta.st_size < 2048,
+            and meta.st_nlink == 1 and not meta.st_mode & 0o077 and meta.st_size < limit,
             f"inspect unsafe fleet record {path}")
     return meta
 
@@ -762,6 +773,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
         slot.retired = path
     target = len(slots) if once else cfg["idle"]
     failed = False
+    uncertain = None
     refresh = Refresh({} if once else cfg)
     warm = Path.home() / "Library/Caches/dev.runski/linux/warm" if cfg.get("warm") and cfg.get("local") else None
     renewed = 0
@@ -781,13 +793,27 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 code = s.proc.poll() if s.proc else None
                 if code is None:
                     continue
-                code = s.finish(code, once)
+                try:
+                    code = s.finish(code, once)
+                except RuntimeError as error:
+                    if cfg.get("local") or len(cfg["hosts"]) == 1:
+                        raise
+                    # A broken SSH connection says nothing about the other
+                    # Macs. Stop launching, keep the lease and let peers finish.
+                    uncertain = error
+                    print(str(error), file=sys.stderr, flush=True)
+                    continue
                 if code and not s.replaced:
                     failed = True
                     s.backoff()
                 else:
                     s.failures = 0
             active = {s.name for s in slots if s.proc}
+            if uncertain:
+                if not active:
+                    raise uncertain
+                stop.wait(2)
+                continue
             if not active and standby_failed:
                 raise RuntimeError("Unconfirmed standby cleanup. Inspect the pool before restarting.")
             if once and all(s.name for s in slots):

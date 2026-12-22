@@ -352,6 +352,23 @@ class Fleet(unittest.TestCase):
             fleet.run(self.cfg, self.root, True, Stop(3))
         self.assertTrue(list(self.root.glob("*.active")))
 
+    def test_ssh_loss_does_not_interrupt_other_hosts_or_reuse_the_slot(self):
+        self.cfg["idle"] = 2
+        for once in (True, False):
+            with self.subTest(once=once), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                stop = Stop(6)
+                peer = FakeChild()
+                peer.poll = lambda: 0 if stop.tick >= 3 else None
+                self.launch.reset_mock()
+                self.launch.side_effect = [FakeChild(255, b""), peer, FakeChild(0)]
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    fleet.run(self.cfg, root, once, stop)
+                self.assertEqual(stop.tick, 3)
+                self.assertIsNone(peer.result)  # terminate() was never called.
+                self.assertEqual(self.launch.call_count, 3 if once else 2)
+                self.assertEqual([p.read_text() for p in root.glob("*.active")], ["example/app studio-a\n"])
+
     def test_timed_out_registration_only_pauses_one_slot(self):
         # Simulate the timeout of an idle VM and a GitHub registration
         # which survives it. Confirm another host can start immediately.
@@ -1366,8 +1383,12 @@ IFS= read -r token
 printf '%200000s\\n' 'private-output'
 echo private-output >&2
 """ + (f"""trap 'echo {marker}; exit 130' TERM
+# Announce readiness only after starting the sleeper. Otherwise the test
+# can signal the process group between touch and spawning sleep.
+sleep 20 &
+sleeper=$!
 touch "$HOME/$name.ready"
-sleep 20
+wait "$sleeper"
 exit 2
 """ if serve else f"echo {marker}\n"))
             worker.chmod(0o700)

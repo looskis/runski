@@ -137,6 +137,35 @@ class Files(Case):
         self.assertNotEqual(studio.identify(changed), folder.name)
         self.assertEqual(list(studio.differences(DATA, changed)), ["~ pool build: idle 2 -> 3"])
 
+    def test_remote_pool_is_visible_to_both_publishers_but_never_managed_as_local(self):
+        remote = dict(repository=REPO, pool="satellites", labels=["satellites"], prepared=True,
+                      hosts=[dict(alias="mini-a", slots=1), dict(alias="mini-b", slots=2)])
+        data = self.load({**DATA, "remote-pools": [remote], "forecasts": True, "seconds": {"satellites": 90}})
+        folder = self.folder(data)
+        stored = folder / "pools/satellites.json"
+        self.assertEqual(json.loads(stored.read_bytes()), remote)
+        self.assertEqual(stored.stat().st_mode & 0o077, 0)
+        agents = {p.stem.removeprefix(studio.PREFIX): plistlib.loads(p.read_bytes())["ProgramArguments"]
+                  for p in (folder / "agents").glob("*.plist")}
+        self.assertNotIn("pool.satellites", agents)
+        for name in ("shared-turn", "forecast.example.api"):
+            self.assertIn(str(stored.parent), agents[name])
+        self.quiet(studio.prepare, folder, data)
+        self.assertFalse(any("satellites" in event[1] for event in self.events))
+        self.runner(1, "satellites")
+        self.assertEqual(studio.rivals(data), [])
+
+    def test_remote_pool_requires_isolated_labels_hosts_and_existing_owner(self):
+        remote = dict(repository=REPO, pool="minis", labels=["minis"], hosts=[dict(alias="mini", slots=1)])
+        for change in (dict(pool="build"), dict(repository="Example/other"), dict(labels=[]),
+                       dict(labels=["minis", "build"]), dict(hosts=[dict(alias="localhost", slots=1)]),
+                       dict(hosts=[dict(alias="a", slots=64), dict(alias="b", slots=1)]),
+                       dict(prepared=True, warm={"disk": 30, "workflow": ".github/workflows/warm.yml"})):
+            with self.subTest(change), self.assertRaises((studio.Stop, ValueError)):
+                self.load({**DATA, "remote-pools": [dict(remote, **change)]})
+        with self.assertRaises(studio.Stop):
+            self.load({**DATA, "remote-pools": [remote, remote]})
+
     def test_guest_disks_are_prepared_before_the_switch(self):
         self.quiet(studio.prepare, self.folder(), DATA)
         runs = [event[1] for event in self.events if "--prepare-only" in event[1]]

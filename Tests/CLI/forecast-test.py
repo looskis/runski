@@ -1,4 +1,4 @@
-"""Offline tests of repository-scoped local pool availability forecasts."""
+"""Offline tests of repository-scoped pool availability forecasts."""
 import argparse
 import contextlib
 import hashlib
@@ -108,6 +108,49 @@ class Forecast(unittest.TestCase):
         self.assertEqual(self.sample()["build"], [86400])
         self.assertEqual(self.sample(worker(i=99))["build"], [86400])
 
+    def test_ssh_hosts_are_counted_only_with_matching_leases(self):
+        self.config(hosts=[dict(alias="mini-a", slots=2), dict(alias="mini-b", slots=1)])
+        a, b, foreign, stranger = ["build." + digit*20 for digit in "bcde"]
+        self.lease(a, alias="mini-a")
+        self.lease(b, alias="mini-b")
+        self.lease(foreign, alias="mini-a", owner="Other/app")
+        self.lease(stranger, alias="mini-c")
+        rows = [worker(), worker(a, 2), worker(b, 3), worker(foreign, 4), worker(stranger, 5)]
+        # The original localhost lease and both foreign records are ignored.
+        self.assertEqual(self.sample(*rows), {"build": [0, 0, p.UNKNOWN]})
+        rows[2]["busy"] = True
+        self.assertEqual(self.sample(*rows), {"build": [0, p.UNKNOWN, p.UNKNOWN]})
+        rows[2]["busy"] = False
+        self.assertEqual(self.sample(*rows), {"build": [0, p.UNKNOWN, p.UNKNOWN]})
+        self.lease(a, alias="mini-b")
+        with self.assertRaises(p.Invalid):  # Two leases on b even though a has free slots.
+            self.sample(*rows)
+        self.lease(b, alias="mini-a")
+        self.assertEqual(self.sample(*rows), {"build": [p.UNKNOWN] * 3})
+
+    def test_four_host_forecast_and_loss(self):
+        self.config(hosts=[dict(alias=f"mini-{i}", slots=1) for i in range(4)])
+        rows = []
+        for i in range(4):
+            name = "build." + str(i) * 20
+            self.lease(name, alias=f"mini-{i}")
+            rows.append(worker(name, i + 1))
+        self.assertEqual(self.sample(*rows), {"build": [0] * 4})
+        rows[0]["status"] = "offline"
+        rows[1]["labels"].pop()
+        self.assertEqual(self.sample(*rows[:-1]), {"build": [0] + [p.UNKNOWN] * 3})
+
+    def test_large_pool_file_does_not_increase_lease_size_limit(self):
+        path = self.config(hosts=[dict(alias=f"mini-{i}", slots=1, cpus=8, memory=10) for i in range(64)])
+        self.assertGreater(path.stat().st_size, 2048)
+        self.lease(alias="mini-0", age=0)
+        self.clock.return_value = NOW + 0.75
+        os.utime(self.root / (NAME + ".active"), (NOW + 0.5, NOW + 0.5))
+        self.assertEqual(self.sample(worker()), {"build": [0] + [p.UNKNOWN] * 63})
+        self.write(self.root / (NAME + ".active"), "x" * 2048)
+        with self.assertRaises(ValueError):
+            self.sample(worker())
+
     def test_unknown_and_offline_never_turn_idle(self):
         self.assertEqual(self.sample(worker(busy=True))["build"], [86400])
         self.history.clear()
@@ -168,7 +211,11 @@ class Forecast(unittest.TestCase):
         for contents in ('{"build":true}', '{"build":0}', '{"build":1,"build":3}', '["build"]'):
             with self.assertRaises(p.Invalid):
                 self.sample(durations=self.write(self.root/"duration.json", contents))
-        for changes in [dict(hosts=[dict(alias="external", slots=1)]), dict(profile="unknown")]:
+        external = dict(alias="external", slots=1)
+        for changes in [dict(hosts=[external, dict(alias="localhost", slots=1)]),
+                        dict(hosts=[external, dict(alias="another", slots=64)]),
+                        dict(hosts=[external], prepared=True, warm={"disk": 30, "workflow": ".github/workflows/a.yml"}),
+                        dict(profile="unknown")]:
             self.config(**changes)
             with self.assertRaises((ValueError, p.Invalid)):
                 self.sample()
