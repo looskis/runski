@@ -72,7 +72,7 @@ class GitHub:
     def __init__(self):
         self.now, self.rows, self.jobs, self.refs, self.values = NOW, {}, {}, {}, {}
         self.idle = {repo: {"main": 3} for repo in CONFIG}
-        self.broken, self.reads, self.writes = set(), [], []
+        self.broken, self.missing, self.reads, self.writes = set(), set(), [], []
 
     def run(self, repo, run_id, jobs=None, age=0, file=None, **fields):
         row = dict(id=run_id, repository=dict(full_name=repo, private=True), head_repository=dict(full_name=repo),
@@ -100,6 +100,8 @@ class GitHub:
             prefix = "refs/" + path.split("matching-refs/")[1].split("?")[0]
             return [dict(ref=ref) for owner, ref in self.refs if owner == repo and ref.startswith(prefix)]
         if match := re.fullmatch(r"/actions/workflows/([\w.-]+)/runs\?.*", path):
+            if match[1] in self.missing:
+                raise turn.forecast["Invalid"]("404")
             return dict(workflow_runs=[r for r in rows if r["path"].endswith("/" + match[1])][:20])
         if path.startswith("/actions/runs?status=in_progress"):
             return dict(workflow_runs=[r for r in rows if r["status"] == "in_progress"])
@@ -269,6 +271,17 @@ class Turns(Case):
         self.assertEqual([self.answer(B, 2), self.answer(B, 3)], [None, "wait.10"])
         self.tick(10)
         self.assertEqual(self.answer(B, 3), "go.docs_1")
+
+    def test_a_small_workflow_that_github_does_not_know_yet_hides_nothing(self):
+        self.hub.missing = {"docs.yml"}
+        self.hub.run(B, 1, age=2)
+        self.hub.run(B, 2, age=1, file="docs.yml")  # Still in the list of all active runs.
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual([self.answer(B, 1), self.answer(B, 2)], ["go.main_3", "go.main_3"])
+        self.hub.missing = {CONFIG[B]["workflow"]}
+        self.hub.finish(B, 1)
+        self.tick(4)
+        self.assertIn("Run list unavailable", self.said.getvalue())
 
     def test_operator_pause_finishes_the_current_run_and_holds_the_rest(self):
         self.hub.run(A, 1, age=3)

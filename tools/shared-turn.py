@@ -161,8 +161,15 @@ def key(entry):
 
 def recent(repo, spec):
     """A workflow's own list shows a new run first."""
-    return [row for name in (spec["workflow"], *spec.get("also", ()))
-            for row in listing(repo, f"/actions/workflows/{name}/runs?per_page=20&exclude_pull_requests=true")]
+    def runs(name):
+        try:
+            return listing(repo, f"/actions/workflows/{name}/runs?per_page=20&exclude_pull_requests=true")
+        except ERRORS:
+            if name == spec["workflow"]:
+                raise
+            return []  # GitHub does not know a small workflow before its first run.
+    with ThreadPoolExecutor(4) as pool:
+        return [row for rows in pool.map(runs, (spec["workflow"], *spec.get("also", ()))) for row in rows]
 
 
 def running(repo):
