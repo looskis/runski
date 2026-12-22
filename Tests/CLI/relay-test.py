@@ -39,6 +39,36 @@ class Relay(unittest.TestCase):
                              event="workflow_dispatch", head_branch="try", path=self.args.workflow,
                              head_sha=self.args.sha, id=123, run_attempt=1, status="in_progress")
 
+    def test_disjoint_early_pool(self):
+        cfg = relay.fleet["config"](dict(repository=REPO, pool="first", hosts=[dict(alias="mac2", slots=1)]))
+        self.assertEqual(relay.endpoints(cfg, "mac1", "early"), (["mac1", "mac2"], ["mac2"]))
+        with self.assertRaises(ValueError):
+            relay.endpoints(cfg, "mac1", None)
+        for source in ("mac2", "Mac2", "localhost", "../mac", "-oProxyCommand=bad"):
+            with self.assertRaises(ValueError):
+                relay.endpoints(cfg, source, "early")
+
+    def test_two_remote_consumers_while_source_keeps_compiling(self):
+        cfg = relay.fleet["config"](dict(repository=REPO, pool="pair",
+                                       hosts=[dict(alias=h, slots=1) for h in ("mac2", "mac3")]))
+        aliases, targets = relay.endpoints(cfg, "mac1", "middle")
+        self.assertEqual(aliases, ["mac1", "mac2", "mac3"])
+        self.assertEqual(targets, ["mac2", "mac3"])
+
+    def test_shared_consumer_pool(self):
+        cfg = relay.fleet["config"](dict(repository=REPO, pool="last",
+                                       hosts=[dict(alias=h, slots=1) for h in ("mac1", "mac3")]))
+        for phase in (None, "remaining"):
+            self.assertEqual(relay.endpoints(cfg, "mac1", phase), (["mac1", "mac3"], ["mac1", "mac3"]))
+
+    def test_files_cannot_cross_phases(self):
+        self.assertEqual(worker.bundle_prefix("123", None), "/tmp/runski-123-1")
+        for phase in ("early", "middle", "remaining"):
+            self.assertEqual(worker.bundle_prefix("123", phase), "/tmp/runski-123-1-" + phase)
+        for phase in ("", "early/../../x", ".ack", "late", 1):
+            with self.assertRaises(ValueError):
+                worker.bundle_prefix("123", phase)
+
     def test_run_is_bound_to_reviewed_dispatch(self):
         relay.validate_run(self.run_info, self.args, REPO)
         for key, value in dict(repository={"full_name": "other/app"}, head_repository={"full_name": "fork/app"},
