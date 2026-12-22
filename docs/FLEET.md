@@ -208,6 +208,8 @@ one of its guests has a job, the pool then keeps only that many idle guests
 and starts the others after the job. Otherwise the replacement boots just when
 the job starts, and two such guests compete for the same cores. Without the
 setting, a pool always keeps `idle` guests ready.
+`spare` must be below `idle` to have an effect. With one job at a time, use
+`"idle": 2, "spare": 1`.
 
 Target the example pool with a job label shared by the two Macs:
 

@@ -30,11 +30,13 @@ python3 -I -B /path/to/accelerators/shards/run.py --plan plan.json --output "$RU
 ## Image pulls
 
 All slices in both stages share one pull per missing image. If Docker reports
-HTTP 429 or TOOMANYREQUESTS, Runski retries the same reference up to three
-times after 5, 15 and 40 seconds, with 0–2 seconds of jitter per wait. The
-build continues during backoff. Cancellation interrupts the wait. Other pull
-errors and exhausted retries fail the affected slices. Builds, database startup
-and tests are never retried by this policy.
+HTTP 429, TOOMANYREQUESTS or an exceeded data limit, Runski retries the same
+reference up to three times after 5, 15 and 40 seconds, with 0–2 seconds of
+jitter per wait. An image `public.ecr.aws/docker/library/NAME@sha256:…` has a
+copy with the same digest at `mirror.gcr.io/library`. Runski then tries that
+copy before each wait. The build continues during backoff. Cancellation
+interrupts the wait. Other pull errors and exhausted retries fail the affected
+slices. Builds, database startup and tests are never retried by this policy.
 
 ## Plan
 
