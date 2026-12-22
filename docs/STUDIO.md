@@ -148,6 +148,8 @@ Each version is a complete copy in `~/.local/share/runski/releases`.
 After a restart, the services start when the operator signs in. A Mac with
 FileVault stays offline until then, and runs use GitHub meanwhile. Run
 `sudo pmset -a autorestart 1` once so the Mac also turns on after a power cut.
+A service that dies starts again within 90 seconds. A Linux pool first lets
+the jobs of its earlier guests finish.
 
 ## Move to another Mac
 

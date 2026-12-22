@@ -796,6 +796,8 @@ class RebootRecovery(unittest.TestCase):
         self.cfg = fleet.config(dict(example(), hosts=[dict(alias="localhost", slots=2)]))
         self.cfg.update(local=True, recover_after_reboot=True)
         self.now = int(time.time())
+        self.labs = self.root / "labs"
+        patch.object(fleet, "LABS", self.labs).start()
         self.identity = patch.object(fleet, "boot_identity").start()
         self.clock = patch.object(fleet.time, "time").start()
         self.api = patch.object(fleet, "api", side_effect=AssertionError("unexpected GitHub call")).start()
@@ -852,7 +854,43 @@ class RebootRecovery(unittest.TestCase):
         self.assertFalse(standby.exists())
         self.assertEqual(self.recover(), {self.first})
 
+    def lab(self, name=None, folder="runski.aaaaaaaa"):
+        lab = self.labs / folder
+        lab.mkdir(parents=True, exist_ok=True)
+        if name:
+            (lab / "name").write_text(name + "\n")
+        return lab
+
+    def test_restart_after_a_crash_waits_for_the_last_guest(self):
+        self.recover()
+        first, second = self.lease(self.first), self.lease(self.second)
+        lab = self.lab(self.first)
+        # Another folder without a name proves nothing about any guest.
+        unclear = self.lab(folder="runski.bbbbbbbb")
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            self.recover()
+        self.assertTrue(first.exists() and second.exists())
+        unclear.rmdir()
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            self.recover()
+        self.assertTrue(first.exists())
+        self.assertTrue(second.with_suffix(".retired").exists())
+        (lab / "name").unlink()
+        lab.rmdir()
+        self.assertEqual(self.recover(), set())
+        self.assertTrue(first.with_suffix(".retired").exists())
+        self.assertFalse(list(self.root.glob("*.active")))
+
+    def test_macos_guest_is_never_released_by_its_folder(self):
+        self.cfg["platform"] = "macos"
+        self.recover()
+        active = self.lease(self.first)
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            self.recover()
+        self.assertTrue(active.exists())
+
     def test_same_boot_active_and_unproven_restarts_fail_closed(self):
+        self.lab(self.first)
         active = self.lease(self.first)
         with self.assertRaises((ValueError, RuntimeError)):
             self.recover()

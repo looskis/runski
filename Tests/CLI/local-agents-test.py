@@ -65,7 +65,7 @@ class LocalAgents(unittest.TestCase):
             self.assertNotIn("--ssh-config", argv)
             self.assertNotIn("GH_TOKEN", env)
             self.assertNotIn("SSH_AUTH_SOCK", env)
-            self.assertEqual(agent["ExitTimeOut"], 150)
+            self.assertEqual(agent["ExitTimeOut"], 60)
             self.assertEqual(agent["Umask"], 0o077)
         self.assertNotIn("--retire-expired", self.generate(self.pool("p4"))[0]["ProgramArguments"])
 

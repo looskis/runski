@@ -21,6 +21,8 @@ mkdir -p "$cache"
     exit 2
 }
 lab=$(mktemp -d /tmp/runski.XXXXXXXX)
+# A restarted coordinator takes a guest for gone when no folder has its name.
+echo "$name" >"$lab/name"
 export HOME="$lab/home" LIMA_HOME="$lab/lima" XDG_CACHE_HOME="$lab/cache" TMPDIR="$lab/tmp/"
 mkdir "$HOME" "$lab/tmp" "$lab/cache" "$lab/tools"
 suspect=
@@ -36,7 +38,8 @@ cleanup() {
     local rc=$?
     trap - EXIT HUP INT TERM
     # A disk that failed to start must not fail every later guest as well.
-    if [[ -n $suspect && $rc != 0 && $rc != 130 ]]; then rm -f "$suspect"; fi
+    # Being told to stop, by one of these signals, says nothing about the disk.
+    if [[ -n $suspect && ! $rc =~ ^(0|129|130|143)$ ]]; then rm -f "$suspect"; fi
     if ! remove_guest; then
         echo "VM cleanup failed. Inspect private lab $lab" >&2
         exit 1

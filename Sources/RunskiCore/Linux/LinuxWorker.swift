@@ -126,6 +126,11 @@ public struct LinuxWorker: Sendable {
         var argv = command.map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         guard !argv.dropLast().contains(nil) else { throw WorkerError("Could not allocate VM arguments.") }
+        // Swift can run a command on a worker thread, which blocks signals. The supervisor
+        // would inherit that and ignore every request to stop until its guest has booted.
+        var none = sigset_t()
+        sigemptyset(&none)
+        pthread_sigmask(SIG_SETMASK, &none, nil)
         execv("/usr/bin/env", &argv)
         throw WorkerError("Failed to start the VM supervisor.")
         #else

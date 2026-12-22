@@ -120,6 +120,30 @@ class Selection(unittest.TestCase):
         self.run_selector(ok=False)
 
 
+class Cleanup(unittest.TestCase):
+    def finish(self, ending):
+        """End a supervisor while its guest boots from a shared prepared disk."""
+        script = "set -euo pipefail\n" + SCRIPT[SCRIPT.index("lab=$(mktemp"):SCRIPT.index("# Optional operator-owned")]
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = Path(tmp) / "shared.raw"
+            disk.touch()
+            body = script + f'suspect={disk}\ntest "$(cat "$lab/name")" = {NAME}\necho "$lab"\n{ending}\n'
+            result = subprocess.run(["/bin/bash", "-c", body], env=dict(name=NAME, PATH="/usr/bin:/bin"), timeout=10,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            lab, *rest = result.stdout.split("\n")
+            self.assertRegex(lab, r"\A/tmp/runski\.\w{8}\Z")
+            self.assertFalse(os.path.lexists(lab))
+            self.assertIn("RUNSKI_LINUX_CLEAN=1", rest)
+            return result.returncode, disk.exists()
+
+    def test_only_a_guest_that_failed_by_itself_loses_the_shared_disk(self):
+        self.assertEqual(self.finish("false"), (1, False))
+        self.assertEqual(self.finish("exit 0"), (0, True))
+        self.assertEqual(self.finish("kill -TERM $$; sleep 1"), (130, True))
+        # The command that this same signal ended can be noticed first.
+        self.assertEqual(self.finish("trap '' TERM; bash -c 'trap - TERM; exit 143'"), (143, True))
+
+
 class Guest(unittest.TestCase):
     def test_web_mirror_only_creates_regular_files_in_an_empty_folder(self):
         script = SCRIPT.split("<<'UNPACK_YARN'\n", 1)[1].split("\nUNPACK_YARN", 1)[0]
