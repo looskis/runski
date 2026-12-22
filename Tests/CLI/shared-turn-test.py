@@ -197,6 +197,26 @@ class Turns(Case):
         # The finished turn now improves the estimate.
         self.assertEqual(self.studio.history.lengths(A), [148])
 
+    def test_jobs_on_other_self_hosted_machines_do_not_count(self):
+        self.root.chmod(0o700)
+        pool = self.root / "main.json"
+        pool.write_text(json.dumps(dict(repository=A, pool="main", labels=["Api-CI"],
+                                        hosts=[dict(alias="localhost", slots=2, cpus=4, memory=8)])))
+        pool.chmod(0o600)
+        self.studio = turn.Studio(self.configs, self.root / "turns", self.root)
+        (self.root / "turns").mkdir(mode=0o700)
+        self.hub.run(A, 1, age=2)
+        self.hub.run(B, 2, age=1)
+        self.tick()
+        here, other = "self-hosted Linux ARM64 runski-linux-arm64 runski-rust api-ci", "self-hosted Linux ARM64 mini"
+        done = "completed", "success"
+        # One that ends early must not end the turn for a job that still works here.
+        self.hub.jobs[A, 1] = [selector(1, done=True), job("tests", here), job("lint", other, *done)]
+        self.assertEqual(self.tick(130), 1)
+        # One that takes long must not hold up the next run.
+        self.hub.jobs[A, 1] = [selector(1, done=True), job("tests", here, *done), job("lint", other)]
+        self.assertEqual(self.tick(130), 2)
+
     def test_jobs_that_have_not_been_created_yet_keep_the_turn(self):
         self.hub.run(A, 1, age=2)
         self.hub.run(B, 2, age=1)
