@@ -155,3 +155,7 @@ class Parallel(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertTrue((self.work / "inspected").exists())
         self.assertEqual(self.output.read_text(), "lint-passed=false\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

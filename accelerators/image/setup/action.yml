@@ -1,8 +1,12 @@
 name: 'runski: prepare a disposable ARM64 image builder'
 description: Pull pinned BuildKit and install amd64 emulation concurrently in a one-job Linux ARM64 guest.
+inputs:
+  buildkit:
+    description: Pull BuildKit for a separate builder. Set false to build with the Docker daemon itself.
+    default: 'true'
 outputs:
   image:
-    description: Pinned BuildKit reference to pass to setup-buildx-action.
+    description: Pinned BuildKit reference to pass to setup-buildx-action. Empty without BuildKit.
     value: ${{ steps.prepare.outputs.image }}
 runs:
   using: composite
@@ -11,4 +15,5 @@ runs:
       shell: bash
       env:
         RUNSKI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        RUNSKI_BUILDKIT: ${{ inputs.buildkit }}
       run: bash "$GITHUB_ACTION_PATH/prepare.sh"

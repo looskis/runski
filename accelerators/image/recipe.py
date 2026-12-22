@@ -32,6 +32,10 @@ ENV CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
 """
 
 
+class Unsupported(ValueError):
+    """The Dockerfile has another shape than the one this action can change safely."""
+
+
 def instructions(stage):
     lines = stage.replace("\\\n", " ").splitlines()
     return [" ".join(line.split()) for line in lines
@@ -39,15 +43,21 @@ def instructions(stage):
 
 
 def recipe(raw, digest, target, jobs, *, dependencies=False):
-    if sha256(raw).hexdigest() != digest:
+    if digest and sha256(raw).hexdigest() != digest:
         raise ValueError("Review the changed Dockerfile before updating its SHA-256")
     if not re.fullmatch(r"[1-9][0-9]*", jobs):
         raise ValueError("jobs must be a positive integer")
     if not re.fullmatch(r"[a-zA-Z][\w.-]*", target):
         raise ValueError("Expected a named runtime stage")
+    try:
+        return rewrite(raw.decode(), target, jobs, dependencies)
+    except (IndexError, ValueError) as reason:
+        raise Unsupported(reason) from reason
 
+
+def rewrite(source, target, jobs, dependencies):
     # Only the initial cargo-chef stages can be replaced. Keep later stages verbatim.
-    header, rust, planner, build, *rest = re.split(r"(?m)(?=^FROM )", raw.decode())
+    header, rust, planner, build, *rest = re.split(r"(?m)(?=^FROM )", source)
     runtime = "".join(rest)
     if not re.search(rf"^FROM \S+ AS {re.escape(target)}$", runtime, re.M):
         raise ValueError("Expected the selected target after the Rust build stage")
@@ -99,8 +109,8 @@ def recipe(raw, digest, target, jobs, *, dependencies=False):
 
 def cache_policy(env):
     policy = env.get("IMAGE_CACHE", "off")
-    if policy == "off":
-        return "off"
+    if policy in ("off", "local"):
+        return policy
     if policy not in ("read-only", "read-write") or env["IMAGE_CACHE_MODE"] not in ("min", "max"):
         raise ValueError("Invalid cache policy or mode")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,79}", env["IMAGE_CACHE_SCOPE"]):
@@ -123,7 +133,7 @@ def cache_policy(env):
 
 
 def cache_flags(env, policy):
-    if policy == "off" or (policy == "read-only" and env["IMAGE_COLD"] == "true"):
+    if policy in ("off", "local") or (policy == "read-only" and env["IMAGE_COLD"] == "true"):
         return []
     endpoint = urlsplit(env.get("ACTIONS_RESULTS_URL", ""))
     if (not env.get("ACTIONS_RUNTIME_TOKEN") or endpoint.scheme != "https"
@@ -156,9 +166,17 @@ def main():
         raise ValueError("cold must be true or false")
     target, tag = env["IMAGE_TARGET"], env["IMAGE_TAG"]
     policy = cache_policy(env)
-    dependencies = policy != "off" and env["IMAGE_CACHE_MODE"] == "max"
-    source = recipe(path.read_bytes(), env["IMAGE_DOCKERFILE_SHA256"], target, env["IMAGE_JOBS"],
-                    dependencies=dependencies)
+    raw, digest = path.read_bytes(), env.get("IMAGE_DOCKERFILE_SHA256", "")
+    env["IMAGE_DOCKERFILE_SHA256"] = digest or sha256(raw).hexdigest()
+    dependencies = policy == "local" or (policy != "off" and env["IMAGE_CACHE_MODE"] == "max")
+    try:
+        source = recipe(raw, digest, target, env["IMAGE_JOBS"], dependencies=dependencies)
+    except Unsupported as reason:
+        # A pinned file waits for its review. Any other file still builds, with its own instructions.
+        if digest:
+            raise
+        print(f"::warning title=No native Rust build::{reason}. Building the Dockerfile unchanged.", flush=True)
+        source = raw.decode()
     flags = ["--pull", "--no-cache"] if env["IMAGE_COLD"] == "true" else []
     cache = cache_flags(env, policy)
     flags += cache

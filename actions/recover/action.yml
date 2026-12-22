@@ -13,6 +13,9 @@ inputs:
   allow-main-push:
     description: Include test-only pushes to main, including commits still in main's history.
     default: 'false'
+  hosted:
+    description: Also retry jobs whose GitHub-hosted runner GitHub stopped, lost or could not start.
+    default: 'false'
   pool-aliases:
     description: JSON object mapping pool names to their unique job routing labels.
     default: '{}'
@@ -30,6 +33,7 @@ runs:
         RECOVERY_RUN: ${{ inputs.run-id }}
         RECOVERY_RETRY: ${{ inputs.retry }}
         RECOVERY_MAIN_PUSH: ${{ inputs.allow-main-push }}
+        RECOVERY_HOSTED: ${{ inputs.hosted }}
         RECOVERY_ALIASES: ${{ inputs.pool-aliases }}
         RECOVERY_CHECKS: ${{ inputs.dependent-checks }}
       run: python3 -IB "$GITHUB_ACTION_PATH/recover.py"

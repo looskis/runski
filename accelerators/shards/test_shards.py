@@ -145,6 +145,24 @@ fi
             with self.subTest(update=update), self.assertRaises(ValueError):
                 shards.validate(dict(self.plan, **update))
 
+    def test_postgres_settings_never_replace_the_disposable_defaults(self):
+        pg = self.plan["postgres"]
+        for settings in ("jit=off", {"fsync": "on"}, {"listen_addresses": "*"}, {"JIT": "off"}, {"jit": False},
+                         {"jit": ""}, {"jit": "off\n"}, {"-c": "x"}):
+            pg["settings"] = settings
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                shards.validate(self.plan)
+        pg["settings"] = {"jit": "off", "shared_preload_libraries": "pg_stat_statements"}
+        shards.validate(self.plan)
+        calls = []
+        with patch.object(self.runner, "command", side_effect=lambda label, args, *rest: calls.append(args) or 0):
+            self.runner.postgres("db", pg, "secret")
+        server = calls[0][calls[0].index("postgres:15") + 1:]
+        self.assertEqual(server, [
+            "-c", "jit=off", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "listen_addresses=127.0.0.1",
+            "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"])
+        self.assertNotIn("secret", " ".join(calls[0]))
+
     def test_build_failure_blocks_tests_and_releases_ready_services(self):
         self.plan["verify"] = "exit 99"
         ready = threading.Event()

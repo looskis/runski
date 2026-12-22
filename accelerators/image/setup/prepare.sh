@@ -14,17 +14,24 @@ fi
 
 binfmt=tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-docker run --rm --privileged "$binfmt" --install amd64 &
-installer=$!
+installer=
+# Rosetta or a kept Docker disk may already run amd64 programs.
+handlers=${RUNSKI_BINFMT:-/proc/sys/fs/binfmt_misc}
+if ! grep -qsx enabled "$handlers/rosetta" "$handlers/qemu-x86_64"; then
+  docker run --rm --privileged "$binfmt" --install amd64 &
+  installer=$!
+fi
 
 # The builder cannot use its own registry mirror until it has started.
 # Keep the exact digest on the Docker Hub fallback.
 status=0
-if docker pull "mirror.gcr.io/$image"; then
+if [[ "${RUNSKI_BUILDKIT:-true}" != true ]]; then
+  image=
+elif docker pull "mirror.gcr.io/$image"; then
   image="mirror.gcr.io/$image"
 else
   docker pull "$image" || status=$?
 fi
-wait "$installer" || status=$?
+if [[ -n "$installer" ]]; then wait "$installer" || status=$?; fi
 if (( status )); then exit "$status"; fi
 echo "image=$image" >> "$GITHUB_OUTPUT"
