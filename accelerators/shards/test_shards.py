@@ -251,10 +251,11 @@ echo prepared > "$RUNSKI_PREPARED/cache"
                 runner = shards.Runner(self.plan, Path(tmp))
                 with patch.object(runner, "prepare"), patch.object(runner, "test_args") as tests, \
                      patch.object(runner, "container", return_value=contextlib.nullcontext()), \
-                     contextlib.redirect_stderr(io.StringIO()):
+                     contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as log:
                     report = runner.execute(shards.validate(self.plan))
                 self.assertEqual(report["exit"], status)
                 self.assertEqual(report["prepare"]["exit"], status)
+                self.assertIn(f"[prepare] Failed with exit status {status}. No slice will run.", log.getvalue())
                 self.assertTrue(all(row["skipped"] == "preparation failed" for row in report["shards"]))
                 tests.assert_not_called()
                 self.assertFalse(runner.active)

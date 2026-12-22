@@ -205,6 +205,9 @@ class Runner:
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"[prepare] {exc}", file=sys.stderr)
             status = 1
+        if status and not self.cancelled:
+            # The build may go on for minutes before the slices report this.
+            print(f"[prepare] Failed with exit status {status}. No slice will run.", flush=True)
         return {"exit": status, "start_s": start, "end_s": self.elapsed()}
 
     def build(self):
