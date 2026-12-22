@@ -3,7 +3,7 @@
 This experimental tool copies one opaque file from a Linux build guest to
 one fresh Linux test guest on each Mac. It requires a reviewed manual workflow
 and [remote Linux fleets](FLEET.md) on a single trusted coordinator. The build
-Mac also runs one of the tests. The coordinator handles job assignments and
+Mac normally also runs one of the tests. The coordinator handles job assignments and
 transfer credentials. The bytes travel directly between the Macs.
 
 ## Prepare the hosts
@@ -88,6 +88,54 @@ experiment on unrelated builds.
    Check both exit statuses. A transfer error fails this experiment.
    Start a new dispatch for a retry.
 
+## Overlap builds and tests
+
+For a staged build, start two relay processes from the same reviewed
+checkout, one per phase. Each relay has its own consumer fleet file,
+temporary storage, TLS connections and acknowledgement. The producer
+can be outside a phase's consumer fleet. For example, have `mac-a`
+compile both archives, `mac-b` start the first tests and `mac-a`, `mac-c`
+and `mac-d` run the remaining partitions after the build.
+
+```bash
+common=(--source mac-a --ssh-config ~/fleet/ssh.conf --run-id "$RUN_ID"
+        --branch ci-trial --sha "$APPROVED_SHA" --workflow .github/workflows/ci.yml
+        --producer-pool build)
+/usr/bin/python3 -IB tools/relay.py ~/fleet/first.json --phase early "${common[@]}" &
+first=$!
+/usr/bin/python3 -IB tools/relay.py ~/fleet/last.json --phase remaining "${common[@]}" &
+last=$!
+status=0
+wait "$first" || status=1
+wait "$last" || status=1
+exit "$status"
+```
+
+Use a separate pool name and label for each phase. Launch the early job
+from the same trusted admission step as the build. Its dependencies must
+allow it to run during compilation. Use a different file prefix in the
+producer and consumer steps for each phase.
+
+| Option | Guest file prefix |
+| --- | --- |
+| Omitted | `/tmp/runski-$GITHUB_RUN_ID-1` |
+| `--phase early` | `/tmp/runski-$GITHUB_RUN_ID-1-early` |
+| `--phase remaining` | `/tmp/runski-$GITHUB_RUN_ID-1-remaining` |
+
+Publish the early digest through an independent, run-scoped channel before
+the first atomic rename. For example, upload a small digest file as a GitHub
+Actions artifact. The early consumer can retrieve it once its input arrives
+and must verify the file before extraction. The producer can continue compiling
+after the rename, then verify the early acknowledgement before exiting.
+Use the normal job output for the remaining archive.
+
+Require a successful producer, the early tests and all remaining partitions
+in the final workflow gate. For Rust, [staged.py](../accelerators/shards/staged.py)
+selects complementary integration test targets and leaves unit tests for
+the remaining phase. Compare the union of results with an independent full
+workspace listing and reject duplicates. The relay copies bytes. The workflow
+and its verifier own test coverage.
+
 ## What crosses each boundary
 
 The coordinator checks GitHub's repository, event, branch, workflow, commit,
@@ -100,7 +148,7 @@ Each receiving Mac listens once on its bridge address. SSH carries a fresh
 server certificate and a random single-use client token to the source Mac.
 The source binds its own bridge address and uses TLS with that receiver's
 certificate as the trust anchor. Each receiver verifies the source address,
-token, size and digest before acknowledging. The producer's job output lets
+token, size and digest before acknowledging. The independently published digest lets
 each consumer check the file independently of the relay.
 
 The relay needs all Macs and the coordinator to remain reachable. Each host
