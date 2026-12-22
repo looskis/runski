@@ -54,6 +54,12 @@ minutes for every guest. With `--prepared`, or `"prepared": true` in a
 [fleet file](FLEET.md#configuration), the first guest builds a clean disk once
 and every later guest starts from an instant copy of it.
 
+Every guest also has GitHub's
+[archive of its most used actions](https://github.com/actions/action-versions),
+such as `actions/checkout` and `actions/cache`. A job that uses one of the
+archived commits starts without downloading it. The runner still asks GitHub
+which commit a tag means, so a moved tag is followed as usual.
+
 ```bash
 runski linux --prepare-only --profile rust --name build.0123456789abcdef0123 \
   --url https://github.com/acme/app </dev/null
