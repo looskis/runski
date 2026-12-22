@@ -398,8 +398,8 @@ def accepted(cfg, name, run, attempt):
 
 
 def settle_warm(cfg, folder):
-    """Decide on cache disks that finished guests of this pool offered."""
-    waiting = []
+    """Decide on cache disks that finished guests of this pool offered. Return whether one was kept."""
+    waiting, kept = [], False
     for disk in (folder / "offers").glob(cfg["pool"] + ".*.raw"):
         offer = disk.with_suffix(".offer")
         age = time.time() - disk.stat().st_ctime
@@ -419,10 +419,12 @@ def settle_warm(cfg, folder):
             continue
         if verdict:
             os.replace(disk, folder / (cfg["pool"] + ".raw"))
+            kept = True
         else:
             disk.unlink()
         offer.unlink()
         print(f"{disk.stem}: {'kept' if verdict else 'discarded'} its cache disk", flush=True)
+    return kept
 
 
 class LocalOutput(threading.Thread):
@@ -559,12 +561,12 @@ class Slot:
                   file=sys.stderr)
             self.notified = True
 
-    def outdated(self, cfg, row):
-        """Whether an idle VM should make room for a new one."""
+    def outdated(self, cfg, row, renewed):
+        """Whether an idle VM should make room for a new one. It keeps the cache disk it started with."""
         now = time.monotonic()
         self.offline = None if row.get("status") == "online" else self.offline or now
         # A VM ends at its lifetime, even in the middle of a job it started late.
-        return row.get("busy") is False and (now - self.started > cfg["lifetime"] * 45
+        return row.get("busy") is False and (self.started < renewed or now - self.started > cfg["lifetime"] * 45
                                              or self.offline is not None and now - self.offline > 600)
 
     def replace(self, cfg, row):
@@ -761,6 +763,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
     failed = False
     refresh = Refresh({} if once else cfg)
     warm = Path.home() / "Library/Caches/dev.runski/linux/warm" if cfg.get("warm") and cfg.get("local") else None
+    renewed = 0
     try:
         while not stop.is_set():
             if standby:
@@ -814,7 +817,8 @@ def run(cfg, root, once, stop, prior=frozenset()):
             refresh.poll(any(runners.values()))
             if warm:
                 try:
-                    settle_warm(cfg, warm)
+                    if settle_warm(cfg, warm):
+                        renewed = time.monotonic()
                 except OSError:  # Never stop a pool over its cache.
                     print(f"Inspect the cache disk offers under {warm}", file=sys.stderr)
             retired = {s.retired.stem for s in slots if s.retired}
@@ -845,7 +849,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
             # due for replacement do not, so each leaves only after its replacement is
             # online, or when no slot is free, and never while this pool has a job.
             old = [s for s in slots if cfg.get("local") and cfg.get("retire_expired") and s.proc and not s.replaced
-                   and s.name in runners and s.outdated(cfg, records[s.name])]
+                   and s.name in runners and s.outdated(cfg, records[s.name], renewed)]
             current = [s.name for s in slots if s.proc and s not in old and not s.replaced]
             needed = target - sum(not runners.get(name, False) for name in current)
             if (old and not any(runners.values()) and not any(s.replaced and s.proc for s in slots)

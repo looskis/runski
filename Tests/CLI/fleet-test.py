@@ -456,7 +456,7 @@ class CacheDisk(unittest.TestCase):
         return name
 
     def settle(self):
-        fleet.settle_warm(self.cfg, self.folder)
+        self.kept = fleet.settle_warm(self.cfg, self.folder)
         disk = self.folder / "ci.raw"
         return disk.read_text() if disk.exists() else None, len(list(self.offers.iterdir()))
 
@@ -484,8 +484,10 @@ class CacheDisk(unittest.TestCase):
         (self.folder / "ci.raw").write_text("old")
         self.offer()
         self.assertEqual(self.settle(), ("new", 0))
+        self.assertTrue(self.kept)
         self.gh_calls.reset_mock()
         self.assertEqual(self.settle(), ("new", 0))
+        self.assertFalse(self.kept)
         self.gh_calls.assert_not_called()
 
     def test_every_other_job_is_discarded(self):
@@ -497,6 +499,7 @@ class CacheDisk(unittest.TestCase):
                 self.run = dict(original, **change)
                 self.offer()
                 self.assertEqual(self.settle(), (None, 0))
+                self.assertFalse(self.kept)
         self.run = original
         for conclusion in ("failure", "cancelled", None):
             self.jobs = []
@@ -1174,10 +1177,10 @@ class Lifetimes(unittest.TestCase):
         self.script()
         return self.is_set()
 
-    def serve(self, minutes, *, slots=2, idle=1, lifetime=100, script=lambda: None):
+    def serve(self, minutes, *, slots=2, idle=1, lifetime=100, script=lambda: None, **settings):
         self.end, self.lifetime, self.script = minutes * 60, lifetime, script
         cfg = fleet.config(dict(repository="example/app", pool="ci", lifetime=lifetime, idle=idle,
-                                hosts=[dict(alias="localhost", slots=slots)]))
+                                hosts=[dict(alias="localhost", slots=slots)], **settings))
         cfg.update(local=True, retire_expired=True)
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(fleet.run(cfg, Path(tmp), False, self), 130)
@@ -1200,6 +1203,19 @@ class Lifetimes(unittest.TestCase):
                           ("deleted", 1), ("stopped", 1), ("started", 3)])
         # The second one waits until the first replacement is online.
         self.assertGreaterEqual(events[5][0], events[4][0] + 30)
+
+    def test_a_new_cache_disk_replaces_the_idle_guests(self):
+        kept = iter([True])
+        with patch.object(fleet, "settle_warm", side_effect=lambda *_: self.now >= 20 * 60 and next(kept, False)), \
+             patch.object(fleet.Refresh, "poll"):
+            events = self.serve(30, slots=4, idle=2, prepared=True, profile="web",
+                                warm=dict(disk=60, workflow=".github/workflows/warm.yml"))
+        self.assertEqual([(what, n) for _, what, n in events],
+                         [("started", 0), ("started", 1), ("started", 2), ("started", 3),
+                          ("deleted", 0), ("stopped", 0), ("deleted", 1), ("stopped", 1)])
+        self.assertTrue(20 * 60 <= events[2][0] <= 21 * 60)
+        # Both new ones are online before the first old one leaves.
+        self.assertGreaterEqual(events[4][0], events[3][0] + 30)
 
     def test_no_replacement_while_the_pool_has_a_job(self):
         def script():
