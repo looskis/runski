@@ -1,0 +1,38 @@
+name: Wait for a shared Studio
+description: Follow the Studio's live answer to this run and choose a runner for each job.
+inputs:
+  plan:
+    description: JSON map of jobs to pool, studio and hosted seconds, and an optional input pin.
+    required: true
+  share:
+    description: Optional JSON rule that lets two short jobs share one worker.
+    default: ''
+  max-wait:
+    description: Longest wait in seconds, up to 780.
+    default: '780'
+  turn:
+    description: The Studio's signed report at the start of this job. An old report means it is offline.
+    required: true
+  discovery-key:
+    description: Repository authentication key from the trusted routing environment.
+    required: true
+outputs:
+  routes:
+    description: The attempt number of each job with a Studio worker.
+    value: ${{ steps.turn.outputs.routes }}
+  workers:
+    description: Number of Studio workers this run takes, empty for none.
+    value: ${{ steps.turn.outputs.workers }}
+runs:
+  using: composite
+  steps:
+    - id: turn
+      shell: bash
+      env:
+        QUEUE_PLAN: ${{ inputs.plan }}
+        QUEUE_SHARE: ${{ inputs.share }}
+        QUEUE_LIMIT: ${{ inputs.max-wait }}
+        QUEUE_TURN: ${{ inputs.turn }}
+        QUEUE_KEY: ${{ inputs.discovery-key }}
+        QUEUE_TOKEN: ${{ github.token }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/turn.py"

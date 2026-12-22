@@ -56,6 +56,11 @@ def api(repo, path="", method="GET", data=None):
     if method != "GET":
         require((method, path) in {("POST", BASE), ("PATCH", TARGET)}
                 and data["name"] == VARIABLE)
+    elif path != TARGET:
+        try:
+            return json.loads(fleet["READER"].get("repos/" + repo + path), object_pairs_hook=unique)
+        except OSError:
+            raise Invalid("GitHub API request failed") from None
     args = ["gh", "api", "--hostname", "github.com", "--method", method, "repos/" + repo + path]
     if data is not None:
         args += ["--input", "-"]
@@ -141,6 +146,8 @@ def matches(cfg, row):
 def boot_seconds(cfg):
     if cfg["platform"] == "macos":
         return 42
+    if cfg.get("prepared"):
+        return 25
     return 135 if cfg["profile"] == "web" else 115
 
 
@@ -202,13 +209,17 @@ def snapshot(repo, configs, state, durations, history, check_repo=True):
 
 def authenticate(data):
     digest = hashlib.sha256(json.dumps(data["pools"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return dict(data, sig=sign(data["repo"], data["ts"], digest))
+
+
+def sign(repo, ts, digest):
     result = subprocess.run(
-        [os.environ.get("RUNSKI_BIN", "runski"), "discovery", "sign-forecast", "--repo", data["repo"],
-         "--timestamp", str(data["ts"]), "--digest", digest],
+        [os.environ.get("RUNSKI_BIN", "runski"), "discovery", "sign-forecast", "--repo", repo,
+         "--timestamp", str(ts), "--digest", digest],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=12)
     tag = result.stdout.decode("ascii").strip()
     require(re.fullmatch(r"[0-9a-f]{64}", tag))
-    return dict(data, sig=tag)
+    return tag
 
 
 def validate(data, repo, latest):

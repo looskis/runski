@@ -4,9 +4,16 @@ extension LinuxWorker {
     static let supervisor = #"""
 set -euo pipefail
 umask 077
-repo=$1 name=$2 labels=$3 cpus=$4 memory=$5 disk=$6 profile=$7 lifetime=$8 cache=$9
-IFS= read -r registration || [[ -n ${registration:-} ]]
-[[ -n $registration && $registration != *[[:space:]]* ]] || exit 2
+repo=$1 name=$2 labels=$3 cpus=$4 memory=$5 disk=$6 profile=$7 lifetime=$8 cache=$9 rust=${10:-}
+# worker provisions one guest from Ubuntu's release. reuse starts that same
+# guest from a prepared disk. prepare refreshes the disk and runs no job.
+mode=$RUNSKI_MODE warm=$RUNSKI_WARM_DISK
+[[ $mode == worker || $mode == reuse || $mode == prepare ]] || exit 2
+registration=
+if [[ $mode != prepare ]]; then
+    IFS= read -r registration || [[ -n ${registration:-} ]]
+    [[ -n $registration && $registration != *[[:space:]]* ]] || exit 2
+fi
 exec </dev/null
 mkdir -p "$cache"
 [[ -d $cache && ! -L $cache && -O $cache && $(stat -f %Lp "$cache") == 700 ]] || {
@@ -16,16 +23,23 @@ mkdir -p "$cache"
 lab=$(mktemp -d /tmp/runski.XXXXXXXX)
 export HOME="$lab/home" LIMA_HOME="$lab/lima" XDG_CACHE_HOME="$lab/cache" TMPDIR="$lab/tmp/"
 mkdir "$HOME" "$lab/tmp" "$lab/cache" "$lab/tools"
-lima="$lab/tools/bin/limactl"
+suspect=
+# Lima's background agent must not inherit the image lock on descriptor 9.
+lima() { "$lab/tools/bin/limactl" "$@" 9>&-; }
+remove_guest() {
+    if [[ -e "$LIMA_HOME/ci/lima.yaml" ]]; then
+        lima stop --force ci >/dev/null 2>&1 || true
+        lima delete -y ci >/dev/null 2>&1
+    fi
+}
 cleanup() {
     local rc=$?
     trap - EXIT HUP INT TERM
-    if [[ -e "$LIMA_HOME/ci/lima.yaml" ]]; then
-        "$lima" stop --force ci >/dev/null 2>&1 || true
-        if ! "$lima" delete -y ci >/dev/null 2>&1; then
-            echo "VM cleanup failed. Inspect private lab $lab" >&2
-            exit 1
-        fi
+    # A disk that failed to start must not fail every later guest as well.
+    if [[ -n $suspect && $rc != 0 && $rc != 130 ]]; then rm -f "$suspect"; fi
+    if ! remove_guest; then
+        echo "VM cleanup failed. Inspect private lab $lab" >&2
+        exit 1
     fi
     if [[ $lab == /tmp/runski.???????? && -O $lab && ! -L $lab ]]; then
         rm -rf "$lab"
@@ -36,10 +50,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 # Optional operator-owned, per-pool bundles. Rust also needs a matching toolchain pin.
-# The supervisor runs with an empty environment and a temporary HOME.
-seed=
-if [[ ( $profile == web || ( $profile == rust && $# == 10 ) ) && $name =~ ^[a-z0-9][a-z0-9-]{0,23}\.[a-f0-9]{20}$ ]]; then
-    seed=$(/usr/bin/python3 -IB - "$name" "$profile" "${10:-}" "$lab/seed.tgz" <<'SELECT_SEED'
+# The supervisor runs with an empty environment and a temporary HOME. Without
+# an output file, only read the pins, which are part of a prepared disk's key.
+select_seed() {
+    /usr/bin/python3 -IB - "$name" "$profile" "$rust" "$1" <<'SELECT_SEED'
 import hashlib, os, pwd, re, stat, sys
 
 name, profile, version, output = sys.argv[1:]
@@ -80,15 +94,19 @@ if kind == "rust":
     with private(pool + ".rust-toolchain") as pin:
         check(version in ("1.95.0", "1.100.0") and pin.read(33) in (version.encode(), (version + "\n").encode()))
 filename = kind + "-bundle-" + expected + (".tgz" if kind == "rust" else ".tar")
-with private(filename) as source, open(output, "xb") as destination:
-    digest = hashlib.sha256()
-    for block in iter(lambda: source.read(1048576), b""):
-        digest.update(block)
-        destination.write(block)
-    check(digest.hexdigest() == expected)
+if output:
+    with private(filename) as source, open(output, "xb") as destination:
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(1048576), b""):
+            digest.update(block)
+            destination.write(block)
+        check(digest.hexdigest() == expected)
 print(expected + (" unpack" if match[2] else " archives"))
 SELECT_SEED
-)
+}
+seed=
+if [[ ( $profile == web || ( $profile == rust && -n $rust ) ) && $name =~ ^[a-z0-9][a-z0-9-]{0,23}\.[a-f0-9]{20}$ ]]; then
+    seed=$(select_seed "")
 fi
 fetch() {
     local url=$1 file=$2 sha=$3 tmp="$lab/download"
@@ -100,19 +118,20 @@ fetch() {
     [[ ! -L "$cache/$file" && -O "$cache/$file" ]]
     (cd "$cache"; echo "$sha  $file" | shasum -a 256 -c - >/dev/null)
 }
-echo "Preparing a disposable Ubuntu ARM64 guest for $name"
-fetch https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-arm64.tar.gz lima-2.3.1.tgz 79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1
-fetch https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-arm64-2.339.1.tar.gz runner-2.339.1.tgz e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
-fetch https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img noble-20261017.img 50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
-tar -xzf "$cache/lima-2.3.1.tgz" -C "$lab/tools"
-ln -s "$cache/noble-20261017.img" "$lab/base.img"
-cat >"$lab/ci.yaml" <<VM
+guest() { lima shell --workdir /tmp ci -- "$@"; }
+# shellcheck disable=SC2016
+worker() { guest sudo -n -u ciworker -H bash -ec 'umask go-w; cd /opt/actions-runner; export PATH="$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/bin:$PATH"; exec "$@"' _ "$@"; }
+# Start a guest from Ubuntu's verified release or from a stopped disk of ours,
+# then check its boundary before any package, bundle, token or job enters it.
+boot() {
+    rm -f "$lab/base.img"
+    ln -s "$1" "$lab/base.img"
+    cat >"$lab/ci.yaml" <<VM
 vmType: vz
 arch: aarch64
 images:
 - location: "$lab/base.img"
   arch: aarch64
-  digest: sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
 mounts: []
 ssh:
   loadDotSSHPubKeys: false
@@ -126,19 +145,21 @@ portForwards:
   guestPortRange: [1, 65535]
   ignore: true
 VM
-if [[ $RUNSKI_ROSETTA == 1 ]]; then
-    cat >>"$lab/ci.yaml" <<'ROSETTA'
+    if [[ $RUNSKI_ROSETTA == 1 ]]; then
+        cat >>"$lab/ci.yaml" <<'ROSETTA'
 vmOpts:
   vz:
     rosetta:
       enabled: true
       binfmt: true
 ROSETTA
-fi
-"$lima" create -y --name ci --cpus "$cpus" --memory "$memory" --disk "$disk" --mount-none "$lab/ci.yaml"
-"$lima" start -y ci
-guest() { "$lima" shell --workdir /tmp ci -- "$@"; }
-guest bash -se -- "$RUNSKI_ROSETTA" <<'GUEST'
+    fi
+    if [[ -e "$LIMA_HOME/_disks/warm/datadisk" ]]; then
+        printf 'additionalDisks:\n- name: warm\n  format: false\n' >>"$lab/ci.yaml"
+    fi
+    lima create -y --name ci --cpus "$cpus" --memory "$memory" --disk "$disk" --mount-none "$lab/ci.yaml"
+    lima start -y ci
+    guest bash -se -- "$RUNSKI_ROSETTA" <<'GUEST'
 set -euo pipefail
 test "$(uname -m)" = aarch64
 test -z "${SSH_AUTH_SOCK:-}"
@@ -156,6 +177,16 @@ if [[ $1 == 1 ]]; then
 else
     test -z "$shares"
 fi
+GUEST
+}
+provision() {
+fetch https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-arm64-2.339.1.tar.gz runner-2.339.1.tgz e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
+fetch https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img noble-20261017.img 50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
+boot "$cache/noble-20261017.img"
+guest bash -se <<'PACKAGES'
+set -euo pipefail
+# Unattended updates would compete with the only job for CPU and the dpkg lock.
+sudo -n systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
 sudo -n apt-get update -qq
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
   ca-certificates curl git jq unzip zip zstd rsync libicu74 libssl3t64 libkrb5-3 \
@@ -164,7 +195,7 @@ sudo -n systemctl start docker
 sudo -n useradd -m -s /bin/bash -G docker ciworker
 sudo -n install -d -m 700 -o ciworker -g ciworker /opt/actions-runner
 sudo -n -u ciworker -H docker info >/dev/null
-GUEST
+PACKAGES
 if [[ $profile == web ]]; then
     # Playwright's Ubuntu 24.04 ARM64 tools and Chromium libraries. Workflows
     # install their locked browser revision as the unprivileged runner user.
@@ -198,7 +229,7 @@ if [[ $profile == rust || $profile == web ]]; then
     # shellcheck disable=SC2016
     COPYFILE_DISABLE=1 tar -cf - -C "$cache" node-22.23.0.txz go-1.27.5.tgz nextest-0.9.152.tgz rustup-1.29.3 |
         guest bash -ec 'umask 077; mkdir "$HOME/packages"; tar -C "$HOME/packages" -xf -'
-    guest bash -se -- "${10:-stable}" <<'RUST'
+    guest bash -se -- "${rust:-stable}" <<'RUST'
 set -euo pipefail
 cd "$HOME/packages"
 sudo -n tar -C /usr/local --strip-components=1 -xJf node-22.23.0.txz
@@ -208,10 +239,13 @@ sudo -n install -m 755 rustup-1.29.3 /usr/local/bin/rustup-init
 components=rustfmt,clippy
 if [[ $1 != stable ]]; then components+=,rustc-dev; fi
 sudo -n -u ciworker -H /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain "$1" --profile minimal --component "$components"
+rm -rf "$HOME/packages"
 RUST
 fi
-# shellcheck disable=SC2016
-worker() { guest sudo -n -u ciworker -H bash -ec 'umask go-w; cd /opt/actions-runner; export PATH="$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/bin:$PATH"; exec "$@"' _ "$@"; }
+if [[ -n $seed && $(select_seed "$lab/seed.tgz") != "$seed" ]]; then
+    echo "The prewarm bundle changed during provisioning" >&2
+    exit 1
+fi
 if [[ -n $seed && $profile == web ]]; then
     # Only the outer archive is opened here. Yarn verifies individual
     # tarballs against the job's own lockfile. No guest can update the seed.
@@ -240,7 +274,7 @@ elif [[ -n $seed ]]; then
     # No host mount, source checkout, token or root shell in this step.
     # shellcheck disable=SC2016
     worker bash -ec 'umask 077; cat > "$HOME/seed.tgz"' <"$lab/seed.tgz"
-    worker bash -se -- "${10}" "${seed% *}" "${seed#* }" <<'PREPARE_RUST'
+    worker bash -se -- "$rust" "${seed% *}" "${seed#* }" <<'PREPARE_RUST'
 set -euo pipefail
 umask 077
 cd "$HOME"
@@ -287,6 +321,154 @@ mkdir -p "$HOME/.cargo/registry"
 cp -a --reflink=auto registry/. "$HOME/.cargo/registry/"
 PREPARE_RUST
 fi
+}
+# Leave no machine identity, host key or login in a stopped disk.
+seal() {
+    guest sudo -n bash -se <<'SEAL'
+set -euo pipefail
+apt-get clean
+rm -f /etc/ssh/ssh_host_* /home/*/.ssh/authorized_keys
+cloud-init clean --logs --machine-id >/dev/null
+journalctl -q --rotate
+journalctl -q --vacuum-time=1s
+fstrim -a
+sync
+SEAL
+    lima stop ci
+}
+# Use a prepared disk for a week at most, so guests keep receiving updates
+# even without a refresh. cp -c shares its blocks instead of copying them.
+clone_image() {
+    [[ -n $(find "$images" -name "$key.raw" -type f -mtime -7) ]] &&
+        cp -c "$images/$key.raw" "$lab/start.raw"
+}
+build_image() {
+    echo "Preparing a guest disk for profile $profile"
+    provision
+    seal
+    cp -c "$LIMA_HOME/ci/disk" "$images/$key.new"
+    touch "$images/$key.new"
+    mv -f "$images/$key.new" "$images/$key.raw"
+    remove_guest
+    rm -f "$lab/seed.tgz"
+    # Any older disk belongs to inputs or a version no longer in use.
+    find "$images" -type f -mtime +8 -delete
+}
+# A pool's cache disk holds what its last verified job kept, or nothing yet.
+# Each guest changes only its own copy.
+attach_warm() {
+    local saved="$cache/warm/${name%%.*}.raw" target="$LIMA_HOME/_disks/warm"
+    mkdir -p "$target"
+    if [[ -f $saved && $(stat -f %z "$saved") == $((warm * 1073741824)) ]]; then
+        cp -c "$saved" "$target/datadisk"
+    else
+        mkfile -n "${warm}g" "$target/datadisk"
+    fi
+}
+mount_warm() {
+    guest sudo -n bash -se <<'MOUNT_WARM'
+set -euo pipefail
+disk=/dev/vdb store=/mnt/runski runner=/opt/actions-runner home=/home/ciworker
+label=$(blkid -p -s LABEL -o value "$disk" || [[ $? == 2 ]])
+if [[ -z $label ]]; then
+    test -z "$(lsblk -nro FSTYPE "$disk" | tr -d '[:space:]')"
+    mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 -L runski-warm "$disk"
+else
+    test "$label" = runski-warm
+fi
+systemctl stop docker.socket docker containerd
+install -d -m 700 "$store"
+mount -o noatime "$disk" "$store"
+# Docker keeps layers with its engine and pulled images with containerd.
+install -d -m 710 "$store/docker"
+install -d -m 711 "$store/containerd"
+install -d -o ciworker -g ciworker "$store/work" "$store/work/_warm" "$store/work/_cache" "$runner/_work"
+mount --bind "$store/docker" /var/lib/docker
+mount --bind "$store/containerd" /var/lib/containerd
+# The workspace shares this mount, so a job can rename kept folders into place.
+mount --bind "$store/work" "$runner/_work"
+if [[ -d $home/.cache ]]; then cp -an "$home/.cache/." "$runner/_work/_cache/"; fi
+rm -rf "$home/.cache"
+ln -s "$runner/_work/_cache" "$home/.cache"
+echo "RUNSKI_WARM=$runner/_work/_warm" >>"$runner/.env"
+chown -h ciworker:ciworker "$home/.cache" "$runner/.env"
+systemctl start docker
+MOUNT_WARM
+}
+# A job can ask to keep its cache disk. Asking grants nothing. The coordinator
+# accepts the disk only after it finds this exact guest's successful job in the
+# workflow and on the branch its operator chose, then replaces the pool's copy.
+offer_warm() {
+    local request offers="$cache/warm/offers"
+    request=$(worker head -c 64 /opt/actions-runner/_work/_warm/.offer 2>/dev/null || true)
+    [[ $request =~ ^[1-9][0-9]{0,18}\ [1-9][0-9]{0,3}$ ]] || return 0
+    # Never offer a disk that was not completely cleaned and detached.
+    guest sudo -n bash -se <<'SCRUB' || return 0
+set -euo pipefail
+work=/mnt/runski/work
+pkill -KILL -u ciworker || true
+# Containers, volumes and build records belong to the finished job. Pulled
+# images and build layers are what the next job can reuse.
+docker ps -aq | xargs -r docker rm -f >/dev/null
+docker volume ls -q | xargs -r docker volume rm -f >/dev/null
+docker network prune -f >/dev/null
+docker buildx history rm --all >/dev/null 2>&1 || true
+systemctl stop docker.socket docker containerd
+find "$work" -mindepth 1 -maxdepth 1 ! -name _warm ! -name _tool ! -name _cache -exec rm -rf {} +
+rm -f "$work/_warm/.offer"
+fstrim /mnt/runski
+umount /opt/actions-runner/_work /var/lib/containerd /var/lib/docker /mnt/runski
+sync
+SCRUB
+    lima stop --force ci
+    mkdir -p "$offers"
+    mv "$LIMA_HOME/_disks/warm/datadisk" "$offers/$name.raw"
+    echo "$request" >"$offers/$name.new"
+    mv "$offers/$name.new" "$offers/$name.offer"
+    echo "Offered the cache disk of $name"
+}
+echo "Preparing a disposable Ubuntu ARM64 guest for $name"
+fetch https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-arm64.tar.gz lima-2.3.1.tgz 79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1
+tar -xzf "$cache/lima-2.3.1.tgz" -C "$lab/tools"
+if [[ $mode == worker ]]; then
+    provision
+else
+    images="$cache/images"
+    mkdir -p "$images"
+    # Every input of the disk, including this script and its pinned downloads.
+    key=$(printf '%s\0' "$BASH_EXECUTION_STRING" "$USER" "$disk" "$profile" "$RUNSKI_ROSETTA" "$rust" "$seed" |
+        shasum -a 256 | cut -c1-40)
+    if [[ $mode == prepare ]] || ! clone_image; then
+        # One guest builds a missing disk while the others wait for it.
+        exec 9>"$images/$key.lock"
+        /usr/bin/python3 -IB -c '
+import fcntl, sys, time
+for _ in range(1200):
+    try:
+        sys.exit(fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB))
+    except BlockingIOError:
+        time.sleep(1)
+sys.exit("Timed out waiting for another prepared disk")'
+        if [[ $mode == prepare ]]; then
+            [[ -n $(find "$images" -name "$key.raw" -type f -mmin -1200) ]] || build_image
+            echo "The prepared disk is current"
+            exit 0
+        fi
+        clone_image || { build_image; clone_image; }
+        exec 9>&-
+    fi
+    suspect="$images/$key.raw"
+    if [[ $warm != 0 ]]; then attach_warm; fi
+    boot "$lab/start.raw"
+    rm -f "$lab/start.raw"
+    if [[ $warm != 0 ]]; then
+        suspect="$cache/warm/${name%%.*}.raw"
+        mount_warm
+    fi
+    # shellcheck disable=SC2016
+    worker bash -ec 'for _ in {1..60}; do if docker info >/dev/null 2>&1; then exit 0; fi; sleep 0.5; done; exit 1'
+    suspect=
+fi
 # shellcheck disable=SC2016
 printf '%s\n' "$registration" | worker bash -ec '
     IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN
@@ -298,5 +480,6 @@ echo "Registered $name for one job"
 worker timeout --signal=INT --kill-after=60 "${lifetime}m" ./run.sh &
 pid=$!
 wait "$pid"
+if [[ $warm != 0 ]]; then offer_warm; fi
 """#
 }

@@ -1,5 +1,11 @@
 # Choosing when to wait for a worker
 
+To share one Mac between several repositories, use
+[the Studio guide](STUDIO.md). Its workflow `studio-queue.yml` gets live
+answers and replaces the scheduled rechecks on this page. The routers below
+still work. Use them for independent pools, for pools spread over several
+Macs, and for workflows that have not moved yet.
+
 Use the [reusable router](../.github/workflows/route.yml) to decide whether a
 short wait should reduce elapsed CI time. The caller supplies typical job
 durations, in seconds, for a group of jobs that run in parallel. The Studio
@@ -99,6 +105,8 @@ Short tasks can use equal duration
 estimates to prefer idle slots without waiting.
 
 ## Studio-first queue
+
+New callers should use [studio-queue.yml](STUDIO.md#use-it-from-a-workflow).
 
 Use [studio-first.yml](../.github/workflows/studio-first.yml) to prefer
 a complete allocation on the Studio even when GitHub has idle hosted
@@ -206,77 +214,22 @@ the host operating system and other workloads still share the CPU.
 
 ## One build host across repositories
 
-Set `shared-turn: true` on the Studio-first caller for each heavy workflow
-that uses the same physical host. The Studio grants one first attempt at a
-time across these callers. Jobs within that workflow still run in parallel.
-Other workflows, including lightweight checks, keep their existing routing.
-Older branches without the input can still overlap. Drain existing builds
-before measuring a cutover.
-
-Add the following to the existing `with` section of the caller. Keep the
-selector job name `Studio selective attempt` and its existing eligibility
-guards. Keep the original hosted destinations for empty routes and retries.
+Set `shared-turn: true` on a `studio-first.yml` caller for each heavy
+workflow that uses the same physical host. The Mac then serves one of these
+runs at a time. Jobs within the run still work in parallel. The
+[Studio coordinator](STUDIO.md#how-it-works) answers these callers through the
+environment variable `RUNSKI_TURN` and serves them in one queue with callers
+of `studio-queue.yml`, so repositories can move one after the other.
 
 ~~~yaml
 shared-turn: true
 max-wait: '600'
 ~~~
 
-### Install the coordinator
-
-Run one coordinator in the operator's login session on the Studio. It uses
-the existing GitHub CLI login, sealed discovery keys and `runski-routing`
-environment. It needs read access to Actions runs and jobs in each private
-repository and write access to that environment's variables. No operator
-credential goes to the caller. The existing capacity publishers keep running.
-
-Create a private JSON file outside the pool config directory. Use the exact
-repository casing and one heavy workflow file per repository. Set
-`seconds` to the typical elapsed time from submission to completion. This
-estimate only affects when other repositories recheck.
-
-~~~json
-{
-  "example/api": {"workflow": "ci.yml", "seconds": 270},
-  "example/client": {"workflow": "source-checks.yml", "seconds": 220}
-}
-~~~
-
-From the reviewed tools directory, check access and signing first. Keep
-`shared-turn.py`, `publish-forecast.py` and `fleet.py` together. Use an
-absolute path, permissions 0600 for the file and 0700 for the directory.
-
-~~~sh
-root="$HOME/.runski-fleet"
-mkdir -m 700 "$root/shared-turn"
-export RUNSKI_BIN="$HOME/.local/bin/runski"
-/usr/bin/python3 -IB shared-turn.py --config "$root/turns.json" --state "$root/shared-turn"
-~~~
-
-Append `--serve` to publish. For login recovery, add
-`--shared-turns "$root/turns.json"` to the existing
-`local-agents.py --forecast` staging command and install the additional
-`dev.runski.local.shared-turn.plist`. Keep the login session and the state
-directory across restarts. Use the same state directory for all instances.
-A local file lock prevents two publishers there. Stop the old coordinator
-and drain its jobs before switching physical hosts. Starting another copy
-with separate state can grant overlapping turns.
-
-### How a turn works
-
-The coordinator checks up to 20 recent runs of each configured workflow
-every 20 seconds when idle. It chooses the earliest visible eligible run by
-creation time, then run ID. A brief grace period lets GitHub expand the
-selector. A skipped selector, a fork, Dependabot or a later attempt cannot
-obtain a turn. When occupied, the coordinator checks the exact owner every
-12 seconds. A durable owner record survives restarts, missing list entries
-and API errors. By default it keeps the turn until the first attempt ends.
-
-If a workflow can fall back to GitHub after receiving a turn, you can
-release it as soon as GitHub confirms hosted placement. In the private
-configuration, list **every job that could use a Studio worker** with its
-exact displayed name and single hosted fallback label. For example, a
-workflow whose only routed jobs are `build` and `mac` can use this entry.
+These callers never say how many workers they take. The coordinator keeps
+their turn until the run ends. List every job that could use the Mac, with
+its exact displayed name and its hosted label, to free the Mac as soon as
+GitHub confirms that all of them run elsewhere.
 
 ~~~json
 {
@@ -288,36 +241,8 @@ workflow whose only routed jobs are `build` and `mac` can use this entry.
 }
 ~~~
 
-The operator checks the first attempt's job inventory when selecting or
-renewing that owner. Every configured job must appear once and have a
-confirmed hosted label. Any self-hosted assignment vetoes early release.
-Missing, ambiguous or incomplete placement keeps the existing turn.
-A fully hosted run also stays out of the queue after a restart. Keep the
-mapping in sync when adding or renaming routed jobs. Omit it if placement
-cannot be confirmed this way. This adds up to one job-list read per
-12-second owner check during an active run.
-
-Only the owning repository receives its exact run ID in the signed
-`RUNSKI_TURN` environment variable. Other callers receive an idle or waiting
-signal. The signatures use the discovery forecast format with a single
-entry. Reserve `idle`, `waiting` and `turn-<run-id>` for these signals.
-The selector still checks the ordinary signed capacity report, input pins,
-and job reservations. All checks happen on GitHub before checkout. The
-shared order replaces the repository-only `serial` scan and its handoff
-delay for participating runs. A new run may need another selector job
-before the coordinator observes it. The same six-pass, ten-minute maximum
-applies. Missing, invalid or expired reports select the original runners.
-
-Budget for three list reads per 20 seconds with three idle repositories,
-plus one variable update per repository about every 40 seconds and extra
-requests at transitions. The coordinator checks the operator's REST quota
-every two minutes. It pauses new reports when fewer than 150 calls remain
-or the remaining budget falls below 75% of the proportional allowance
-until reset. The owner stays on disk and stale reports fall back to GitHub. To
-pause this policy, select hosted CI with `CI_PROVIDER=github`. To remove it,
-revert the input in the callers, let current runs finish and stop the
-coordinator. Keep the regular publishers and workers installed.
-
+A missing, repeated or self-hosted job in that list keeps the turn. Remove
+`hosted-jobs` once the caller uses `studio-queue.yml`.
 
 ## Coordinate competing workflows
 

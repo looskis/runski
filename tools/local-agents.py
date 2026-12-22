@@ -14,7 +14,7 @@ fleet = runpy.run_path(str(HERE / "fleet.py"))
 
 
 def definitions(configs, home, user, retire=False, recover=False, forecast=False, durations=None, prewarm_macos=None,
-                shared_turns=None):
+                shared_turns=None, capacity=True):
     """Emit a local agent per pool and a single set of publishers per repository."""
     if durations is not None and (not forecast or not durations.is_absolute()):
         raise ValueError("--durations requires --forecast and an absolute JSON file path")
@@ -64,8 +64,9 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
     if prewarm_macos is not None and prewarm_macos not in pools:
         raise ValueError("Unknown macOS prewarm pool")
     for key, repo in publishers.items():
-        yield agent("discovery." + key.replace("/", "."), "publish-capacity.py",
-                    [repo, "--serve"], {"RUNSKI_BIN": str(binary / "runski")})
+        if capacity:
+            yield agent("discovery." + key.replace("/", "."), "publish-capacity.py",
+                        [repo, "--serve"], {"RUNSKI_BIN": str(binary / "runski")})
         if forecast:
             args = [repo, "--configs", str(config_dir), "--state", str(home / ".runski-fleet"), "--serve"]
             if durations is not None:
@@ -74,18 +75,23 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
                         args, {"RUNSKI_BIN": str(binary / "runski")})
 
     if shared_turns is not None:
-        if not forecast or not shared_turns.is_absolute():
-            raise ValueError("Use --forecast and an absolute --shared-turns configuration")
+        if not shared_turns.is_absolute():
+            raise ValueError("Use an absolute --shared-turns configuration")
         turns = runpy.run_path(str(HERE / "shared-turn.py"))
         turns["private"](shared_turns)
         mapping = turns["config"](json.loads(shared_turns.read_text(),
                                               object_pairs_hook=turns["forecast"]["unique"]))
         if not set(mapping).issubset(publishers.values()):
-            raise ValueError("Each shared workflow needs a local forecast publisher")
+            raise ValueError("Each shared workflow needs a local pool")
+        folders = {path.resolve(strict=True).parent for path in configs}
+        if len(folders) != 1:
+            raise ValueError("--shared-turns requires all pool configs in one directory")
         state = home / ".runski-fleet" / "shared-turn"
-        yield agent("shared-turn", "shared-turn.py",
-                    ["--config", str(shared_turns), "--state", str(state), "--serve"],
-                    {"RUNSKI_BIN": str(binary / "runski")})
+        turn = agent("shared-turn", "shared-turn.py",
+                     ["--config", str(shared_turns), "--state", str(state), "--pools", str(folders.pop()), "--serve"],
+                     {"RUNSKI_BIN": str(binary / "runski")})
+        # Answers expire after 90 seconds. Come back before waiting runs give up.
+        yield dict(turn, ThrottleInterval=10)
 
 
 def stage(directory, agents):
@@ -108,6 +114,8 @@ def main():
                         help="Recover local pools after a verified host reboot")
     parser.add_argument("--forecast", action="store_true",
                         help="Also publish per-pool availability forecasts for each repository")
+    parser.add_argument("--no-capacity", action="store_true",
+                        help="Skip the capacity report, which only the pick-runner action reads")
     parser.add_argument("--durations", type=Path, help="Absolute path to forecast job durations JSON")
     parser.add_argument("--prewarm-macos", metavar="POOL",
                         help="Prepare a fresh, unregistered guest for this single-slot Mac pool")
@@ -120,7 +128,8 @@ def main():
     home = Path.home()
     user = pwd.getpwuid(os.getuid()).pw_name
     agents = list(definitions(args.configs, home, user, args.retire_expired, args.recover_after_reboot,
-                              args.forecast, args.durations, args.prewarm_macos, args.shared_turns))
+                              args.forecast, args.durations, args.prewarm_macos, args.shared_turns,
+                              not args.no_capacity))
     logs = home / ".runski-fleet" / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in [logs.parent, logs]:

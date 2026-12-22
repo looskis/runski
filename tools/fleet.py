@@ -37,7 +37,8 @@ def number(value, low, high):
 
 
 def config(data):
-    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image", "rosetta"}
+    fields = {"repository", "pool", "hosts", "idle", "profile", "labels", "lifetime", "platform", "image", "rosetta",
+              "prepared", "warm"}
     require(isinstance(data, dict) and set(data) <= fields, "unknown fleet setting")
     repo = data["repository"]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo)
@@ -46,8 +47,17 @@ def config(data):
     require(data.setdefault("profile", "rust") in ("base", "rust", "web"), "invalid profile")
     require(data.setdefault("platform", "linux") in ("linux", "macos"), "invalid platform")
     require(isinstance(data.get("rosetta", False), bool), "rosetta must be a boolean")
+    require(isinstance(data.get("prepared", False), bool), "prepared must be a boolean")
+    if "warm" in data:
+        warm = data["warm"]
+        require(isinstance(warm, dict) and set(warm) <= {"disk", "workflow", "branch"} and data.get("prepared"),
+                "a warm cache disk needs a prepared pool, a disk limit and a workflow")
+        number(warm["disk"], 20, 2048)
+        require(re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", warm["workflow"])
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,99}", warm.setdefault("branch", "main")),
+                "invalid warm disk workflow or branch")
     if data["platform"] == "macos":
-        require("rosetta" not in data, "rosetta applies only to Linux pools")
+        require(not {"rosetta", "prepared", "warm"} & set(data), "Linux disk and rosetta settings require a Linux pool")
         require(data["profile"] != "web", "web profile requires Linux")
         require(re.fullmatch(r"ghcr\.io/cirruslabs/macos-[a-z0-9._-]+@sha256:[0-9a-f]{64}",
                              data.get("image", "")), "expected a digest-pinned macOS Tart image")
@@ -190,28 +200,60 @@ def locked(root, pool, cfg=None):
         yield prior
 
 
+class Reader:
+    """Read GitHub through gh. An unchanged answer uses none of the hourly requests."""
+    def __init__(self):
+        self.answers = {}
+
+    def get(self, path):
+        tag, body, _ = self.answers.get(path, (None, None, 0))
+        done = subprocess.run(["gh", "api", "--hostname", "github.com", "--include", path,
+                               *(["--header", "If-None-Match: " + tag] if tag else [])],
+                              timeout=30, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL)
+        head, _, latest = done.stdout.partition(b"\r\n\r\n")
+        status, *fields = head.decode("latin-1").splitlines() or [""]
+        if done.returncode == 0 and re.fullmatch(r"HTTP/[0-9.]+ 200\b.*", status):
+            tag, body = next((f[6:] for f in fields if f.lower().startswith("etag: ")), None), latest
+        elif not (tag and re.fullmatch(r"HTTP/[0-9.]+ 304\b.*", status)):
+            raise OSError("GitHub read failed")
+        now = time.monotonic()
+        self.answers[path] = tag, body, now
+        for old in [key for key, value in list(self.answers.items()) if now - value[2] > 1800]:
+            self.answers.pop(old, None)
+        return body
+
+
+READER = Reader()
+
+
+def runner_rows(repo):
+    rows = []
+    for page in range(1, 101):
+        data = json.loads(READER.get(f"repos/{repo}/actions/runners?per_page=100&page={page}"))
+        rows += data["runners"]
+        if len(rows) >= data["total_count"] or not data["runners"]:
+            return rows
+    raise ValueError("incomplete runner inventory")
+
+
 def api(repo, path, method, query):
     result = subprocess.run(["gh", "api", "--hostname", "github.com", "--method", method,
-                             "repos/" + repo + "/actions/runners" + path, *(["--jq", query] if query else []),
-                             *(["--paginate"] if method == "GET" and path.startswith("?") else [])],
+                             "repos/" + repo + "/actions/runners" + path, *(["--jq", query] if query else [])],
                             timeout=30, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=True)
     return result.stdout.strip()
 
 
 def inventory(repo, prefix):
-    rows = api(repo, "?per_page=100", "GET", '.runners[] | [.name, .busy] | @tsv')
-    return {name: busy == "true" for line in rows.decode().splitlines()
-            for name, busy in [line.split("\t")] if name.startswith(prefix)}
+    return {row["name"]: row["busy"] for row in runner_rows(repo) if row["name"].startswith(prefix)}
 
 
 def registrations(repo, prefix):
-    # Reject duplicates even across pages. Never pick an ID by name after expiry.
-    rows = api(repo, "?per_page=100", "GET", ".runners[] | @json")
+    # Reject duplicates even across pages. Leftover runners are removed by these IDs.
     seen = set()
     records = {}
-    for line in rows.splitlines():
-        row = json.loads(line)
+    for row in runner_rows(repo):
         name, rid = row["name"], row["id"]
         require(isinstance(name, str) and type(rid) is int and rid > 0
                 and rid not in seen and name not in records and type(row["busy"]) is bool,
@@ -220,58 +262,6 @@ def registrations(repo, prefix):
         if name.startswith(prefix):
             records[name] = row
     return records
-
-
-@dataclass
-class Expiry:
-    # Exists only for this live launch. Never reconstruct authority from disk.
-    repo: str
-    alias: str
-    name: str
-    label: str
-    earliest: float
-    runner_id: int = None
-    last_seen: float = 0
-    offline: float = None
-    platform: str = "linux"
-
-    def matches(self, row, *, busy=False):
-        return (isinstance(row, dict) and row.get("name") == self.name
-                and type(row.get("id")) is int and row["id"] > 0
-                and (self.runner_id is None or self.runner_id == row["id"])
-                and row.get("busy") is busy and isinstance(row.get("os"), str)
-                and row["os"].lower() == self.platform
-                and isinstance(row.get("labels"), list)
-                and all(isinstance(label, dict) for label in row["labels"])
-                and {self.label, f"runski-{self.platform}-arm64"} <= {label.get("name") for label in row["labels"]})
-
-    def observe(self, row, retired):
-        now = time.monotonic()
-        if row is None and not retired and self.runner_id is None:
-            return True  # Still provisioning.
-        if not self.matches(row) or (self.runner_id and now - self.last_seen > 90):
-            return False
-        self.last_seen = now
-        if not retired:
-            if row.get("status") == "online":
-                self.runner_id = row["id"]
-                return True
-            return row.get("status") == "offline" and (self.runner_id is None or now >= self.earliest)
-        # Only an acknowledged, timed-out VM with a previously seen online
-        # registration reaches this point. Two offline samples, then re-read by ID.
-        if self.runner_id is None or now < self.earliest or row.get("status") != "offline":
-            return False
-        if self.offline is None:
-            self.offline = now
-            return True
-        if now - self.offline < 15:
-            return True
-        path = "/" + str(self.runner_id)
-        current = json.loads(api(self.repo, path, "GET", None))
-        if self.matches(current) and current.get("status") == "offline":
-            api(self.repo, path, "DELETE", None)
-            print(f"{self.alias}: retired expired {self.name} (id {self.runner_id})", flush=True)
-        return False
 
 
 def cleanup_marker(cfg):
@@ -292,15 +282,18 @@ def command(cfg, host, name):
                 "--profile", cfg["profile"], "--lifetime", str(cfg["lifetime"])]
         if cfg.get("rosetta"):
             args.append("--rosetta")
+        if cfg.get("prepared"):
+            args.append("--prepared")
+        if cfg.get("warm"):
+            args += ["--warm-disk", str(cfg["warm"]["disk"])]
         if labels:
             args += ["--labels", labels]
     if cfg.get("local"):
-        path = str(Path.home() / executable)
-        if cfg["platform"] == "linux":
-            # An operator can pin a worker build to one local agent without
-            # upgrading other pools. No path comes from the pool JSON.
-            path = os.environ.get("RUNSKI_BIN", path)
-            require(Path(path).is_absolute(), "use an absolute RUNSKI_BIN path")
+        # An operator can pin a worker build to one local agent without
+        # upgrading other pools. No path comes from the pool JSON.
+        setting = "RUNSKI_BIN" if cfg["platform"] == "linux" else "RUNSKI_MAC_WORKER"
+        path = os.environ.get(setting, str(Path.home() / executable))
+        require(Path(path).is_absolute(), f"use an absolute {setting} path")
         return [path, *args]
     # Never relay guest output. Require the supervisor's final cleanup marker.
     check = (f'last=$("$HOME/{executable}" ' + shlex.join(args) +
@@ -312,6 +305,57 @@ def command(cfg, host, name):
             *(["-F", str(cfg["ssh_config"])] if cfg.get("ssh_config") else []),
             "--", host["alias"],
             "/bin/bash -o pipefail -c " + shlex.quote(check)]
+
+
+def accepted(cfg, name, run, attempt):
+    """Whether this exact guest's job may set its pool's cache disk. None means GitHub is not done yet."""
+    def read(path, query):
+        done = subprocess.run(["gh", "api", "--hostname", "github.com", "--paginate", f"repos/{cfg['repository']}/{path}",
+                               "--jq", query], timeout=60, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True)
+        return [json.loads(line) for line in done.stdout.splitlines()]
+
+    warm, path = cfg["warm"], f"actions/runs/{run}/attempts/{attempt}"
+    # Pull request jobs can write the same request. Only a trusted event in the
+    # one chosen workflow, on the chosen branch of this repository, counts.
+    [row] = read(path, "{path, event, branch: .head_branch, source: .head_repository.full_name} | @json")
+    if (row["path"].split("@")[0] != warm["workflow"] or row["branch"] != warm["branch"]
+            or row["event"] not in ("push", "schedule", "workflow_dispatch")
+            or str(row["source"]).lower() != cfg["repository"].lower()):
+        return False
+    jobs = [job for job in read(path + "/jobs?per_page=100", ".jobs[] | {runner_name, status, conclusion} | @json")
+            if job["runner_name"] == name]
+    if len(jobs) != 1 or jobs[0]["status"] != "completed":
+        return None
+    return jobs[0]["conclusion"] == "success"
+
+
+def settle_warm(cfg, folder):
+    """Decide on cache disks that finished guests of this pool offered."""
+    waiting = []
+    for disk in (folder / "offers").glob(cfg["pool"] + ".*.raw"):
+        offer = disk.with_suffix(".offer")
+        age = time.time() - disk.stat().st_ctime
+        match = offer.is_file() and re.fullmatch(r"([1-9][0-9]{0,18}) ([1-9][0-9]{0,3})\n", offer.read_text())
+        if match:
+            waiting.append((int(match[1]), int(match[2]), age, disk, offer))
+        elif age > 900:  # Its supervisor stopped before it completed the offer.
+            disk.unlink()
+            offer.unlink(missing_ok=True)
+    # Oldest first, so the latest verified job decides.
+    for run, attempt, age, disk, offer in sorted(waiting):
+        try:
+            verdict = accepted(cfg, disk.stem, run, attempt)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            verdict = None
+        if verdict is None and age < 900:
+            continue
+        if verdict:
+            os.replace(disk, folder / (cfg["pool"] + ".raw"))
+        else:
+            disk.unlink()
+        offer.unlink()
+        print(f"{disk.stem}: {'kept' if verdict else 'discarded'} its cache disk", flush=True)
 
 
 class LocalOutput(threading.Thread):
@@ -331,6 +375,59 @@ class LocalOutput(threading.Thread):
         except OSError:
             return
         self.clean = tail == self.marker
+
+
+def supervisor_env(cfg):
+    clean = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
+    if cfg.get("local"):
+        return dict(clean, PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+    return dict(clean, **{k: os.environ[k] for k in ("PATH", "SSH_AUTH_SOCK") if k in os.environ})
+
+
+class Refresh:
+    """Renew a local pool's prepared disk once a night, while none of its guests has a job."""
+    HOUR = 3
+
+    def __init__(self, cfg):
+        self.cfg = cfg if cfg.get("local") and cfg.get("prepared") else None
+        self.proc = self.output = self.day = None
+
+    def poll(self, busy):
+        now = time.localtime()
+        if self.proc:
+            if self.proc.poll() is not None:
+                self.finish()
+        elif self.cfg and not busy and now.tm_hour == self.HOUR and self.day != now.tm_yday:
+            self.day = now.tm_yday
+            name = self.cfg["pool"] + "." + secrets.token_hex(10)
+            self.proc = subprocess.Popen(command(self.cfg, self.cfg["hosts"][0], name) + ["--prepare-only"],
+                                         env=supervisor_env(self.cfg), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+            self.output = LocalOutput(self.proc.stdout, self.cfg)
+            self.output.start()
+
+    def finish(self):
+        self.output.join(timeout=5)
+        clean, code, self.proc = self.output.clean, self.proc.returncode, None
+        print(f"Prepared disk refresh exited {code}" + ("" if clean else ". Inspect its VM and private lab in /tmp"),
+              flush=True)
+        if not clean:
+            self.cfg = None
+
+    def stop(self):
+        if not self.proc:
+            return
+        for sig, seconds in ((signal.SIGTERM, 60), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(self.proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=seconds)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        self.finish()
 
 
 def registration_token(cfg):
@@ -354,36 +451,66 @@ class Slot:
     ready: float = 0
     failures: int = 0
     retired: Path = None
+    leftover: float = None
     notified: bool = False
-    expiry: Expiry = None
     output: LocalOutput = None
     standby_stat: object = None
+    record: str = ""
+    started: float = 0
+    offline: float = None
+    spared: bool = False
+    replaced: bool = False
 
-    def reconcile(self, runners, records=None):
-        if self.expiry:
-            try:
-                if (self.retired and (self.retired.stem != self.name or
-                        self.retired.read_text().split() != [self.expiry.repo, self.expiry.alias])):
-                    self.expiry = None
-                elif not self.expiry.observe(records.get(self.name), self.retired is not None):
-                    self.expiry = None
-                    if self.retired and self.name in runners:
-                        return  # Allow a refresh before reporting a lingering registration.
-            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-                self.expiry = None
+    def reconcile(self, cfg, runners, records=None):
+        """Free this slot once GitHub no longer lists the runner of its finished VM."""
         if not self.retired:
             return
-        name = self.retired.stem
+        name, now = self.retired.stem, time.monotonic()
+        automatic = cfg.get("retire_expired")
+        if name in runners:
+            if self.leftover is None:
+                self.leftover = now
+            row = (records or {}).get(name, {})
+            if (automatic and now - self.leftover >= 15
+                    and row.get("busy") is False and row.get("status") == "offline"):
+                # This lease proves that the VM is gone, and no other VM ever had its random
+                # name. GitHub drops a used runner itself and refuses to remove one with a job.
+                try:
+                    api(cfg["repository"], f"/{row['id']}", "DELETE", None)
+                    del runners[name]
+                    print(f"{self.host['alias']}: removed the leftover runner {name}", flush=True)
+                except (OSError, subprocess.SubprocessError):
+                    pass  # Try again on the next pass.
         if name not in runners:
             self.retired.unlink()
-            self.retired = None
+            self.retired = self.leftover = None
             self.notified = False
-        elif not self.expiry and not self.notified:
+        elif not self.notified and now - self.leftover >= (300 if automatic else 0):
             print(f"{self.host['alias']}: slot paused for {name} after VM teardown. "
                   "If the registration persists, verify it is offline and remove only that exact "
                   "runner in GitHub Actions settings. This slot resumes when it disappears.",
                   file=sys.stderr)
             self.notified = True
+
+    def outdated(self, cfg, row):
+        """Whether an idle VM should make room for a new one."""
+        now = time.monotonic()
+        self.offline = None if row.get("status") == "online" else self.offline or now
+        # A VM ends at its lifetime, even in the middle of a job it started late.
+        return row.get("busy") is False and (now - self.started > cfg["lifetime"] * 45
+                                             or self.offline is not None and now - self.offline > 600)
+
+    def replace(self, cfg, row):
+        try:
+            api(cfg["repository"], f"/{row['id']}", "DELETE", None)  # Refused if it just received a job.
+        except (OSError, subprocess.SubprocessError):
+            return
+        self.replaced = True
+        print(f"{self.host['alias']}: replacing the idle VM {self.name}", flush=True)
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
     def backoff(self):
         self.failures = min(6, self.failures + 1)
@@ -399,25 +526,18 @@ class Slot:
         self.lease = root / (self.name + (".standby" if standby else ".active"))
         if standby:
             require(not any(root.glob(self.name + ".*")), "conflicting standby identity")
-        self.notified = False
-        if cfg.get("retire_expired"):
-            label = "runski-lease-" + secrets.token_hex(12)
-            cfg = dict(cfg, labels=cfg["labels"] + [label])
-            self.expiry = Expiry(cfg["repository"], self.host["alias"], self.name, label,
-                                 time.monotonic() + cfg["lifetime"] * 60, platform=cfg["platform"])
+        self.notified = self.spared = self.replaced = False
+        self.offline, self.started = None, time.monotonic()
+        self.record = cfg["repository"] + " " + self.host["alias"] + "\n"
         # Write before spawning. On a crash a subsequent invocation must stop for reconciliation.
         with self.lease.open("x") as f:
-            f.write(cfg["repository"] + " " + self.host["alias"] + "\n")
+            f.write(self.record)
             if standby:
                 os.fchmod(f.fileno(), 0o600)
                 f.flush()
                 os.fsync(f.fileno())
                 self.standby_stat = os.fstat(f.fileno())
-        clean_env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
-        if cfg.get("local"):
-            clean_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-        else:
-            clean_env.update({k: os.environ[k] for k in ("PATH", "SSH_AUTH_SOCK") if k in os.environ})
+        clean_env = supervisor_env(cfg)
         argv = command(cfg, self.host, self.name)
         if standby:
             argv.append("--standby")
@@ -426,7 +546,6 @@ class Slot:
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError:
-            self.expiry = None
             self.lease.unlink()
             raise
         if cfg.get("local"):
@@ -449,7 +568,7 @@ class Slot:
         info = private_file(self.lease)
         require(self.lease.name == self.name + ".standby" and os.path.samestat(info, self.standby_stat)
                 and info.st_mtime_ns == self.standby_stat.st_mtime_ns
-                and self.lease.read_text() == self.expiry.repo + " localhost\n",
+                and self.lease.read_text() == self.record,
                 f"inspect changed standby lease {self.lease}")
 
     def promote(self, cfg, stop):
@@ -467,14 +586,14 @@ class Slot:
         check_reservations()
         if stop.is_set() or self.proc.poll() is not None:
             return False
-        # The forecast's lease age and expiry both start at admission. A
+        # The forecast's lease age and the lifetime both start at admission. A
         # crash after the rename leaves the ordinary active reservation.
         path = self.lease.with_suffix(".active")
         require(not os.path.lexists(path), f"inspect existing reservation {path}")
         self.lease = self.lease.rename(path)
         self.standby_stat = None
         os.utime(self.lease, follow_symlinks=False)
-        self.expiry.earliest = time.monotonic() + cfg["lifetime"] * 60
+        self.started = time.monotonic()
         self.register(token)
         return True
 
@@ -499,8 +618,6 @@ class Slot:
             self.lease.unlink()
             print(f"{self.name}: unregistered standby exited {code}", flush=True)
             return code
-        if code != 124 or (self.expiry and time.monotonic() < self.expiry.earliest):
-            self.expiry = None
         if once:
             self.lease.unlink()
         else:
@@ -574,6 +691,8 @@ def run(cfg, root, once, stop, prior=frozenset()):
         slot.retired = path
     target = len(slots) if once else cfg["idle"]
     failed = False
+    refresh = Refresh({} if once else cfg)
+    warm = Path.home() / "Library/Caches/dev.runski/linux/warm" if cfg.get("warm") and cfg.get("local") else None
     try:
         while not stop.is_set():
             if standby:
@@ -591,7 +710,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 if code is None:
                     continue
                 code = s.finish(code, once)
-                if code:
+                if code and not s.replaced:
                     failed = True
                     s.backoff()
                 else:
@@ -612,21 +731,24 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 else:
                     runners = inventory(cfg["repository"], prefix)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-                for s in slots:
-                    s.expiry = None
                 if once:
                     raise
                 print("Runner inventory unavailable. Pausing new starts.", file=sys.stderr)
                 stop.wait(30)
                 continue
-            # A busy observation consumes the active registration's expiry
-            # proof below. It can therefore trigger at most one preparation.
+            # Each guest's job triggers at most one preparation.
             owner = slots[0]
-            prepare = (prewarm and not standby and not standby_failed and owner.proc and owner.expiry
-                       and owner.expiry.matches(records.get(owner.name), busy=True)
-                       and records[owner.name].get("status") == "online")
+            row = records.get(owner.name, {}) if prewarm else {}
+            prepare = (not standby and not standby_failed and owner.proc and not owner.spared
+                       and row.get("busy") is True and row.get("status") == "online")
             for s in slots:
-                s.reconcile(runners, records)
+                s.reconcile(cfg, runners, records)
+            refresh.poll(any(runners.values()))
+            if warm:
+                try:
+                    settle_warm(cfg, warm)
+                except OSError:  # Never stop a pool over its cache.
+                    print(f"Inspect the cache disk offers under {warm}", file=sys.stderr)
             retired = {s.retired.stem for s in slots if s.retired}
             if once and retired:
                 raise RuntimeError("Not all slots are ready. Check the named registrations above.")
@@ -641,6 +763,7 @@ def run(cfg, root, once, stop, prior=frozenset()):
                 stop.wait(30)
                 continue
             if prepare and not stop.is_set() and owner.proc.poll() is None:
+                owner.spared = True
                 standby = Slot(owner.host)
                 try:
                     standby.start(cfg, prefix, root, standby=True)
@@ -650,8 +773,17 @@ def run(cfg, root, once, stop, prior=frozenset()):
                     standby_failed = any(root.glob(prefix + "*.standby"))
                     standby = None
                     print("Standby preparation unavailable. Leaving the active guest alone.", file=sys.stderr)
-            # Booting or offline children consume a slot and an idle reservation.
-            needed = target - sum(not runners.get(name, False) for name in active)
+            # Booting children consume a slot and an idle reservation. Idle ones that are
+            # due for replacement do not, so each leaves only after its replacement is
+            # online, or when no slot is free, and never while this pool has a job.
+            old = [s for s in slots if cfg.get("local") and cfg.get("retire_expired") and s.proc and not s.replaced
+                   and s.name in runners and s.outdated(cfg, records[s.name])]
+            current = [s.name for s in slots if s.proc and s not in old and not s.replaced]
+            needed = target - sum(not runners.get(name, False) for name in current)
+            if (old and not any(runners.values()) and not any(s.replaced and s.proc for s in slots)
+                    and (needed <= 0 or all(s.proc or s.retired for s in slots))
+                    and all(records.get(name, {}).get("status") == "online" for name in current)):
+                old[0].replace(cfg, records[old[0].name])
             for index, s in enumerate(slots):
                 if stop.is_set() or needed <= 0:
                     break
@@ -686,13 +818,13 @@ def run(cfg, root, once, stop, prior=frozenset()):
             elif (not once and cfg.get("local") and len(active) == len(slots)
                   and set(runners) == active):
                 # No room for another VM until a supervisor exits. Wake on
-                # that local event, keeping the inventory heartbeat inside
-                # the 90s expiry-proof window. Never slow down reconciliation
-                # while a runner is registering or being retired.
+                # that local event. Never slow down reconciliation while a
+                # runner is registering or being retired.
                 watch = slots
                 interval = 60
             wait_for_refresh(stop, interval, watch)
     finally:
+        refresh.stop()
         if standby:
             slots.append(standby)
         if cfg.get("local"):
@@ -722,7 +854,8 @@ def main():
     for name in ("check", "once", "serve"):
         mode.add_argument("--" + name, action="store_true")
     parser.add_argument("--retire-expired", action="store_true",
-                        help="In serve mode, remove verified offline registrations of this process's expired idle VMs")
+                        help="In serve mode, replace idle local VMs well before their lifetime ends, and remove the "
+                             "offline runners that finished VMs left behind")
     parser.add_argument("--prewarm-macos", action="store_true",
                         help="Prepare an unregistered standby for one local macOS slot during a busy job")
     parser.add_argument("--recover-after-reboot", action="store_true",
@@ -737,6 +870,7 @@ def main():
         require(len(cfg["hosts"]) == 1 and cfg["hosts"][0]["alias"] == "localhost",
                 "--local requires exactly one host with alias localhost")
         cfg["local"] = True
+    require(args.local or "warm" not in cfg, "a warm cache disk requires --local")
     if args.recover_after_reboot:
         cfg["recover_after_reboot"] = True
     if args.retire_expired:

@@ -10,6 +10,9 @@ dedicated non-root account for Linux guests. Check the prerequisites of
 install the Tart supervisor on each host and use a separate pool with
 `"platform": "macos"` and a digest-pinned image. The default is Linux.
 
+To run all pools of one Mac from a single file, use [the Studio
+guide](STUDIO.md). It installs everything on this page for you.
+
 ## Run everything on one Mac
 
 Use the [local fleet](../tools/fleet.py) on a trusted Apple Silicon Mac with
@@ -68,7 +71,8 @@ done
 
 The generator writes one LaunchAgent per pool and one publisher per
 repository, with logs in `~/.runski-fleet/logs`. Add `--retire-expired` to
-the generator to opt into [idle expiration cleanup](#optional-idle-expiration-cleanup).
+the generator to opt into [automatic replacement](#replace-idle-guests-automatically).
+Add `--no-capacity` if no workflow uses the [runner picker](../actions/pick-runner/README.md).
 Keep the host awake with the operator signed in. The agents can operate
 with a locked screen if the login keychain and Secure Enclave remain available.
 
@@ -88,7 +92,8 @@ After a different boot on the same Mac it validates the old reservations
 and renames them to `.prior`. Only an exact archived registration that
 GitHub reports as offline, idle and on the expected platform is ignored
 when starting replacements. The coordinator checks this on each inventory
-refresh. Old records never authorize deleting a runner or a disk image.
+refresh. Records from an earlier boot never authorize deleting a runner or
+a disk image.
 
 An interrupted process on the same boot still needs [operator review](#shutdown-and-recovery).
 The same applies to missing boot markers with outstanding leases, copied
@@ -143,15 +148,21 @@ pool. Do not put credentials in this file.
 This example allows four VMs, using up to 8 vCPUs and 16 GiB per Mac, plus
 the host OS, cache and guest disks. Reserve headroom for all other workloads.
 `lifetime` sets the worker's time limit in minutes after provisioning,
-including queue and execution. It defaults to 120. `profile` defaults to
+including queue and execution. It defaults to 120. The limit also ends a job
+that started late, so [replace idle guests automatically](#replace-idle-guests-automatically)
+in a permanent pool. `profile` defaults to
 `rust`. Choose `base` for the smaller toolset. The labels list is optional.
 Linux pools may opt into [Rosetta for Linux](LINUX.md#build-amd64-images-on-apple-silicon)
 with `"rosetta": true`. All hosts in that pool must have Rosetta installed.
 The CLI sets the reserved `runski-rosetta` label automatically.
-To trial a worker build in one local Linux pool, set `RUNSKI_BIN` in
-that pool's operator environment to the absolute path of a trusted CLI.
-It defaults to `~/.local/bin/runski`. Never point it into a job workspace.
-Remote pools and macOS supervisors ignore this setting.
+`"prepared": true` starts Linux guests in seconds from a
+[prepared disk](LINUX.md#start-from-a-prepared-disk). `"warm"` adds a
+[cache disk](STUDIO.md#keep-caches-between-jobs) to a prepared local pool.
+To trial a worker build in one local pool, set `RUNSKI_BIN` for Linux or
+`RUNSKI_MAC_WORKER` for macOS in that pool's operator environment to the
+absolute path of a trusted CLI or supervisor script. The defaults are
+`~/.local/bin/runski` and `~/.local/share/runski/macos-worker.sh`. Never
+point them into a job workspace. Remote pools ignore these settings.
 
 ```bash
 python3 tools/fleet.py ~/fleet.json --check
@@ -200,27 +211,31 @@ It forwards neither the SSH agent nor GitHub CLI credentials. Private
 supervisor output is suppressed. The Linux supervisor must emit the final
 cleanup acknowledgement `RUNSKI_LINUX_CLEAN=1`.
 
-## Optional idle expiration cleanup
+## Replace idle guests automatically
 
-By default, an expired idle registration requires operator review. If you
-want the coordinator to remove verified leftovers from its own live launches,
-enable this explicitly for a replenishing pool.
+By default a guest runs until its lifetime ends, and its leftover runner on
+GitHub needs an operator. A permanent pool can take care of both.
 
 ```bash
-python3 tools/fleet.py ~/fleet.json --serve --retire-expired
+python3 tools/fleet.py ~/fleet.json --local --serve --retire-expired
 ```
 
-This requires permission to remove repository runners. A per-launch
-random label links an observed GitHub runner ID to the local pool slot.
-Removal requires an observed online idle registration, a confirmed guest
-teardown with timeout status 124 after the lifetime elapsed, two offline
-and non-busy observations at least 15 seconds apart, and a final matching
-repository runner lookup by ID. Only that ID can be removed. The coordinator
-waits for GitHub to stop listing the registration before reusing the slot.
+This needs permission to remove repository runners.
 
-A busy observation, identity mismatch, lost SSH, interrupted inventory,
-stale observations or coordinator restart disables automatic removal for
-that registration. Keep the normal recovery procedure for these cases.
+- **Old guests.** A local pool replaces an idle guest after three quarters of
+  its lifetime. A job that starts just before that still has the last quarter
+  to finish. The new guest comes online first if a slot is free. Guests leave
+  one at a time and only while the pool has no job. GitHub refuses to remove
+  a runner that just received one, and that guest then stays.
+- **Lost guests.** A guest whose runner stays offline for ten minutes is
+  replaced the same way.
+- **Leftover runners.** Every guest gets a random name that is never used
+  again. Its `.retired` record exists only after the VM is confirmed gone.
+  If GitHub still lists that exact name as offline and idle 15 seconds later,
+  the pool removes that one runner and uses the slot again. This also works
+  after a restart of the coordinator or an outage of GitHub.
+
+A runner that is online, busy or under any other name is never removed.
 The flag is unavailable with `--once` and cannot be enabled by the JSON file.
 
 ## Shutdown and recovery
@@ -240,7 +255,8 @@ with no matching local record also blocks replenishment.
 
 In `--serve` mode, confirmed VM cleanup renames the reservation to
 `<pool>.<id>.retired`. GitHub can still list a registration, especially
-if a worker timed out before receiving a job. Only that slot pauses.
+if a worker timed out before receiving a job. Only that slot pauses, until
+GitHub drops the runner or the pool [removes it](#replace-idle-guests-automatically).
 Other slots can accept work and replenish. The coordinator keeps the
 record during inventory outages and across restarts. Once a successful
 inventory no longer lists the exact name, it clears the record and makes

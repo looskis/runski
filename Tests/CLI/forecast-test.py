@@ -81,6 +81,8 @@ class Forecast(unittest.TestCase):
         self.config("native", platform="macos")
         self.config("other", repository="Other/app")
         self.config("minimal", profile="base")
+        self.config("ready", profile="web", prepared=True)
+        self.lease("ready."+"b"*20, age=5)
         self.lease("build."+"b"*20, age=30)
         self.lease("build."+"c"*20, age=45)
         self.lease("browser."+"b"*20)
@@ -93,7 +95,7 @@ class Forecast(unittest.TestCase):
                           worker("build."+"d"*20, 3), worker("build."+"e"*20, 4),
                           worker("build.abc", 5), worker("build."+"f"*20, 6))
         self.assertEqual(got, {"build": [0, 70, 85, 86400], "native": [22],
-                               "browser": [115], "minimal": [0]})
+                               "browser": [115], "minimal": [0], "ready": [20]})
 
     def test_busy_replacement_and_stuck_guard(self):
         durations = self.write(self.cfg / "estimates.json", '{"build":120}')

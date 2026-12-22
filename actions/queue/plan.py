@@ -37,12 +37,12 @@ def parse(text, limit):
     return result
 
 
-def forecast(raw, repo, key, now, after):
+def forecast(raw, repo, key, now, after, oldest=MAX_AGE):
     data = parse(raw, 4096)
     valid(re.fullmatch(HEX, key) and set(data) == {"v", "repo", "ts", "pools", "sig"})
     valid(type(data["v"]) is int and data["v"] == 1 and data["repo"] == repo)
     ts, pools = data["ts"], data["pools"]
-    valid(type(ts) is int and ts > after and -15 <= now - ts <= MAX_AGE)
+    valid(type(ts) is int and ts > after and -15 <= now - ts <= oldest)
     valid(isinstance(pools, dict) and 1 <= len(pools) <= 32)
     for name, slots in pools.items():
         valid(re.fullmatch(POOL, name) and isinstance(slots, list) and 1 <= len(slots) <= 64)

@@ -1,0 +1,60 @@
+name: Share a Studio
+# One small hosted job waits for the Studio's live, signed answer to this run.
+# It chooses hosted runners as soon as they would finish first. Call it from a
+# job named "Studio selective attempt", which the Studio looks for.
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: JSON map of jobs to pool, studio and hosted seconds, and an optional input pin.
+        type: string
+        required: true
+      share:
+        description: Optional JSON rule that lets two short jobs share one worker.
+        type: string
+        default: ''
+      max-wait:
+        description: Longest wait in seconds, up to 780.
+        type: string
+        default: '780'
+    secrets:
+      discovery-key:
+        required: false
+    outputs:
+      routes:
+        description: >-
+          JSON map with the attempt number of each job that has a Studio worker.
+          Compare it with github.run_attempt, so a partial rerun uses hosted runners.
+        value: ${{ jobs.turn.outputs.routes || '{}' }}
+
+permissions:
+  contents: read
+
+jobs:
+  turn:
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    # Only allow fixed hosted labels for the job that reads the discovery key.
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    continue-on-error: true
+    environment:
+      name: runski-routing
+      deployment: false
+    outputs:
+      routes: ${{ steps.turn.outputs.routes }}
+    steps:
+      - id: turn
+        uses: looskis/runski/actions/turn@059397e814731998abc314911e59a0011503cd1a
+        with:
+          plan: ${{ inputs.plan }}
+          share: ${{ inputs.share }}
+          max-wait: ${{ inputs.max-wait }}
+          turn: ${{ vars.RUNSKI_TURN || '{}' }}
+          discovery-key: ${{ secrets.discovery-key }}
+      # The Studio reads this step's name to learn when its turn ends.
+      - name: Assigned ${{ steps.turn.outputs.workers }} Studio workers
+        if: steps.turn.outputs.workers != ''
+        run: 'true'

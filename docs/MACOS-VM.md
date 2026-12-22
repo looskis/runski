@@ -8,6 +8,9 @@ repository access and no SSH login, runner admin token or local selector key.
 
 ## Host setup
 
+`tools/studio.py install` from [the Studio guide](STUDIO.md) does these steps
+for you. To set up a pool by hand, continue here.
+
 Install Command Line Tools for the host Python 3 interpreter. Review the
 [image publisher](https://github.com/cirruslabs/macos-image-templates) and
 use a pinned non-vanilla image with the guest agent, Xcode, Homebrew and a

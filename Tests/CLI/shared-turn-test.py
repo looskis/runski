@@ -1,251 +1,552 @@
-"""Offline tests of exclusive, durable admission across independent repositories."""
+"""Offline tests of the shared turn, against a simulated GitHub and the real waiting job."""
 import contextlib
 from datetime import datetime, timezone
 import fcntl
+import hashlib
+import hmac
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-file = Path(__file__).resolve().parents[2] / "tools/shared-turn.py"
-spec = importlib.util.spec_from_file_location("shared_turn", file)
-turn = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(turn)
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+turn = module("shared_turn", "tools/shared-turn.py")
+waiting = module("waiting_job", "actions/turn/turn.py")
 A, B, C = "Example/api", "Example/ui", "Other/worker"
-CONFIG = {repo: dict(workflow=f"ci-{i}.yml", seconds=220) for i, repo in enumerate((A, B, C))}
+CONFIG = {repo: dict(workflow=f"ci-{i}.yml", seconds=200) for i, repo in enumerate((A, B, C))}
+CONFIG[B]["also"] = ["docs.yml"]
 HOSTED_JOBS = {"build": "ubuntu-latest", "mac": "macos-15"}
-HOSTED = {**CONFIG, A: {**CONFIG[A], "hosted-jobs": HOSTED_JOBS}}
 NOW = 1900000000
+KEY = "7" * 64
 SIGNED = dict(v=1, repo=A, ts=NOW, pools={"turn-12": [0]}, sig="a" * 64)
 
 
-def run(repo, run_id, created=NOW, **overrides):
-    row = dict(id=run_id, repository=dict(full_name=repo, private=True),
-               head_repository=dict(full_name=repo), event="pull_request", actor=dict(login="builder"),
-               path=".github/workflows/" + CONFIG[repo]["workflow"],
-               created_at=datetime.fromtimestamp(created, timezone.utc).isoformat(),
-               status="in_progress", conclusion=None, run_attempt=1)
-    return {**row, **overrides}
+def sign(repo, ts, digest):
+    return hmac.digest(bytes.fromhex(KEY), f"runski-forecast-v1\n{repo}\n{ts}\n{digest}".encode(), "sha256").hex()
 
 
-def job(name, label, **overrides):
-    row = dict(name=name, run_id=1, run_attempt=1, status="in_progress", conclusion=None, labels=[label])
-    return {**row, **overrides}
+def authenticate(data):
+    pools = json.dumps(data["pools"], sort_keys=True, separators=(",", ":")).encode()
+    return dict(data, sig=sign(data["repo"], data["ts"], hashlib.sha256(pools).hexdigest()))
 
 
-SELECTOR = job(turn.ROUTE + " / initial / select", "ubuntu-slim", status="completed", conclusion="success")
-BUILD = job("build", "ubuntu-latest", status="completed", conclusion="success")
-MAC = job("mac", "macos-15")
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class Scheduler(unittest.TestCase):
+def job(name, labels="ubuntu-latest", status="in_progress", conclusion=None, attempt=1, **extra):
+    return dict(name=name, labels=labels.split(), status=status, conclusion=conclusion, run_attempt=attempt, **extra)
+
+
+def selector(workers=None, done=False, attempt=1):
+    steps = [dict(name="Run looskis/runski/actions/turn", conclusion="success" if done or workers else None)]
+    if workers:
+        steps.append(dict(name=f"Assigned {workers} Studio workers", conclusion="success"))
+    return job(turn.SELECTOR, "ubuntu-slim", "completed" if done else "in_progress",
+               "success" if done else None, attempt, steps=steps)
+
+
+def studio_jobs(total, done=0):
+    return [job(f"lane {n}", "self-hosted Linux ARM64", *(("completed", "success") if n < done else ("in_progress",)))
+            for n in range(total)]
+
+
+class GitHub:
+    """Private repositories with runs, jobs, refs and one environment variable."""
+
+    def __init__(self):
+        self.now, self.rows, self.jobs, self.refs, self.values = NOW, {}, {}, {}, {}
+        self.idle = {repo: {"main": 3} for repo in CONFIG}
+        self.broken, self.reads, self.writes = set(), [], []
+
+    def run(self, repo, run_id, jobs=None, age=0, file=None, **fields):
+        row = dict(id=run_id, repository=dict(full_name=repo, private=True), head_repository=dict(full_name=repo),
+                   event="pull_request", actor=dict(login="builder"), head_sha="c" * 40,
+                   path=".github/workflows/" + (file or CONFIG[repo]["workflow"]), created_at=iso(self.now - age),
+                   run_started_at=iso(self.now - age), status="in_progress", conclusion=None, run_attempt=1)
+        self.rows[repo, run_id] = {**row, **fields}
+        self.jobs[repo, run_id] = [selector()] if jobs is None else jobs
+
+    def finish(self, repo, run_id, result="success"):
+        self.rows[repo, run_id].update(status="completed", conclusion=result)
+
+    def read(self, repo, path):
+        self.reads.append((repo, path))
+        if repo in self.broken:
+            raise OSError("offline")
+        rows = [row for (owner, _), row in self.rows.items() if owner == repo]
+        if path == "":
+            return dict(full_name=repo, private=True, archived=False)
+        if path.startswith(turn.BASE):
+            value = self.values.get(repo)
+            found = [dict(name=turn.VARIABLE, value=value)] if value else []
+            return dict(total_count=len(found), variables=found)
+        if path.startswith("/git/matching-refs/"):
+            prefix = "refs/" + path.split("matching-refs/")[1].split("?")[0]
+            return [dict(ref=ref) for owner, ref in self.refs if owner == repo and ref.startswith(prefix)]
+        if match := re.fullmatch(r"/actions/workflows/([\w.-]+)/runs\?.*", path):
+            return dict(workflow_runs=[r for r in rows if r["path"].endswith("/" + match[1])][:20])
+        if path.startswith("/actions/runs?status=in_progress"):
+            return dict(workflow_runs=[r for r in rows if r["status"] == "in_progress"])
+        if match := re.fullmatch(r"/actions/runs/(\d+)(/attempts/\d+/jobs\?per_page=100)?", path):
+            if not match[2]:
+                return self.rows[repo, int(match[1])]
+            jobs = self.jobs[repo, int(match[1])]
+            return dict(total_count=len(jobs), jobs=jobs)
+        raise AssertionError(path)
+
+    def send(self, repo, path, method, data):
+        self.writes.append((repo, method, path))
+        if repo in self.broken:
+            raise subprocess.CalledProcessError(1, "gh")
+        if (path, method) == ("/git/refs", "POST"):
+            self.refs[repo, data["ref"]] = data["sha"]
+        elif method == "DELETE":
+            del self.refs[repo, path.removeprefix("/git/")]
+        else:
+            self.values[repo] = data["value"]
+
+    def snapshot(self, repo, *_args, **_options):
+        return dict(pools={pool: [0] * n + [86400] for pool, n in self.idle[repo].items()})
+
+
+class Case(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.lock = self.root / "scheduler.lock"
-        self.lock.touch(mode=0o600)
         self.path = self.root / "owner.json"
-        self.rows, self.skip, self.ignored = [], set(), set()
-        self.missing = set()
-        self.jobs = {}
-        self.api = patch.object(turn, "read", side_effect=self.read).start()
+        self.hub = GitHub()
+        self.configs = json.loads(json.dumps(CONFIG))
+        for target in (patch.object(turn, "read", side_effect=lambda *a: self.hub.read(*a)),
+                       patch.object(turn, "send", side_effect=lambda *a: self.hub.send(*a)),
+                       patch.object(turn.time, "time", side_effect=lambda: self.hub.now),
+                       patch.dict(turn.forecast, sign=sign, authenticate=authenticate, snapshot=self.hub.snapshot)):
+            target.start()
         self.calls = patch.object(subprocess, "run", side_effect=AssertionError("unexpected command")).start()
-        patch.object(turn.time, "time", return_value=NOW).start()
         self.addCleanup(patch.stopall)
+        self.restart()
 
-    def read(self, repo, path):
-        rows = [r for r in self.rows if r["repository"]["full_name"] == repo]
-        if path.startswith("/actions/workflows/" + CONFIG[repo]["workflow"] + "/runs?"):
-            return dict(workflow_runs=rows)
-        for row in rows:
-            url = "/actions/runs/" + str(row["id"])
-            if path == url:
-                return row
-            if path == url + "/attempts/1/jobs?per_page=100":
-                if row["id"] in self.jobs:
-                    jobs = self.jobs[row["id"]]
-                    return dict(total_count=len(jobs), jobs=jobs)
-                if row["id"] in self.missing:
-                    return dict(total_count=0, jobs=[])
-                skip = row["id"] in self.skip
-                job = dict(name=turn.ROUTE if skip else turn.ROUTE + " / initial / select",
-                           conclusion="skipped" if skip else None)
-                return dict(total_count=1, jobs=[job])
-        self.fail((repo, path))
+    def restart(self):
+        self.studio = turn.Studio(self.configs, self.root, self.root)
 
-    def tick(self, now=NOW, configs=CONFIG):
-        with contextlib.redirect_stdout(io.StringIO()):
-            return turn.assign(configs, self.path, now, self.ignored)
+    def tick(self, seconds=0):
+        self.hub.now += seconds
+        self.said = io.StringIO()
+        with contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said):
+            self.studio.tick(self.hub.now)
+        return self.studio.owner and self.studio.owner["run"]
 
-    def test_fifo_with_simultaneous_arrivals_and_restart_between_every_poll(self):
-        self.rows = [run(A, 12), run(B, 8), run(C, 11, NOW-1), run(B, 15)]
-        for ordinal, (repo, run_id) in enumerate(((C, 11), (B, 8), (A, 12), (B, 15))):
-            for elapsed in range(0, 60, 12):
-                now = NOW + ordinal * 60 + elapsed
-                self.ignored.clear()
-                self.rows.reverse()
-                owner = self.tick(now)
-                self.assertEqual((owner["repo"], owner["run"]), (repo, run_id))
-                self.assertEqual(turn.restore(self.path, CONFIG), owner)
-                signals = {r: turn.signal_for(r, owner, CONFIG, now) for r in CONFIG}
-                self.assertEqual(signals[repo], {"turn-" + str(run_id): [0]})
-                self.assertTrue(all("waiting" in signals[r] for r in CONFIG if r != repo))
-            row = next(r for r in self.rows if r["id"] == run_id)
-            row.update(status="completed", conclusion="cancelled" if ordinal == 1 else "success")
-        self.assertIsNone(self.tick(NOW + 240))
-        self.assertIsNone(turn.restore(self.path, CONFIG))
+    def answer(self, repo, run_id, attempt=1):
+        """Read an answer exactly as the waiting job does."""
+        env = dict(GITHUB_REPOSITORY=repo, GITHUB_RUN_ID=str(run_id), GITHUB_RUN_ATTEMPT=str(attempt),
+                   QUEUE_KEY=KEY, QUEUE_TOKEN="t")
+        reader = waiting.Answers(env)
+        found = [reader.verify(ref, self.hub.now) for owner, ref in self.hub.refs if owner == repo]
+        return max(filter(None, found), default=(0, None))[1]
 
-    def test_active_owner_outlives_window_even_if_missing_from_discovery(self):
-        self.rows = [run(A, 9)]
-        old = self.tick()
-        self.api.reset_mock()
-        self.api.side_effect = lambda repo, path: run(A, 9)
-        self.assertEqual(self.tick(NOW + turn.WINDOW + 500), old)
-        self.api.assert_called_once_with(A, "/actions/runs/9")
+    def signal(self, repo):
+        return json.loads(self.hub.values[repo])["pools"]
 
-    def test_authoritative_run_read_pins_identity_and_fails_closed(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        owner = self.tick()
-        for response in (OSError("offline"), run(A, 2), run(A, 1, created=NOW-1),
-                         run(B, 1), run(A, 1, status="completed"), run(A, 1, status="unknown"),
-                         run(A, 1, path=".github/workflows/other.yml")):
-            self.api.side_effect = [response]
-            with self.assertRaises((ValueError, OSError)):
-                self.tick()
-            self.assertEqual(turn.restore(self.path, CONFIG), owner)
 
-    def test_hosted_rerun_releases_existing_turn(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        self.assertEqual(self.tick()["run"], 1)
-        self.rows[0]["run_attempt"] = 2
-        self.assertEqual(self.tick()["run"], 2)
+class Turns(Case):
+    def test_first_run_learns_its_workers_and_others_their_wait(self):
+        self.hub.run(A, 5, age=3)
+        self.hub.run(B, 9, age=2)
+        self.hub.run(C, 7, age=1)
+        self.assertEqual(self.tick(), 5)
+        self.assertEqual([self.answer(A, 5), self.answer(B, 9), self.answer(C, 7)], ["go.main_3", "wait.200", "wait.400"])
+        # Each answer is bound to one repository, run and attempt.
+        self.assertIsNone(self.answer(A, 9))
+        self.assertIsNone(self.answer(A, 5, attempt=2))
+        self.assertEqual(json.loads((self.root / "status.json").read_text())["queue"][1]["wait"], 400)
 
-    def test_hosted_fallback_releases_to_oldest_waiter_and_stays_released_on_restart(self):
-        self.rows = [run(A, 1), run(B, 3), run(C, 2)]
-        self.jobs[1] = [SELECTOR]
-        self.assertEqual(self.tick(configs=HOSTED)["run"], 1)
-        self.jobs[1] += [BUILD, MAC]
-        # The first attempt is still running, entirely on hosted workers.
-        owner = self.tick(NOW + 12, HOSTED)
-        self.assertEqual(owner["run"], 2)
-        self.assertEqual(turn.restore(self.path, HOSTED), owner)
-        self.ignored.clear()
-        self.rows[2].update(status="completed", conclusion="success")
-        self.assertEqual(self.tick(NOW + 24, HOSTED)["run"], 3)
-        self.ignored.clear()
-        self.rows[1].update(status="completed", conclusion="success")
-        self.assertIsNone(self.tick(NOW + 36, HOSTED))
+    def test_turn_moves_on_when_the_last_studio_job_ends_not_the_whole_run(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(B, 2, age=1)
+        self.tick()
+        self.hub.jobs[A, 1] = [selector(3, done=True), *studio_jobs(3), job("hosted extra")]
+        self.assertEqual(self.tick(4), 1)
+        self.assertIsNone(self.answer(A, 1))
+        self.assertEqual(self.answer(B, 2), "wait.200")
+        self.hub.jobs[A, 1] = [selector(3, done=True), *studio_jobs(3, done=2), job("hosted extra")]
+        self.assertEqual(self.tick(140), 1)
+        self.assertEqual(self.answer(B, 2), "wait.56")
+        self.hub.jobs[A, 1] = [selector(3, done=True), *studio_jobs(3, done=3), job("hosted extra")]
+        self.assertEqual(self.tick(4), 2)
+        self.assertEqual(self.answer(B, 2), "go.main_3")
+        # The finished turn now improves the estimate.
+        self.assertEqual(self.studio.history.lengths(A), [148])
 
-    def test_hosted_placement_is_opt_in_and_accepts_exact_custom_label(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        self.jobs[1] = [SELECTOR, BUILD, MAC]
-        self.assertEqual(self.tick()["run"], 1)
-        self.assertEqual(self.tick(NOW + 12)["run"], 1)
-        spec = {**CONFIG[A], "hosted-jobs": {"build": "example-32core", "mac": "macos-15"}}
-        configs = turn.config({**CONFIG, A: spec})
-        self.assertEqual(self.tick(NOW + 24, configs)["run"], 1)
-        self.jobs[1] = [SELECTOR, job("build", "example-32core", status="queued"), MAC]
-        self.assertEqual(self.tick(NOW + 36, configs)["run"], 2)
-        for invalid in ({}, {"build": "self-hosted"}, {"build": "SELF-HOSTED"}):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                turn.config({A: {**spec, "hosted-jobs": invalid}})
+    def test_jobs_that_have_not_been_created_yet_keep_the_turn(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(B, 2, age=1)
+        self.tick()
+        for jobs in ([selector(3)], [selector(3, done=True)], [selector(3, done=True), *studio_jobs(2, done=2)],
+                     [selector(3, done=True), *studio_jobs(2, done=2), job("lane 3", "self-hosted", "completed", "skipped")]):
+            self.hub.jobs[A, 1] = jobs
+            self.assertEqual(self.tick(130), 1)
+        self.hub.finish(A, 1, "cancelled")
+        self.assertEqual(self.tick(130), 2)
 
-    def test_ambiguous_or_mixed_assignments_keep_the_existing_owner(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        self.jobs[1] = [SELECTOR]
-        owner = self.tick(configs=HOSTED)
-        self.assertEqual(owner["run"], 1)
+    def test_hosted_choice_or_silence_frees_the_studio(self):
+        self.hub.run(A, 1, age=3)
+        self.hub.run(B, 2, age=2)
+        self.hub.run(C, 3, age=1)
+        self.tick()
+        self.hub.jobs[A, 1] = [selector(done=True), job("lane 1")]
+        self.assertEqual(self.tick(4), 2)
+        self.assertEqual(self.tick(turn.UNANSWERED), 2)
+        self.assertEqual(self.tick(4), 3)
+        # It had its chance. Offering the turn forever would block everyone else.
+        self.assertIsNone(self.answer(B, 2))
+        self.hub.finish(C, 3)
+        self.assertIsNone(self.tick(4))
+
+    def test_restart_keeps_the_owner_and_removes_old_answers(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(B, 2, age=1)
+        self.tick()
+        before = set(self.hub.refs)
+        self.restart()
+        self.studio.collect()
+        self.hub.run(C, 3, age=600)
+        self.assertEqual(self.tick(10), 1)
+        self.assertFalse(before & set(self.hub.refs))
+        self.assertEqual([self.answer(A, 1), self.answer(B, 2)], ["go.main_3", "wait.390"])
+
+    def test_owner_from_the_previous_version_is_still_an_older_caller(self):
+        self.path.touch(mode=0o600)
+        self.path.write_text(json.dumps(dict(repo=A, run=1, created=NOW - 60)))
+        self.hub.run(A, 1, [job(turn.OLDER, "ubuntu-slim", "completed", "success"), *studio_jobs(2)], age=60)
+        self.hub.run(A, 2, age=5)
+        self.restart()
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.answer(A, 2), "wait.140")
+
+    def test_full_rerun_uses_the_studio_and_partial_rerun_does_not(self):
+        self.hub.run(A, 1, [selector(attempt=2)], age=9000, run_attempt=2, run_started_at=iso(NOW - 5))
+        self.hub.run(B, 2, [selector(3, done=True), job("lane 1", attempt=2)], run_attempt=2)
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.answer(A, 1, attempt=2), "go.main_3")
+        self.assertEqual(self.studio.queue, [])
+        # A newer attempt replaces the owner.
+        self.hub.rows[A, 1].update(run_attempt=3, run_started_at=iso(NOW))
+        self.hub.jobs[A, 1] = [selector(attempt=3)]
+        self.tick(4)
+        self.assertEqual(self.studio.owner["attempt"], 3)
+        self.assertEqual(self.answer(A, 1, attempt=3), "go.main_3")
+
+    def test_small_workflows_start_beside_the_turn_one_at_a_time(self):
+        self.hub.idle[B] = {"docs": 1}
+        self.hub.run(A, 1, age=4)
+        self.hub.run(B, 2, age=3, file="docs.yml")
+        self.hub.run(B, 3, age=2, file="docs.yml")
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual([self.answer(B, 2), self.answer(B, 3)], ["go.docs_1", "wait.10"])
+        self.assertEqual(self.studio.queue, [])
+        self.hub.jobs[B, 2] = [selector(1, done=True), *studio_jobs(1)]
+        self.tick(4)
+        self.assertEqual([self.answer(B, 2), self.answer(B, 3)], [None, "wait.10"])
+        self.tick(10)
+        self.assertEqual(self.answer(B, 3), "go.docs_1")
+
+    def test_operator_pause_finishes_the_current_run_and_holds_the_rest(self):
+        self.hub.run(A, 1, age=3)
+        self.tick()
+        self.hub.jobs[A, 1] = [selector(2, done=True), *studio_jobs(2)]
+        (self.root / "pause.json").write_text(json.dumps(dict(until=NOW + 900)))
+        self.hub.run(B, 2)
+        self.hub.run(B, 3, file="docs.yml")
+        self.assertEqual(self.tick(4), 1)
+        self.assertEqual([self.answer(B, 2), self.answer(B, 3)], ["wait.896", "wait.896"])
+        self.hub.finish(A, 1)
+        self.assertIsNone(self.tick(56))
+        self.assertEqual([self.answer(B, 2), self.signal(C)], ["wait.840", {"waiting": [120]}])
+        self.assertTrue(json.loads((self.root / "status.json").read_text())["paused"])
+        (self.root / "pause.json").write_text("{")
+        self.assertIsNone(self.tick(4))
+        (self.root / "pause.json").unlink()
+        self.assertEqual(self.tick(4), 2)
+        self.assertEqual(self.answer(B, 3), "go.main_3")
+
+    def test_ignores_forks_bots_old_runs_other_events_and_skipped_routes(self):
+        self.hub.run(A, 1, [job(turn.ROUTE, "", "completed", "skipped")])
+        self.hub.run(A, 2, event="schedule")
+        self.hub.run(B, 3, head_repository=dict(full_name="Fork/ui"))
+        self.hub.run(B, 4, head_repository=None)
+        self.hub.run(C, 5, actor=dict(login="Dependabot[bot]"))
+        self.hub.run(C, 6, age=turn.WINDOW)
+        self.hub.run(C, 7, file="release.yml")
+        self.hub.run(A, 8, [])
+        self.assertIsNone(self.tick())
+        self.assertFalse(self.hub.refs)
+        self.hub.jobs[A, 8] = [selector()]
+        self.assertEqual(self.tick(4), 8)
+
+    def test_answers_are_renewed_before_they_expire_but_not_on_every_poll(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(B, 2, age=1)
+        self.tick()
+        created = lambda: sum(path == "/git/refs" for _, _, path in self.hub.writes)
+        self.assertEqual(created(), 2)
+        for _ in range(6):
+            self.tick(4)
+        self.assertEqual(created(), 2)
+        self.tick(4)
+        self.assertEqual(created(), 3)
+        # Fewer idle workers must reach the waiting run at once.
+        self.hub.idle[A] = {"main": 0}
+        self.tick(4)
+        self.assertEqual(self.answer(A, 1), "go.none")
+        self.assertEqual(len(self.hub.refs), 2)
+
+    def test_one_repository_outage_does_not_stop_the_others(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(B, 2, age=1)
+        self.hub.broken.add(A)
+        with self.subTest("list"):
+            self.assertEqual(self.tick(), 2)
+            self.assertEqual(self.answer(B, 2), "go.main_3")
+        self.hub.broken.clear()
+        self.tick(4)
+        self.assertEqual(self.answer(A, 1), "wait.196")
+
+    def test_unreadable_owner_keeps_its_turn_for_a_while_and_others_keep_their_answers(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(B, 2, age=1)
+        self.tick()
+        for change in (dict(path=".github/workflows/other.yml"), dict(id=2), dict(status="unknown"),
+                       dict(created_at=iso(NOW - 9)), dict(status="completed")):
+            original = dict(self.hub.rows[A, 1])
+            self.hub.rows[A, 1].update(change)
+            with self.subTest(change):
+                self.assertEqual(self.tick(4), 1)
+                self.assertIn("Current turn unavailable", self.said.getvalue())
+            self.hub.rows[A, 1] = original
+        self.hub.broken.add(A)
+        for _ in range(19):
+            self.assertEqual(self.tick(30), 1)
+            self.assertRegex(self.answer(B, 2), "wait")
+        self.assertEqual(turn.restore(self.path, self.configs)["run"], 1)
+        self.assertEqual(self.tick(30), 2)
+
+    def test_lost_answers_and_failed_deletes_are_retried(self):
+        self.hub.run(A, 1)
+        send, failures = self.hub.send, [2]
+
+        def flaky(repo, path, method, data):
+            if failures[0] and (method == "DELETE" or path == "/git/refs"):
+                failures[0] -= 1
+                raise subprocess.TimeoutExpired("gh", 12)
+            send(repo, path, method, data)
+        self.hub.send = flaky
+        self.assertEqual(self.tick(), 1)
+        self.assertIsNone(self.answer(A, 1))
+        self.tick(4)
+        self.tick(4)
+        self.assertEqual(self.answer(A, 1), "go.main_3")
+        failures[0] = 2
+        self.hub.finish(A, 1)
+        self.tick(4)
+        self.assertEqual(len(self.hub.refs), 1)
+        self.tick(4)
+        self.tick(4)
+        self.assertFalse(self.hub.refs)
+
+
+class OlderCallers(Case):
+    def setUp(self):
+        super().setUp()
+        self.configs[A]["hosted-jobs"] = HOSTED_JOBS
+        self.select = job(turn.OLDER, "ubuntu-slim", "completed", "success", run_id=1)
+        self.build = job("build", "ubuntu-latest", "completed", "success", run_id=1)
+        self.mac = job("mac", "macos-15", run_id=1)
+
+    def test_same_turn_through_the_variable(self):
+        self.hub.run(A, 1, [job(turn.OLDER, "ubuntu-slim")], age=9)
+        self.hub.run(A, 2, [job(turn.OLDER, "ubuntu-slim")], age=8)
+        self.hub.run(B, 3, age=7)
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual([self.signal(repo) for repo in (A, B, C)], [{"turn-1": [0]}, {"waiting": [120]}, {"waiting": [120]}])
+        self.assertEqual({owner for owner, _ in self.hub.refs}, {B})
+        # The next run in the same repository must learn the real wait once
+        # this one has its workers, or it runs out of attempts too early.
+        self.hub.jobs[A, 1] = [self.select, *studio_jobs(2)]
+        self.tick(4)
+        self.assertEqual(self.signal(A), {"waiting": [120]})
+        self.tick(130)
+        self.assertEqual(self.signal(A), {"waiting": [66]})
+        self.hub.jobs[A, 1] = [self.select, *studio_jobs(2, done=2)]
+        self.assertEqual(self.tick(20), 1)
+        self.hub.finish(A, 1)
+        self.assertEqual(self.tick(20), 2)
+        self.assertEqual(self.signal(A), {"turn-2": [0]})
+
+    def test_all_hosted_run_releases_its_turn(self):
+        self.hub.run(A, 1, [self.select], age=3)
+        self.hub.run(B, 2, age=2)
+        self.assertEqual(self.tick(), 1)
         cases = {
-            "empty": [],
-            "missing": [SELECTOR, BUILD],
-            "no labels": [SELECTOR, BUILD, dict(MAC, labels=[])],
-            "missing labels": [SELECTOR, BUILD, {k: v for k, v in MAC.items() if k != "labels"}],
-            "different case": [SELECTOR, BUILD, dict(MAC, labels=["macOS-15"])],
-            "extra label": [SELECTOR, BUILD, dict(MAC, labels=["macos-15", "other"])],
-            "duplicate": [SELECTOR, BUILD, MAC, MAC],
-            "conflict": [SELECTOR, BUILD, MAC, job("mac", "other")],
-            "partial placement": [SELECTOR, BUILD, job("mac", "self-hosted")],
-            "additional Studio job": [SELECTOR, BUILD, MAC, job("extra", "self-hosted")],
-            "Studio alias": [SELECTOR, BUILD, MAC, job("extra", "Self-Hosted")],
-            "bad row": [SELECTOR, BUILD, MAC, None],
-            "boolean attempt": [SELECTOR, BUILD, dict(MAC, run_attempt=True)],
-            "boolean run": [SELECTOR, BUILD, dict(MAC, run_id=True)],
-            "wrong run": [SELECTOR, BUILD, dict(MAC, run_id=2)],
-            "wrong attempt": [SELECTOR, BUILD, dict(MAC, run_attempt=2)],
-            "skipped": [SELECTOR, BUILD, dict(MAC, status="completed", conclusion="skipped")],
-            "waiting": [SELECTOR, BUILD, dict(MAC, status="waiting")],
+            "missing": [self.select, self.build],
+            "no labels": [self.select, self.build, dict(self.mac, labels=[])],
+            "missing labels": [self.select, self.build, {k: v for k, v in self.mac.items() if k != "labels"}],
+            "different case": [self.select, self.build, dict(self.mac, labels=["macOS-15"])],
+            "extra label": [self.select, self.build, dict(self.mac, labels=["macos-15", "other"])],
+            "duplicate": [self.select, self.build, self.mac, self.mac],
+            "Studio job": [self.select, self.build, dict(self.mac, labels=["self-hosted"])],
+            "extra Studio job": [self.select, self.build, self.mac, job("extra", "Self-Hosted")],
+            "wrong run": [self.select, self.build, dict(self.mac, run_id=2)],
+            "skipped": [self.select, self.build, dict(self.mac, status="completed", conclusion="skipped")],
+            "waiting": [self.select, self.build, dict(self.mac, status="waiting")],
         }
         for case, jobs in cases.items():
-            with self.subTest(case=case):
-                self.jobs[1] = jobs
-                self.assertEqual(self.tick(NOW + 12, HOSTED), owner)
-                self.assertEqual(turn.restore(self.path, HOSTED), owner)
+            self.hub.jobs[A, 1] = jobs
+            with self.subTest(case):
+                self.assertEqual(self.tick(20), 1)
+        self.hub.jobs[A, 1] = [self.select, self.build, self.mac]
+        self.assertEqual(self.tick(20), 2)
 
-    def test_incomplete_or_unavailable_hosted_proof_does_not_clear_owner(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        self.jobs[1] = [SELECTOR]
-        owner = self.tick(configs=HOSTED)
-        for response in (OSError("offline"), dict(total_count=4, jobs=[SELECTOR, BUILD, MAC])):
-            self.api.side_effect = [self.rows[0], response]
-            with self.assertRaises((OSError, ValueError)):
-                self.tick(NOW + 12, HOSTED)
-            self.assertEqual(turn.restore(self.path, HOSTED), owner)
+    def test_failed_selection_never_takes_the_turn(self):
+        for result in ("skipped", "failure", "cancelled"):
+            self.hub.run(A, 1, [job(turn.OLDER, "ubuntu-slim", "completed", result)])
+            self.restart()
+            self.assertIsNone(self.tick())
 
-    def test_skip_forced_hosted_forks_bots_old_runs_and_other_events(self):
-        self.rows = [run(A, 1, event="workflow_dispatch"), run(A, 2, run_attempt=2),
-                     run(B, 3, head_repository=dict(full_name="Fork/ui")),
-                     run(C, 4, actor=dict(login="Dependabot[bot]")), run(B, 5, head_repository=None),
-                     run(C, 6, NOW-turn.WINDOW), run(A, 7, event="workflow_run"),
-                     run(B, 8, NOW+30), run(C, 9, event="push")]
-        self.skip.add(1)
-        self.assertEqual(self.tick()["run"], 9)
+    def test_report_refreshes_while_idle_and_names_no_other_repository(self):
+        self.tick()
+        stamps = [json.loads(self.hub.values[A])["ts"]]
+        for _ in range(12):
+            self.tick(4)
+            stamps.append(json.loads(self.hub.values[A])["ts"])
+        self.assertEqual(sorted(set(stamps)), [NOW, NOW + 40])
+        self.hub.run(A, 777)
+        self.tick(4)
+        self.assertFalse(re.search("Example|api|777", json.dumps(self.signal(C))))
+        self.assertEqual(waiting.online(dict(QUEUE_TURN=self.hub.values[C], GITHUB_REPOSITORY=C, QUEUE_KEY=KEY),
+                                        self.hub.now + 100), self.hub.now)
 
-    def test_late_selector_is_rechecked_and_explicit_hosted_skips_never_own(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        self.missing.add(1)
-        self.assertIsNone(self.tick())
-        self.assertNotIn((A, 1), self.ignored)
-        self.assertFalse(self.path.exists())
-        self.missing.clear()
-        self.skip.add(1)
-        self.assertEqual(self.tick(NOW + 10)["run"], 2)
 
-    def test_unexpanded_run_cannot_stall_other_repositories(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        self.missing.add(1)
-        self.assertIsNone(self.tick(NOW + 24))
-        self.assertEqual(self.tick(NOW + 25)["run"], 2)
-        self.missing.clear()
-        self.rows[1].update(status="completed", conclusion="success")
-        self.assertEqual(self.tick(NOW + 35)["run"], 1)
+class WaitingJob(Case):
+    """Run the real job against the coordinator. Both only meet through signed refs."""
+    PLAN = {"lint": dict(pool="main", studio=200, hosted=900), "test": dict(pool="main", studio=190, hosted=700)}
 
-    def test_initial_selector_requires_pending_or_successful_result(self):
-        for result in (None, "success", "skipped", "failure", "cancelled"):
-            job = dict(name=turn.ROUTE + " / initial / select", conclusion=result)
-            self.api.side_effect = [dict(jobs=[job], total_count=1)]
-            self.assertIs(turn.bypassed(dict(repo=B, run=3)), result not in (None, "success"))
+    def follow(self, repo, run_id, plan=None, events=(), offline=False, **env):
+        """Return what the job chose and when, while the simulated world moves on."""
+        events = sorted(events, key=lambda e: e[0])
+        self.tick()
+        began = self.hub.now
 
-    def test_incomplete_job_inventory_cannot_issue_a_permit(self):
-        self.api.side_effect = [dict(jobs=[], total_count=1)]
-        with self.assertRaises(ValueError):
-            turn.bypassed(dict(repo=B, run=3))
+        def advance(seconds):
+            for _ in range(int(seconds)):
+                self.hub.now += 1
+                while events and self.hub.now - began >= events[0][0]:
+                    events.pop(0)[1]()
+                if not offline and (self.hub.now - began) % 4 == 0:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.studio.tick(self.hub.now)
 
-    def test_hint_limits_and_no_other_repository_in_signal(self):
-        owner = dict(repo=A, run=12, created=NOW)
-        self.assertEqual(turn.signal_for(B, None, CONFIG, NOW), {"idle": [0]})
-        for age, seconds in ((0, 120), (145, 75), (999, 20)):
-            self.assertEqual(turn.signal_for(C, owner, CONFIG, NOW+age), {"waiting": [seconds]})
+        def poll(answers, now):
+            found = [answers.verify(ref, now) for owner, ref in self.hub.refs if owner == repo]
+            answers.latest = max([*filter(None, found), *([answers.latest] if answers.latest else [])], default=None)
 
+        env = dict(GITHUB_REPOSITORY=repo, GITHUB_SHA="c" * 40, GITHUB_RUN_ID=str(run_id), GITHUB_RUN_ATTEMPT="1",
+                   QUEUE_KEY=KEY, QUEUE_TOKEN="t", QUEUE_PLAN=json.dumps(plan or self.PLAN),
+                   QUEUE_TURN=self.hub.values.get(repo, "{}"), **env)
+        self.said = io.StringIO()
+        with patch.object(waiting.Answers, "poll", poll), patch.object(waiting.time, "sleep", side_effect=advance), \
+                contextlib.redirect_stdout(self.said):
+            routes, count = waiting.decide(env)
+        return sorted(k for k, on in routes.items() if on), count, self.hub.now - began
+
+    def take(self, repo, run_id, total=2, done=0):
+        self.hub.jobs[repo, run_id] = [selector(total, done=True), *studio_jobs(total, done)]
+
+    def test_idle_studio_is_used_at_once(self):
+        self.hub.run(A, 1)
+        self.assertEqual(self.follow(A, 1), (["lint", "test"], 2, 0))
+
+    def test_waits_for_exactly_as_long_as_the_studio_is_busy(self):
+        self.hub.run(A, 1, age=1)
+        self.tick()
+        self.take(A, 1)
+        self.hub.run(B, 2)
+        routes, count, seconds = self.follow(B, 2, events=[(170, lambda: self.take(A, 1, done=2))])
+        self.assertEqual((routes, count), (["lint", "test"], 2))
+        self.assertLessEqual(170, seconds)
+        self.assertLessEqual(seconds, 178)
+
+    def test_long_queue_goes_to_hosted_runners_immediately(self):
+        for n, repo in enumerate((A, C, A, C), 1):
+            self.hub.run(repo, n, age=9 - n)
+        self.hub.run(B, 9)
+        self.assertEqual(self.follow(B, 9), ([], 0, 0))
+        self.assertIn("Hosted runners finish first", self.said.getvalue())
+
+    def test_offline_studio_costs_nothing(self):
+        self.hub.run(A, 1)
+        self.tick()
+        self.hub.now += 200
+        self.studio.tick = lambda now: None
+        self.assertEqual(self.follow(A, 1, offline=True), ([], 0, 0))
+        self.assertIn("offline", self.said.getvalue())
+
+    def test_studio_that_dies_meanwhile_is_abandoned_when_its_answer_expires(self):
+        self.hub.run(A, 1, age=1)
+        self.tick()
+        self.take(A, 1)
+        self.hub.run(B, 2)
+        routes, _, seconds = self.follow(B, 2, offline=True)
+        self.assertEqual(routes, [])
+        self.assertLessEqual(seconds, waiting.FRESH + 4)
+
+    def test_overdue_run_cannot_hold_the_queue_past_the_limit(self):
+        self.hub.run(A, 1, age=1)
+        self.tick()
+        self.take(A, 1)
+        self.hub.run(B, 2)
+        plan = {"lint": dict(pool="main", studio=200, hosted=4000)}
+        routes, _, seconds = self.follow(B, 2, plan)
+        self.assertEqual(routes, [])
+        self.assertTrue(600 < seconds <= waiting.LONGEST, seconds)
+
+    def test_missing_workers_do_not_strand_the_run(self):
+        self.hub.idle[A] = {"main": 1}
+        self.hub.run(A, 1)
+        routes, _, seconds = self.follow(A, 1)
+        self.assertEqual(routes, [])
+        self.assertLessEqual(seconds, waiting.WORKERS + 4)
+        # Replacement workers that become ready in time are used.
+        self.hub.run(A, 2)
+        self.hub.finish(A, 1)
+        routes, _, seconds = self.follow(A, 2, events=[(21, lambda: self.hub.idle.update({A: {"main": 2}}))])
+        self.assertEqual(routes, ["lint", "test"])
+        self.assertLessEqual(seconds, 28)
+
+
+class Operator(Case):
     def test_config_rejects_case_collision_unknown_keys_and_invalid_paths(self):
         self.assertEqual(turn.config(CONFIG), CONFIG)
-        for bad in ({}, {**CONFIG, A.lower(): CONFIG[A]}, {A: dict(CONFIG[A], seconds=True)},
-                    {A: dict(CONFIG[A], workflow="../ci.yml")}, {A: dict(CONFIG[A], custom=0)}):
-            with self.assertRaises(ValueError):
+        spec = CONFIG[A]
+        for bad in ({}, {**CONFIG, A.lower(): spec}, {A: dict(spec, seconds=True)}, {A: dict(spec, workflow="../ci.yml")},
+                    {A: dict(spec, custom=0)}, {A: dict(spec, also="docs.yml")}, {A: dict(spec, also=[spec["workflow"]])},
+                    {A: {**spec, "hosted-jobs": {}}}, {A: {**spec, "hosted-jobs": {"build": "SELF-HOSTED"}}}):
+            with self.subTest(bad), self.assertRaises(ValueError):
                 turn.config(bad)
 
     def test_state_and_configuration_files_must_be_private_and_unaliased(self):
@@ -263,77 +564,84 @@ class Scheduler(unittest.TestCase):
             turn.restore(self.path, CONFIG)
         self.root.chmod(0o755)
         with self.assertRaises(ValueError):
-            turn.serve(CONFIG, self.root, check=True)
+            turn.serve(CONFIG, self.root, self.root, check=True)
 
     def test_operator_lock_excludes_second_publisher_before_api_access(self):
-        with self.lock.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = self.root / "scheduler.lock"
+        lock.touch(mode=0o600)
+        with lock.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(BlockingIOError):
-                turn.serve(CONFIG, self.root, check=True)
-        self.api.assert_not_called()
+                turn.serve(CONFIG, self.root, self.root, check=True)
+        self.assertFalse(self.hub.reads)
+
+    def test_check_reads_everything_and_changes_nothing(self):
+        self.hub.run(A, 1)
+        (self.root / "scheduler.lock").touch(mode=0o600)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            turn.serve(CONFIG, self.root, self.root, check=True)
+        self.assertIn("Verified Example/api with 1 active runs and go.main_3", said.getvalue())
+        self.assertFalse(self.hub.writes or self.path.exists())
 
     def test_rejected_incomplete_or_foreign_environment_variable_inventory(self):
         info = dict(full_name=A, private=True, archived=False)
         for meta, data in ((dict(info, private=False), []), (info, []),
                            (info, [dict(name=turn.VARIABLE, value=json.dumps(dict(SIGNED, repo=B)))])):
-            self.api.side_effect = [meta, dict(total_count=1, variables=data)]
-            with self.assertRaises(turn.ERRORS):
+            with patch.object(turn, "read", side_effect=[meta, dict(total_count=1, variables=data)]), \
+                    self.assertRaises(turn.ERRORS):
                 turn.preflight(A)
 
     def test_write_accepts_only_fresh_repository_bound_environment_turn(self):
         for path, method, signed in ((turn.BASE, "DELETE", SIGNED), (turn.TARGET, "POST", SIGNED),
-                                     (turn.BASE, "POST", dict(SIGNED, ts=NOW-30)),
+                                     (turn.BASE, "POST", dict(SIGNED, ts=NOW - 30)),
                                      (turn.TARGET, "PATCH", dict(SIGNED, repo=C))):
             with self.assertRaises(turn.ERRORS):
                 turn.write(A, path, method, signed)
-        self.calls.assert_not_called()
-        self.calls.side_effect = None
-        for path, method in ((turn.BASE, "POST"), (turn.TARGET, "PATCH")):
-            turn.write(A, path, method, SIGNED)
-            args, kwargs = self.calls.call_args
-            self.assertIn("repos/" + A + path, args[0])
-            self.assertIn(method, args[0])
-            self.assertNotIn(SIGNED["sig"], " ".join(args[0]))
-            body = json.loads(kwargs["input"])
-            self.assertEqual(body["name"], "RUNSKI_TURN")
-            self.assertEqual(json.loads(body["value"]), SIGNED)
+        self.assertFalse(self.hub.writes)
 
-    def test_quota_reserve_protects_registration_and_health_requests(self):
+    def test_git_writes_never_leave_the_answer_prefix(self):
+        sha = "c" * 40
+        for ref in ("refs/heads/main", "refs/tags/v1", turn.REFS + "1/1/", turn.REFS + "1/../../heads/main",
+                    turn.REFS + "1/1/a/b", turn.REFS + "1/1/" + "a" * 251):
+            for value in (sha, None):
+                with self.subTest(ref), self.assertRaises(ValueError):
+                    turn.change_ref(A, ref, value)
+        with self.assertRaises(ValueError):
+            turn.change_ref(A, turn.REFS + "1/1/go", "main")
+        self.assertFalse(self.hub.writes)
+
+    def test_values_go_through_standard_input(self):
+        patch.stopall()
+        with patch.object(subprocess, "run") as call:
+            turn.send(A, turn.TARGET, "PATCH", dict(value="secret"))
+            turn.send(A, "/git/" + turn.REFS + "1/1/x", "DELETE", None)
+        (first, second) = call.call_args_list
+        self.assertIn("repos/" + A + turn.TARGET, first[0][0])
+        self.assertNotIn("secret", " ".join(first[0][0]))
+        self.assertEqual(json.loads(first[1]["input"]), dict(value="secret"))
+        self.assertNotIn("--input", second[0][0])
+
+    def test_low_quota_slows_down_but_never_stops_answers(self):
         self.calls.side_effect = None
-        for remaining, reset, allowed in [(5000, 3600, True), (700, 900, False),
-                                          (700, 350, True), (149, 1, False)]:
+        for remaining, reset, seconds in ((5000, 3600, 4), (900, 900, 4), (400, 900, 10), (20, 900, 25), (0, 9, 25)):
             core = dict(limit=5000, remaining=remaining, reset=NOW + reset)
             self.calls.return_value.stdout = json.dumps({"resources": {"core": core}})
-            self.assertEqual(turn.quota_available(), allowed)
+            self.assertEqual(turn.period(turn.allowance()), seconds)
+        self.assertLess(turn.RENEW + 15 + 25, waiting.FRESH)
+        self.assertLess(40 + 25, waiting.ONLINE)
 
-    def test_low_quota_never_releases_the_existing_owner(self):
-        self.rows = [run(A, 1)]
-        prior = self.tick()
-        with patch.object(turn, "quota_available", return_value=False), patch.object(
-                turn.time, "sleep", side_effect=InterruptedError), contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(InterruptedError):
-                turn.serve(CONFIG, self.root)
-        self.assertEqual(turn.restore(self.path, CONFIG), prior)
-        self.calls.assert_not_called()
-
-    def test_lost_publish_response_cannot_lose_ownership_and_preview_does_not_write(self):
-        self.rows = [run(A, 1), run(B, 2)]
-        with patch.object(turn, "quota_available", return_value=True), \
-                patch.object(turn, "preflight", return_value=True), \
-                patch.dict(turn.forecast, authenticate=lambda d: dict(d, sig="a" * 64)), \
-                patch.object(turn, "write", side_effect=OSError("response lost")) as publish, \
-                patch.object(turn.time, "sleep", side_effect=InterruptedError), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            turn.serve(CONFIG, self.root, check=True)
-            publish.assert_not_called()
-            self.assertFalse(self.path.exists())
-            with self.assertRaises(InterruptedError):
-                turn.serve(CONFIG, self.root)
-            publish.assert_called_once()
-        self.ignored.clear()
-        self.rows.append(run(C, 3, NOW-1))
-        self.assertEqual(self.tick()["run"], 1)
+    def test_history_survives_restart_and_stays_bounded(self):
+        owner = dict(repo=A, run=1, granted=NOW, workers=2)
+        with patch.object(turn.History, "KEEP", 3):
+            history = turn.History(self.root / "turns.jsonl", CONFIG)
+            for n in range(8):
+                history.add(dict(owner, run=n), NOW + 100 + n)
+            again = turn.History(self.root / "turns.jsonl", CONFIG)
+        self.assertLessEqual(len(again.turns), 3)
+        self.assertEqual(again.turns[-1]["released"], NOW + 107)
+        self.assertEqual(again.remaining(dict(owner, granted=NOW), NOW + 5000), 60)
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     unittest.main()

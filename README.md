@@ -91,15 +91,11 @@ Add `runski-rust` only when that Mac has the required build tools.
 | GitHub-hosted macOS | `runs-on: macos-15` |
 | Runski on Apple Silicon | `runs-on: runski-macos-arm64` |
 
-For parallel CI, the [queue router](docs/QUEUE.md) compares estimated
-finish times, waits once when worthwhile and rechecks signed capacity.
-The reservation workflow coordinates concurrent PRs and can pair reviewed
-lint and container builds when a worker is scarce.
-The [Studio-first queue](docs/QUEUE.md#studio-first-queue) can run heavy
-workflows one at a time while keeping jobs within a build parallel. It
-defaults to a ten-minute wait budget before hosted fallback. Several
-repositories can [share one Studio queue](docs/QUEUE.md#one-build-host-across-repositories)
-while each keeps its own credentials and worker pools.
+To run the CI of several repositories on one Mac, follow
+[the Studio guide](docs/STUDIO.md). One file describes all pools, one command
+installs or moves them, and each run waits only while that is faster than
+GitHub's runners. For independent pools, the [queue router](docs/QUEUE.md)
+compares estimated finish times and rechecks signed capacity.
 For repeatable CI, [worker recovery](actions/recover/README.md) can retry
 failed jobs and their dependents on hosted runners if a Linux or macOS
 guest loses contact during an active step.
@@ -263,6 +259,7 @@ Every job also writes a local file under `~/.runski/logs/jobs/`.
 
 ```bash
 swift test
+for file in Tests/CLI/*-test.py actions/*/test_*.py; do python3 -B "$file" || break; done
 ```
 
 Protocol details were taken from `actions/runner` v2.337.0 and the Go

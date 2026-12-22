@@ -1,0 +1,47 @@
+name: Test
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: swift build
+      - run: swift test
+      - name: Test the command line tools
+        run: |
+          bash Tests/CLI/discovery-install.sh "$PWD/.build/debug/runski"
+          bash Tests/CLI/register-stdin.sh "$PWD/.build/debug/runski"
+          for file in Tests/CLI/*-test.py; do
+            echo "::group::$file"
+            /usr/bin/python3 -I -B "$file"
+            echo "::endgroup::"
+          done
+  # The actions run on GitHub's Linux runners, with their Python.
+  actions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          for file in $(git ls-files 'actions/*/test_*.py' 'accelerators/**/test_*.py'); do
+            echo "::group::$file"
+            python3 -B "$file"
+            echo "::endgroup::"
+          done
+          bash actions/pick-runner/test.sh

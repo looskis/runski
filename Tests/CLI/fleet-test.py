@@ -359,7 +359,7 @@ class Fleet(unittest.TestCase):
         self.inventory.side_effect = [{}, {residual: False}, {residual: False}, {}]
         self.launch.side_effect = [FakeChild(0, b"RUNSKI_CLEAN_124\n"), FakeChild(0), FakeChild()]
         with patch.object(fleet.secrets, "token_hex", side_effect=[c * 20 for c in "abc"]), \
-             patch.object(fleet.time, "monotonic", side_effect=[0, 10, 20, 30, 40]):
+             patch.object(fleet.time, "monotonic", side_effect=range(0, 1000, 10)):
             self.assertEqual(fleet.run(self.cfg, self.root, False, Stop(4)), 130)
         hosts = [call.args[0][-2] for call in self.launch.call_args_list]
         self.assertEqual(hosts, ["studio-a", "studio-b", "studio-b"])
@@ -415,6 +415,171 @@ class Fleet(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             fleet.run(self.cfg, self.root, True, Stop(1))
         self.launch.assert_not_called()
+
+
+class CacheDisk(unittest.TestCase):
+    """Only a verified job on the chosen branch can change what later guests start with."""
+    WORKFLOW = ".github/workflows/warm.yml"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.offers = self.folder / "offers"
+        self.offers.mkdir()
+        self.cfg = fleet.config(self.settings())
+        self.run = dict(path=self.WORKFLOW, event="schedule", branch="main", source="example/app")
+        self.jobs = []
+        done = patch.object(fleet.subprocess, "run", side_effect=self.gh)
+        self.gh_calls = done.start()
+        self.addCleanup(done.stop)
+        output = patch.object(sys, "stdout", io.StringIO())
+        output.start()
+        self.addCleanup(output.stop)
+
+    def settings(self, **change):
+        return dict(dict(example(), hosts=[dict(alias="localhost", slots=2)], profile="web", prepared=True,
+                         warm=dict(disk=60, workflow=self.WORKFLOW)), **change)
+
+    def gh(self, args, **options):
+        self.assertEqual(args[:2], ["gh", "api"])
+        self.assertTrue(args[5].startswith("repos/example/app/actions/runs/"))
+        rows = self.jobs if "/jobs" in args[5] else [self.run]
+        return subprocess.CompletedProcess(args, 0, "\n".join(map(json.dumps, rows)).encode())
+
+    def offer(self, digit="1", request="900 1\n", data="new"):
+        name = "ci." + digit * 20
+        (self.offers / (name + ".raw")).write_text(data)
+        if request is not None:
+            (self.offers / (name + ".offer")).write_text(request)
+        self.jobs.append(dict(runner_name=name, status="completed", conclusion="success"))
+        return name
+
+    def settle(self):
+        fleet.settle_warm(self.cfg, self.folder)
+        disk = self.folder / "ci.raw"
+        return disk.read_text() if disk.exists() else None, len(list(self.offers.iterdir()))
+
+    def test_settings(self):
+        self.assertEqual(self.cfg["warm"]["branch"], "main")
+        args = fleet.command(dict(self.cfg, local=True), self.cfg["hosts"][0], "ci." + "1" * 20)
+        self.assertEqual(args[-3:], ["--prepared", "--warm-disk", "60"])
+        plain = fleet.command(fleet.config(example()), example()["hosts"][0] | dict(cpus=4, memory=8), "ci.x")
+        self.assertNotIn("--prepared", plain[-1])
+        mac = dict(platform="macos", profile="base", image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64)
+        for change in (dict(prepared=1), dict(prepared=False), dict(warm=60), dict(warm={}), mac,
+                       dict(warm=dict(disk=10, workflow=self.WORKFLOW)), dict(warm=dict(disk=60)),
+                       dict(warm=dict(disk=60, workflow="other/warm.yml")),
+                       dict(warm=dict(disk=60, workflow=".github/workflows/../../x.yml")),
+                       dict(warm=dict(disk=60, workflow=self.WORKFLOW, branch="a b")),
+                       dict(warm=dict(disk=60, workflow=self.WORKFLOW, extra=1))):
+            with self.subTest(change=change), self.assertRaises((ValueError, KeyError)):
+                fleet.config(self.settings(**change))
+        with patch.object(sys, "argv", ["fleet.py", "x.json", "--check"]), \
+             patch.object(Path, "read_text", return_value=json.dumps(self.settings())), \
+             self.assertRaisesRegex(ValueError, "--local"):
+            fleet.main()
+
+    def test_a_verified_job_replaces_the_disk(self):
+        (self.folder / "ci.raw").write_text("old")
+        self.offer()
+        self.assertEqual(self.settle(), ("new", 0))
+        self.gh_calls.reset_mock()
+        self.assertEqual(self.settle(), ("new", 0))
+        self.gh_calls.assert_not_called()
+
+    def test_every_other_job_is_discarded(self):
+        original = dict(self.run)
+        for change in (dict(event="pull_request"), dict(event="pull_request_target"), dict(event="workflow_run"),
+                       dict(branch="feature"), dict(source="fork/app"), dict(source=None),
+                       dict(path=".github/workflows/ci.yml")):
+            with self.subTest(change=change):
+                self.run = dict(original, **change)
+                self.offer()
+                self.assertEqual(self.settle(), (None, 0))
+        self.run = original
+        for conclusion in ("failure", "cancelled", None):
+            self.jobs = []
+            self.offer()
+            self.jobs[0]["conclusion"] = conclusion
+            self.assertEqual(self.settle(), (None, 0))
+
+    def test_waits_for_github_but_not_forever(self):
+        name = self.offer()
+        for rows in ([], [dict(self.jobs[0], status="in_progress", conclusion=None)],
+                     [dict(self.jobs[0], runner_name="ci." + "2" * 20)], self.jobs * 2):
+            self.jobs = rows
+            self.assertEqual(self.settle(), (None, 2))
+        self.gh_calls.side_effect = subprocess.TimeoutExpired("gh", 60)
+        self.assertEqual(self.settle(), (None, 2))
+        with patch.object(fleet.time, "time", return_value=time.time() + 901):
+            self.assertEqual(self.settle(), (None, 0))
+        self.assertFalse((self.offers / (name + ".raw")).exists())
+
+    def test_latest_run_wins_and_unfinished_offers_expire(self):
+        self.offer("1", "902 1\n", "newest")
+        self.offer("2", "901 3\n", "older")
+        self.offer("3", None, "unfinished")
+        self.offer("4", "../901 1\n", "malformed")
+        self.offer("5", "1000 1\n", "other pool")
+        for path in self.offers.glob("ci.5*"):
+            path.rename(path.with_name("other." + path.name[3:]))
+        self.assertEqual(self.settle(), ("newest", 5))
+        with patch.object(fleet.time, "time", return_value=time.time() + 901):
+            self.assertEqual(self.settle(), ("newest", 2))
+
+
+class NightlyRefresh(unittest.TestCase):
+    def setUp(self):
+        self.cfg = fleet.config(dict(example(), hosts=[dict(alias="localhost", slots=1)], prepared=True))
+        self.cfg["local"] = True
+        self.children = []
+        launch = patch.object(fleet.subprocess, "Popen", side_effect=self.start)
+        self.launch = launch.start()
+        self.addCleanup(launch.stop)
+        output = patch.object(sys, "stdout", io.StringIO())
+        output.start()
+        self.addCleanup(output.stop)
+        self.output = b"log\nRUNSKI_LINUX_CLEAN=1\n"
+
+    def start(self, args, **options):
+        self.assertEqual(args[-1], "--prepare-only")
+        self.assertEqual(options["stdin"], subprocess.DEVNULL)
+        self.assertEqual(set(options["env"]) - {"HOME", "USER", "LOGNAME"}, {"PATH"})
+        child = FakeChild(output=self.output)
+        child.returncode = 0
+        self.children.append(child)
+        return child
+
+    def poll(self, refresh, *, day=1, hour=3, busy=False):
+        now = time.struct_time((2026, 1, day, hour, 0, 0, 0, day, 0))
+        with patch.object(fleet.time, "localtime", return_value=now):
+            refresh.poll(busy)
+        return len(self.children)
+
+    def test_once_a_night_only_while_idle(self):
+        refresh = fleet.Refresh(self.cfg)
+        self.assertEqual(self.poll(refresh, hour=14), 0)
+        self.assertEqual(self.poll(refresh, busy=True), 0)
+        self.assertEqual(self.poll(refresh), 1)
+        self.assertEqual(self.poll(refresh, day=2), 1)  # The first is still running.
+        self.children[0].result = 0
+        self.poll(refresh)
+        self.assertEqual(self.poll(refresh), 1)
+        self.assertEqual(self.poll(refresh, day=2), 2)
+
+    def test_unconfirmed_cleanup_ends_refreshes(self):
+        self.output = b"interrupted\n"
+        refresh = fleet.Refresh(self.cfg)
+        self.poll(refresh)
+        self.children[0].result = 1
+        self.poll(refresh)
+        self.assertEqual(self.poll(refresh, day=2), 1)
+
+    def test_other_pools_never_refresh(self):
+        for change in (dict(prepared=False), dict(local=False)):
+            self.assertEqual(self.poll(fleet.Refresh(dict(self.cfg, **change))), 0)
+        self.assertEqual(self.poll(fleet.Refresh({})), 0)
 
 
 class Prewarm(unittest.TestCase):
@@ -585,12 +750,11 @@ class Prewarm(unittest.TestCase):
         self.assertFalse(list(self.root.glob("*.standby")))
         self.assertEqual(self.kills, [(5, self.children[1].pid)])
 
-    def test_wrong_busy_identity_never_creates_guest(self):
+    def test_offline_busy_runner_never_creates_guest(self):
         def inventory(*args):
             rows = self.rows(*args)
             for row in rows.values():
-                if row["busy"]:
-                    row["labels"] = []
+                row["status"] = "offline"
             return rows
 
         with patch.object(fleet, "registrations", side_effect=inventory):
@@ -786,139 +950,263 @@ class RebootRecovery(unittest.TestCase):
                     self.assertEqual(fleet.prior_offline(cfg, {self.first}, records), set())
 
 
-class IdleExpiry(unittest.TestCase):
+class Leftovers(unittest.TestCase):
+    """A finished VM's slot must come back even when GitHub keeps listing its runner."""
     name = "ci." + "a" * 20
-    label = "runski-lease-" + "b" * 24
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.row = dict(id=75, name=self.name, status="offline", busy=False, os="Linux",
-                        labels=[{"name": self.label}, {"name": "runski-linux-arm64"}])
-        self.api = patch.object(fleet, "api", return_value=json.dumps(self.row).encode()).start()
-        self.now = patch.object(fleet.time, "monotonic", return_value=595).start()
         self.addCleanup(patch.stopall)
-        patch.object(sys, "stdout", io.StringIO()).start()
-        patch.object(sys, "stderr", io.StringIO()).start()
+        self.lease = Path(tmp.name) / (self.name + ".retired")
+        self.lease.write_text("example/app studio-a\n")
+        self.slot = fleet.Slot({"alias": "studio-a"}, retired=self.lease)
+        self.api = patch.object(fleet, "api", return_value=b"").start()
+        self.now = patch.object(fleet.time, "monotonic", return_value=100).start()
+        self.stdout = patch.object(sys, "stdout", io.StringIO()).start()
+        self.stderr = patch.object(sys, "stderr", io.StringIO()).start()
 
-    def simulate(self, code=124, end=600, active=None, after=None, ack=True):
-        cfg = fleet.config(dict(example(), lifetime=10, hosts=[dict(alias="studio-a", slots=1)]))
-        cfg["retire_expired"] = True
-        clock = self.now
-        clock.return_value = 0
-        class Ticks(Stop):
-            def wait(self, seconds):
-                clock.return_value += 15
-                return super().wait(seconds)
-        child = FakeChild(output=f"RUNSKI_CLEAN_{code}".encode() if ack else b"")
-        child.poll = lambda: 0 if clock.return_value >= end else None
+    def step(self, at, *, automatic=True, **row):
+        self.now.return_value = at
+        records = {self.name: dict(dict(id=75, name=self.name, status="offline", busy=False), **row)}
+        runners = {name: row["busy"] for name, row in records.items()}
+        self.slot.reconcile(dict(repository="example/app", retire_expired=automatic), runners, records)
+        return runners
 
-        def inventory(repo, prefix):
-            t = clock.return_value
-            if t == 0:
-                return {}
-            if t < end:
-                row = dict(self.row, status="online")
-                if active and t == 585:
-                    row.update(active)
-            else:
-                row = dict(self.row, **(after or {}))
-            return {self.name: row}
+    def test_removes_only_its_own_offline_idle_runner_after_a_second_look(self):
+        self.assertIn(self.name, self.step(100))
+        self.assertIn(self.name, self.step(114))
+        self.api.assert_not_called()  # GitHub usually removes a used runner itself.
+        self.assertEqual(self.step(115), {})
+        self.api.assert_called_once_with("example/app", "/75", "DELETE", None)
+        self.assertIsNone(self.slot.retired)
+        self.assertFalse(self.lease.exists())
+        self.assertEqual(self.stderr.getvalue(), "")
 
-        self.api.side_effect = lambda repo, path, method, query: (
-            b"short-lived" if method == "POST" else json.dumps(self.row).encode())
-        with patch.object(fleet.secrets, "token_hex", side_effect=lambda n: ("a" if n == 10 else "b") * (n*2)), \
-             patch.object(fleet, "registrations", side_effect=inventory), \
-             patch.object(fleet.subprocess, "Popen", return_value=child) as launch:
-            fleet.run(cfg, self.root, False, Ticks(44))
-            self.assertIn(self.label, launch.call_args.args[0][-1])
-
-    def test_only_exact_observed_lease_deleted(self):
-        self.simulate()
-        self.assertEqual([c.args for c in self.api.call_args_list], [
-            ("example/app", "/registration-token", "POST", ".token"),
-            ("example/app", "/75", "GET", None),
-            ("example/app", "/75", "DELETE", None)])
-        self.assertTrue((self.root / (self.name + ".retired")).exists())
-
-    def test_no_authority_on_early_exit_non_timeout_or_ssh_loss(self):
-        for args in [dict(code=1), dict(code=0), dict(end=585), dict(end=15), dict(ack=False)]:
-            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
-                self.root = Path(tmp)
-                self.api.reset_mock()
-                if not args.get("ack", True):
-                    with self.assertRaises(RuntimeError):
-                        self.simulate(**args)
-                else:
-                    self.simulate(**args)
-                self.assertEqual([c.args[2] for c in self.api.call_args_list], ["POST"])
-
-    def test_mismatch_and_busy_disarm_cleanup(self):
-        for when in ("active", "after"):
-            for change in (dict(id=77), dict(name="other"), dict(labels=[]), dict(os="macOS"),
-                           dict(busy=True), dict(status="unknown")):
-                with self.subTest(when=when, change=change), tempfile.TemporaryDirectory() as tmp:
-                    self.root = Path(tmp)
-                    self.api.reset_mock()
-                    self.simulate(**{when: change})
-                    self.assertEqual([c.args[2] for c in self.api.call_args_list], ["POST"])
-
-    def test_two_observations_and_final_exact_match_required(self):
-        for change in (dict(id=123), dict(status="online"), dict(name="ci.another"), dict(busy=True),
-                       dict(labels=[]), dict(os="macOS"), dict(busy=None)):
-            with self.subTest(change=change):
-                proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600)
-                self.now.return_value = 595
-                self.assertTrue(proof.observe(dict(self.row, status="online"), False))
-                self.now.return_value = 600
-                self.assertTrue(proof.observe(self.row, True))
-                self.now.return_value = 614
-                self.assertTrue(proof.observe(self.row, True))
-                self.api.assert_not_called()
-                self.api.return_value = json.dumps(dict(self.row, **change)).encode()
-                self.now.return_value = 615
-                self.assertFalse(proof.observe(self.row, True))
-                self.api.assert_called_once_with("example/app", "/75", "GET", None)
-                self.api.reset_mock()
-
-    def test_never_seen_online_or_stale(self):
-        proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600)
-        self.now.return_value = 601
-        self.assertFalse(proof.observe(self.row, True))
-        self.assertTrue(proof.observe(dict(self.row, status="online"), False))
-        self.now.return_value = 901
-        self.assertFalse(proof.observe(self.row, True))
+    def test_never_removes_a_busy_online_or_unclear_runner(self):
+        self.step(100)
+        for row in (dict(busy=True), dict(busy=None), dict(status="online"), dict(status="unknown"), dict(status=None)):
+            with self.subTest(row=row):
+                self.assertIn(self.name, self.step(5000, **row))
         self.api.assert_not_called()
+        self.assertTrue(self.lease.exists())
+        self.assertEqual(self.stderr.getvalue().count("slot paused for " + self.name), 1)
+        self.step(5015)
+        self.assertFalse(self.lease.exists())
 
-    def test_restart_does_not_recover_permission(self):
-        lease = self.root / (self.name + ".retired")
-        lease.write_text("example/app studio-a\n")
-        s = fleet.Slot({"alias": "studio-a"}, retired=lease)
-        for _ in range(4):
-            s.reconcile({self.name: False}, {self.name: self.row})
+    def test_refused_removal_keeps_the_slot_and_tries_again(self):
+        self.step(100)
+        for failure in (subprocess.CalledProcessError(1, "gh"), subprocess.TimeoutExpired("gh", 30), OSError()):
+            self.api.side_effect = failure
+            self.assertIn(self.name, self.step(130))
+            self.assertTrue(self.lease.exists())
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.api.side_effect = None
+        self.assertEqual(self.step(145), {})
+        self.assertFalse(self.lease.exists())
+
+    def test_without_the_option_an_operator_removes_it(self):
+        for at in (100, 5000):
+            self.assertIn(self.name, self.step(at, automatic=False))
         self.api.assert_not_called()
+        self.assertEqual(self.stderr.getvalue().count("slot paused for " + self.name), 1)
 
-    def test_macos_expiry_requires_macos_and_exact_platform_label(self):
-        proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600, platform="macos")
-        mac = dict(self.row, os="macOS", labels=[{"name": self.label}, {"name": "runski-macos-arm64"}])
-        self.assertTrue(proof.matches(mac))
-        self.assertFalse(proof.matches(self.row))
-        self.assertFalse(proof.matches(dict(mac, os="linux")))
-        self.assertFalse(proof.matches(dict(mac, labels=self.row["labels"])))
 
-    def test_linux_os_case_and_types(self):
-        proof = fleet.Expiry("example/app", "studio-a", self.name, self.label, 600)
-        for os_name in ("linux", "Linux"):
-            self.assertTrue(proof.matches(dict(self.row, os=os_name)))
-        for os_name in ("MacOS", True, 1, None):
-            self.assertFalse(proof.matches(dict(self.row, os=os_name)))
+class Lifetimes(unittest.TestCase):
+    """Run the real loop against a small model of GitHub and of local VM supervisors."""
+    def setUp(self):
+        self.addCleanup(patch.stopall)
+        self.now, self.children, self.events, self.busy = 0, [], [], {}
+        self.outages, self.offline, self.refuse = [], {}, False
+        patch.object(fleet, "api", side_effect=self.github).start()
+        patch.object(fleet, "registrations", side_effect=self.rows).start()
+        patch.object(fleet.subprocess, "Popen", side_effect=self.launch).start()
+        patch.object(fleet.os, "killpg", side_effect=self.kill).start()
+        patch.object(fleet.time, "monotonic", side_effect=lambda: self.now).start()
+        for name in ("stderr", "stdout"):
+            setattr(self, name, patch.object(sys, name, io.StringIO()).start())
 
+    def github(self, repo, path, method, query):
+        self.assertEqual(repo, "example/app")
+        if method == "POST":
+            return b"short-lived"
+        self.assertEqual(method, "DELETE")
+        child = self.children[int(path[1:]) - 1]
+        if self.refuse or self.busy.get(child.name, (1e9,))[0] <= self.now:
+            self.events.append((self.now, "refused", child.name))
+            raise subprocess.CalledProcessError(1, "gh")
+        self.assertTrue(child.listed)
+        child.listed = False
+        self.events.append((self.now, "deleted", child.name))
+        return b""
+
+    def rows(self, repo, prefix):
+        if any(start <= self.now < end for start, end in self.outages):
+            raise subprocess.TimeoutExpired("gh", 30)
+        rows = {}
+        for number, child in enumerate(self.children, 1):
+            start, end = self.busy.get(child.name, (1e9, 1e9))
+            if end <= self.now:  # GitHub removes the runner of a finished job.
+                child.listed = False
+            if child.listed and self.now >= child.born + 30:
+                down, up = self.offline.get(child.name, (1e9, 1e9))
+                online = child.poll() is None and not down <= self.now < up
+                rows[child.name] = dict(id=number, name=child.name, busy=start <= self.now < end,
+                                        status="online" if online else "offline")
+        return rows
+
+    def launch(self, argv, **kwargs):
+        child = FakeChild(None, b"RUNSKI_LINUX_CLEAN=1\n")
+        child.name, child.born, child.listed, child.pid = argv[5], self.now, True, 1000 + len(self.children)
+        child.ended = None
+
+        def poll():
+            job_end = self.busy.get(child.name, (0, 1e9))[1]
+            for at, code in ((child.ended, 130), (job_end, 0), (child.born + self.lifetime * 60, 124)):
+                if at is not None and self.now >= at:
+                    return code
+            return None
+
+        child.poll = poll
+        child.wait = lambda timeout=None: 130
+        self.children.append(child)
+        self.events.append((self.now, "started", child.name))
+        return child
+
+    def kill(self, pid, signum):
+        self.children[pid - 1000].ended = self.now + 5
+        self.events.append((self.now, "stopped", self.children[pid - 1000].name))
+
+    def is_set(self):
+        return self.now >= self.end
+
+    def wait(self, seconds):
+        self.now += seconds
+        self.script()
+        return self.is_set()
+
+    def serve(self, minutes, *, slots=2, idle=1, lifetime=100, script=lambda: None):
+        self.end, self.lifetime, self.script = minutes * 60, lifetime, script
+        cfg = fleet.config(dict(repository="example/app", pool="ci", lifetime=lifetime, idle=idle,
+                                hosts=[dict(alias="localhost", slots=slots)]))
+        cfg.update(local=True, retire_expired=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(fleet.run(cfg, Path(tmp), False, self), 130)
+        return [(at, what, [c.name for c in self.children].index(name)) for at, what, name in self.events
+                if at < self.end]
+
+    def test_an_old_idle_guest_leaves_after_its_replacement_is_online(self):
+        events = self.serve(80)
+        self.assertEqual([(what, n) for _, what, n in events],
+                         [("started", 0), ("started", 1), ("deleted", 0), ("stopped", 0)])
+        started, deleted = events[1][0], events[2][0]
+        self.assertTrue(75 * 60 < started <= 75 * 60 + 60)
+        self.assertTrue(started + 30 <= deleted <= started + 60)
+        self.assertNotIn("Backing off", self.stderr.getvalue())
+
+    def test_a_full_pool_replaces_one_guest_at_a_time(self):
+        events = self.serve(80, slots=2, idle=2)
+        self.assertEqual([(what, n) for _, what, n in events],
+                         [("started", 0), ("started", 1), ("deleted", 0), ("stopped", 0), ("started", 2),
+                          ("deleted", 1), ("stopped", 1), ("started", 3)])
+        # The second one waits until the first replacement is online.
+        self.assertGreaterEqual(events[5][0], events[4][0] + 30)
+
+    def test_no_replacement_while_the_pool_has_a_job(self):
+        def script():
+            if self.now >= 60 * 60 and len(self.children) > 0:
+                self.busy.setdefault(self.children[0].name, (60 * 60, 90 * 60))
+
+        events = self.serve(94, slots=3, idle=2, script=script)
+        first = [n for _, what, n in events if what == "started"][:2]
+        self.assertEqual(first, [0, 1])
+        self.assertTrue(all(at >= 90 * 60 for at, what, _ in events if what in ("deleted", "stopped")))
+        self.assertNotIn(("deleted", 0), [(what, n) for _, what, n in events])
+
+    def test_a_guest_that_just_received_a_job_stays(self):
+        self.refuse = True
+        events = self.serve(78)
+        self.assertIn("refused", [what for _, what, _ in events])
+        self.assertNotIn("stopped", [what for _, what, _ in events])
+
+    def test_a_guest_that_stays_offline_is_replaced(self):
+        def script():
+            if self.children:
+                self.offline.setdefault(self.children[0].name, (20 * 60, 1e9))
+
+        events = self.serve(35, script=script)
+        self.assertEqual([(what, n) for _, what, n in events],
+                         [("started", 0), ("started", 1), ("deleted", 0), ("stopped", 0)])
+        self.assertTrue(30 * 60 <= events[1][0] <= 32 * 60)
+
+    def test_a_short_disconnection_changes_nothing(self):
+        def script():
+            if self.children:
+                self.offline.setdefault(self.children[0].name, (20 * 60, 29 * 60))
+
+        self.assertEqual([what for _, what, _ in self.serve(40, script=script)], ["started"])
+
+    def test_outage_before_expiry_does_not_block_the_slot(self):
+        # The replacement is refused all the time, so the guest reaches its lifetime. A
+        # brief outage earlier used to make the pool forget that it owned this runner.
+        self.refuse = True
+
+        def script():
+            self.refuse = self.now < 100 * 60
+
+        self.outages = [(30 * 60, 32 * 60)]
+        events = self.serve(105, slots=1, script=script)
+        self.assertEqual([(what, n) for _, what, n in events if what != "refused"],
+                         [("started", 0), ("deleted", 0), ("started", 1)])
+        self.assertLess(events[-1][0], 100 * 60 + 90)
+        self.assertNotIn("slot paused", self.stderr.getvalue())
+
+
+class Inventory(unittest.TestCase):
     def test_refuse_duplicate_inventory(self):
-        for duplicate in (dict(self.row, id=24), dict(self.row, name="ci.new")):
-            self.api.return_value = b"\n".join(json.dumps(x).encode() for x in (self.row, duplicate))
-            with self.assertRaises(ValueError):
+        row = dict(id=75, name="ci." + "a" * 20, status="offline", busy=False)
+        for rows in ([row, dict(row, id=76)], [row, dict(row, name="ci." + "c" * 20)]):
+            page = json.dumps(dict(total_count=2, runners=rows)).encode()
+            with patch.object(fleet.READER, "get", return_value=page), self.assertRaises(ValueError):
                 fleet.registrations("example/app", "ci.")
+
+
+class ConditionalReads(unittest.TestCase):
+    def test_unchanged_answers_reuse_the_last_body(self):
+        replies = []
+
+        def gh(args, **options):
+            self.assertEqual(options["stderr"], subprocess.DEVNULL)
+            self.calls.append(args[5:])
+            status, tag, body = replies.pop(0)
+            head = f"HTTP/2.0 {status}\nEtag: {tag}\r\nX-Other: 1\r\n\r\n" if status else ""
+            return subprocess.CompletedProcess(args, 0 if status.startswith("200") else 1, (head + body).encode())
+
+        self.calls = []
+        reader = fleet.Reader()
+        with patch.object(fleet.subprocess, "run", side_effect=gh):
+            replies += [("200 OK", 'W/"a"', "one"), ("304 Not Modified", 'W/"a"', ""), ("200 OK", 'W/"b"', "two"),
+                        ("304 Not Modified", 'W/"b"', "")]
+            self.assertEqual([reader.get("repos/a/b") for _ in range(4)], [b"one", b"one", b"two", b"two"])
+            self.assertEqual(self.calls, [["repos/a/b"]] + [["repos/a/b", "--header", f'If-None-Match: W/"{tag}"']
+                                                             for tag in "aab"])
+            for reply in (("403 Forbidden", '"c"', "{}"), ("500 Error", '"c"', ""), ("", "", "")):
+                replies.append(reply)
+                with self.assertRaises(OSError):
+                    reader.get("repos/a/b")
+            replies.append(("304 Not Modified", '"x"', ""))
+            with self.assertRaises(OSError):  # Never seen before, so there is no body to reuse.
+                reader.get("repos/a/other")
+
+    def test_inventory_needs_every_page(self):
+        def page(path):
+            number = int(path.rsplit("=", 1)[1])
+            rows = [dict(name=f"ci.{number}-{i}", id=number * 1000 + i, busy=i == 0) for i in range(100 if number < 3 else 5)]
+            return json.dumps(dict(total_count=205, runners=rows)).encode()
+        with patch.object(fleet.READER, "get", side_effect=page):
+            rows = fleet.inventory("example/app", "ci.")
+            self.assertEqual((len(rows), sum(rows.values())), (205, 3))
+            self.assertEqual(len(fleet.registrations("example/app", "ci.2-")), 100)
 
 
 class LocalProtocol(unittest.TestCase):
@@ -930,7 +1218,7 @@ class LocalProtocol(unittest.TestCase):
 set -eu
 case "$*" in
   *registration-token*) echo sample-registration ;;
-  *per_page*) ;;
+  *per_page*) printf 'HTTP/2.0 200 OK\nEtag: "1"\r\n\r\n{"total_count":0,"runners":[]}' ;;
   *) exit 1 ;;
 esac
 """)

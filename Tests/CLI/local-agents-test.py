@@ -23,7 +23,7 @@ class LocalAgents(unittest.TestCase):
     def generate(self, *paths, retire=False):
         return list(AGENTS["definitions"](paths, self.home, "test", retire))
 
-    def test_shared_turn_requires_private_forecasted_repositories(self):
+    def test_shared_turn_requires_private_config_and_local_pools(self):
         pools = [self.pool("x"), self.pool("y", "other/repo")]
         config = self.home.resolve() / "turns.json"
 
@@ -39,9 +39,12 @@ class LocalAgents(unittest.TestCase):
         self.assertEqual(plain, agents[:-1])
         self.assertEqual(agents[-1]["Label"], "dev.runski.local.shared-turn")
         self.assertIn(str(config), agents[-1]["ProgramArguments"])
+        args = agents[-1]["ProgramArguments"]
+        self.assertEqual(args[args.index("--pools") + 1], str(self.home.resolve()))
         self.assertNotIn("GH_TOKEN", agents[-1]["EnvironmentVariables"])
-        with self.assertRaises(ValueError):
-            render(False)
+        # The coordinator reads the pools itself. Only older callers need forecasts.
+        self.assertEqual(render(False)[-1], agents[-1])
+        self.assertFalse([a for a in render(False) if ".forecast." in a["Label"]])
         config.chmod(0o644)
         with self.assertRaises(ValueError):
             render()
@@ -65,6 +68,13 @@ class LocalAgents(unittest.TestCase):
             self.assertEqual(agent["ExitTimeOut"], 150)
             self.assertEqual(agent["Umask"], 0o077)
         self.assertNotIn("--retire-expired", self.generate(self.pool("p4"))[0]["ProgramArguments"])
+
+    def test_capacity_report_is_optional(self):
+        paths = [self.pool("one"), self.pool("two", "example/two")]
+        agents = list(AGENTS["definitions"](paths, self.home, "test", forecast=True, capacity=False))
+        self.assertEqual([a["Label"].split(".")[3] for a in agents], ["pool", "pool", "forecast", "forecast"])
+        plain = list(AGENTS["definitions"](paths, self.home, "test", forecast=True))
+        self.assertEqual([a for a in plain if ".discovery." not in a["Label"]], agents)
 
     def test_reboot_recovery_is_opt_in_and_only_for_local_pools(self):
         path = self.pool("build")
