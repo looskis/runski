@@ -127,7 +127,7 @@ def find_lab(name, root=Path("/tmp")):
 
 def bundle_prefix(run, phase):
     check(re.fullmatch(r"[1-9][0-9]{0,19}", run))
-    check(phase in (None, "early", "remaining"))
+    check(phase in (None, "early", "middle", "remaining"))
     return "/tmp/runski-" + run + "-1" + ("-" + phase if phase else "")
 
 

@@ -144,7 +144,7 @@ def endpoints(cfg, source, phase):
     consumers = fleet["discovery_hosts"](cfg)
     require(re.fullmatch(fleet["ALIAS"], source) and source.lower() != "localhost",
             "expected a remote producer alias")
-    require(source in consumers or phase in ("early", "remaining"),
+    require(source in consumers or phase in ("early", "middle", "remaining"),
             "include the producer in the consumer fleet for an unstaged relay")
     aliases = list(dict.fromkeys([source, *consumers]))
     require(2 <= len(aliases) <= 9 and len({x.lower() for x in aliases}) == len(aliases)
@@ -159,7 +159,7 @@ def main():
     parser.add_argument("--source", required=True, help="producer SSH alias")
     parser.add_argument("--ssh-config", required=True, type=Path)
     parser.add_argument("--probe", type=int, metavar="MiB")
-    parser.add_argument("--phase", choices=("early", "remaining"),
+    parser.add_argument("--phase", choices=("early", "middle", "remaining"),
                         help="scope the guest files to a stage, allowing a separate producer")
     parser.add_argument("--run-id")
     parser.add_argument("--branch")

@@ -120,6 +120,7 @@ producer and consumer steps for each phase.
 | --- | --- |
 | Omitted | `/tmp/runski-$GITHUB_RUN_ID-1` |
 | `--phase early` | `/tmp/runski-$GITHUB_RUN_ID-1-early` |
+| `--phase middle` | `/tmp/runski-$GITHUB_RUN_ID-1-middle` |
 | `--phase remaining` | `/tmp/runski-$GITHUB_RUN_ID-1-remaining` |
 
 Publish the early digest through an independent, run-scoped channel before
@@ -128,6 +129,15 @@ Actions artifact. The early consumer can retrieve it once its input arrives
 and must verify the file before extraction. The producer can continue compiling
 after the rename, then verify the early acknowledgement before exiting.
 Use the normal job output for the remaining archive.
+
+For three stages, use `--phase middle` to send a second set of test binaries
+while the build guest compiles the last set. Publish separate digests and use
+a different consumer pool for each transfer. A stage that runs inside the
+build guest after compilation needs no transfer. For example, select two
+disjoint integration target lists using `staged.py early` once per list.
+Pass the concatenated lists to `staged.py remaining` to build the complement.
+Keep each guest within the Mac's combined CPU and memory budget if running
+test jobs alongside other work. A pool's slot limits do not cover other pools.
 
 Require a successful producer, the early tests and all remaining partitions
 in the final workflow gate. For Rust, [staged.py](../accelerators/shards/staged.py)
