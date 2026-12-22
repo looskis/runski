@@ -20,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import history
 import staged
 
+# Every database is disposable and answers only inside its slice.
+SERVER = {"listen_addresses": "127.0.0.1", "fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"}
+
 
 def fields(obj, required, optional=()):
     if not isinstance(obj, dict) or not set(required) <= obj.keys() <= set(required) | set(optional):
@@ -71,7 +74,14 @@ def validate(plan):
     names, images = [plan["partitionEnv"]], [plan["testImage"]]
     if "postgres" in plan:
         pg = plan["postgres"]
-        fields(pg, ("image", "user", "database", "urlEnv"))
+        fields(pg, ("image", "user", "database", "urlEnv"), ("settings",))
+        settings = pg.get("settings", {})
+        if not isinstance(settings, dict):
+            raise ValueError("postgres.settings must be an object")
+        for name, value in settings.items():
+            if (not re.fullmatch(r"[a-z][a-z0-9_.]{0,62}", name) or name in SERVER
+                    or not isinstance(value, str) or not re.fullmatch(r"[\x20-\x7e]{1,200}", value)):
+                raise ValueError(f"Invalid postgres.settings.{name}")
         for k in ("user", "database"):
             if not isinstance(pg[k], str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,62}", pg[k]):
                 raise ValueError(f"Invalid postgres.{k}")
@@ -195,6 +205,9 @@ class Runner:
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"[prepare] {exc}", file=sys.stderr)
             status = 1
+        if status and not self.cancelled:
+            # The build may go on for minutes before the slices report this.
+            print(f"[prepare] Failed with exit status {status}. No slice will run.", flush=True)
         return {"exit": status, "start_s": start, "end_s": self.elapsed()}
 
     def build(self):
@@ -260,9 +273,9 @@ class Runner:
                 "--tmpfs", "/var/lib/postgresql/data:rw,size=4g",
                 "-e", "POSTGRES_PASSWORD", "-e", f"POSTGRES_USER={pg['user']}",
                 "-e", f"POSTGRES_DB={pg['database']}", "-e", "PGDATA=/var/lib/postgresql/data",
-                "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256", pg["image"],
-                "-c", "listen_addresses=127.0.0.1", "-c", "fsync=off",
-                "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+                "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256", pg["image"]]
+        for setting, value in {**pg.get("settings", {}), **SERVER}.items():
+            args += ["-c", f"{setting}={value}"]
         if self.command(name, args, env, password):
             raise RuntimeError("Could not start PostgreSQL")
         # The entrypoint runs a temporary Unix-socket-only server during init.

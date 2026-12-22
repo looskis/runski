@@ -188,6 +188,70 @@ class Recovery(unittest.TestCase):
         c.jobs[-2]["conclusion"] = "success"
         self.reject(c, **options)
 
+    def hosted(self, message, *steps, **changes):
+        """A failed hosted job, with GitHub's annotation and its step results."""
+        c = Fake()
+        c.jobs[-1].update(labels=["ubuntu-latest"], runner_name="GitHub Actions 1000", steps=[
+            dict(name=name, status="in_progress" if result is None else "completed", conclusion=result)
+            for name, result in steps], **changes)
+        c.jobs[0]["name"] = "Studio selective attempt / turn"
+        c.notes = [note(message, start_line=775, end_line=775), note("Old Node.js", annotation_level="warning")]
+        return c
+
+    def test_retry_hosted_runners_that_github_lost_only_on_request(self):
+        ran = ("Set up job", "success")
+        cases = [
+            ("The operation was canceled.", ran, ("Run tests", "cancelled"), ("Post", "skipped")),
+            ("The runner has received a shutdown signal. This can happen when the runner service is stopped, or a "
+             "manually started runner is canceled.", ran, ("Run tests", "cancelled")),
+            ("The hosted runner: GitHub Actions 14 lost communication with the server. Anything in your workflow "
+             "that terminates the runner process can cause this error.", ran, ("Run tests", None)),
+            ("The hosted runner lost communication with the server. Verify.", ran, ("Run tests", None)),
+            ("The job was not acquired by Runner of type hosted even after multiple attempts",),
+            ("Docker pull failed with exit code 1", ran, ("Initialize containers", "failure"), ("Test", "skipped")),
+        ]
+        for message, *steps in cases:
+            with self.subTest(message=message):
+                self.reject(self.hosted(message, *steps), RECOVERY_RETRY="failed")
+                c = self.hosted(message, *steps)
+                self.apply(c, RECOVERY_RETRY="failed", RECOVERY_HOSTED="true")
+                self.assertEqual((c.writes, c.modes), ([1234], ["failed"]))
+                # Without a selector the whole run used hosted runners.
+                c = self.hosted(message, *steps)
+                c.jobs[0]["conclusion"] = "skipped"
+                self.apply(c, RECOVERY_HOSTED="true")
+                self.assertEqual(c.modes, ["full"])
+        self.reject(self.hosted(cases[0][0], *cases[0][1:]), RECOVERY_HOSTED="yes")
+
+    def test_hosted_test_failures_are_never_retried(self):
+        lost, shut = "The hosted runner lost communication with the server.", "The operation was canceled."
+        for message, *steps in [
+            ("Process completed with exit code 1.", ("Run tests", "failure")),
+            (shut, ("Run tests", "failure"), ("Upload", "cancelled")),
+            (shut, ("Run tests", "success")),
+            ("Docker pull failed with exit code 1", ("Run tests", "failure")),
+            ("Docker pull failed with exit code 1", ("Run tests", "cancelled")),
+            ("The action 'Run tests' has timed out after 10 minutes.", ("Run tests", "cancelled")),
+            ("test said: " + lost, ("Run tests", None)),
+            (lost + "\nassertion failed " + "x" * 500, ("Run tests", None)),
+        ]:
+            with self.subTest(message=message):
+                self.reject(self.hosted(message, *steps), RECOVERY_HOSTED="true")
+        c = self.hosted(shut, ("Run tests", "cancelled"))
+        c.notes.append(note("Process completed with exit code 1."))
+        self.reject(c, RECOVERY_HOSTED="true")
+        for change in (dict(title="Failure"), dict(path="src/test.py")):
+            c = self.hosted(shut, ("Run tests", "cancelled"))
+            c.notes[0].update(change)
+            self.reject(c, RECOVERY_HOSTED="true")
+        # One lost runner never excuses another job's failure, and a Studio job still needs its selector.
+        c = self.hosted(shut, ("Run tests", "cancelled"))
+        c.jobs.append(job(4, steps=[dict(status="completed", conclusion="failure")]))
+        self.reject(c, RECOVERY_HOSTED="true")
+        c = Fake()
+        c.jobs[0]["conclusion"] = "skipped"
+        self.reject(c, RECOVERY_HOSTED="true")
+
     def test_reject_invalid_recovery_options_before_get(self):
         for env in [dict(RECOVERY_RETRY="unknown"), dict(RECOVERY_MAIN_PUSH="yes"),
                     dict(RECOVERY_ALIASES='{"a":"linux"}'), dict(RECOVERY_ALIASES='{"a":"mac-vm","a":"web"}'),

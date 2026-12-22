@@ -1,4 +1,6 @@
+import contextlib
 from hashlib import sha256
+import io
 import os
 from pathlib import Path
 import unittest
@@ -60,13 +62,45 @@ class RecipeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 transform(change)
 
-    def test_load_only_and_verify_architecture(self):
-        settings = {
+    def build(self, source, **changes):
+        """Run the action's entry point and return its Buildx command and Dockerfile."""
+        settings = dict(self.settings(), **changes)
+        with patch.dict(os.environ, settings), patch.object(Path, "read_bytes", return_value=source), \
+                patch("subprocess.run") as build, patch("subprocess.check_output", return_value="linux/amd64\n"), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            recipe.main()
+        return build.call_args.args[0], build.call_args.kwargs["input"], printed.getvalue()
+
+    def settings(self):
+        return {
             "IMAGE_DOCKERFILE": "Containerfile", "IMAGE_TARGET": "service", "IMAGE_JOBS": "8",
             "IMAGE_DOCKERFILE_SHA256": sha256(SOURCE).hexdigest(),
             "IMAGE_TAG": "example:ci", "IMAGE_COLD": "true",
         }
-        with patch.dict(os.environ, settings), patch.object(Path, "read_bytes", return_value=SOURCE), \
+
+    def test_local_cache_keeps_the_dependency_layers(self):
+        args, source, _ = self.build(SOURCE, IMAGE_DOCKERFILE_SHA256="", IMAGE_CACHE="local", IMAGE_COLD="false")
+        self.assertEqual(source.decode(), recipe.recipe(SOURCE, "", "service", "8", dependencies=True))
+        self.assertIn(b"cargo chef cook --locked --release", source)
+        for flag in ("--no-cache", "--cache-from", "--cache-to"):
+            self.assertNotIn(flag, args)
+
+    def test_another_shape_builds_unchanged_without_a_pin(self):
+        changed = SOURCE.replace(b"FROM tools AS compile", b"RUN cargo test\nFROM tools AS compile")
+        short = b"FROM debian:bookworm AS service\n"
+        for source in (changed, short):
+            args, built, printed = self.build(source, IMAGE_DOCKERFILE_SHA256="")
+            self.assertEqual(built, source)
+            self.assertEqual(args[args.index("--platform") + 1], "linux/amd64")
+            self.assertIn("::warning title=No native Rust build::", printed)
+            # The same file fails while a pin asks for a review, and so do wrong inputs.
+            with self.assertRaises(ValueError):
+                self.build(source, IMAGE_DOCKERFILE_SHA256=sha256(source).hexdigest())
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            self.build(SOURCE, IMAGE_DOCKERFILE_SHA256="", IMAGE_JOBS="many")
+
+    def test_load_only_and_verify_architecture(self):
+        with patch.dict(os.environ, self.settings()), patch.object(Path, "read_bytes", return_value=SOURCE), \
                 patch("subprocess.run") as build, patch("subprocess.check_output") as inspect:
             inspect.return_value = "linux/amd64\n"
             recipe.main()

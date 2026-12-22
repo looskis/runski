@@ -8,8 +8,8 @@ inputs:
     description: Dockerfile path relative to the build context.
     default: Dockerfile
   dockerfile-sha256:
-    description: Reviewed SHA-256 of the original Dockerfile.
-    required: true
+    description: Optional reviewed SHA-256 of the original Dockerfile. A changed file then fails.
+    default: ''
   target:
     description: Name of the final runtime stage.
     required: true
@@ -23,10 +23,12 @@ inputs:
     description: Pull base images and skip all cache reads. A requested cache export still runs.
     default: 'false'
   cache:
-    description: 'GitHub Actions v2 layer cache policy: off, read-only, or read-write.'
+    description: >-
+      off compiles everything in one step. local keeps the dependency layers in the builder's own cache.
+      read-only and read-write use the GitHub Actions v2 layer cache.
     default: 'off'
   cache-scope:
-    description: Stable, private image namespace. Required when caching is enabled.
+    description: Stable, private image namespace. Required for the GitHub Actions cache.
     default: ''
   cache-mode:
     description: 'max includes intermediate dependency layers. min stores only image layers.'

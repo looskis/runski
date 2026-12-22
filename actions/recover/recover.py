@@ -1,4 +1,4 @@
-"""Recover one test-only workflow after GitHub reports loss of a Runski guest.
+"""Recover one test-only workflow after GitHub reports loss of its runner.
 
 Run only in a trusted, checkout-free job. Fetch metadata from fixed GitHub
 endpoints. Never fetch a candidate tree, job log, artifact, or event-supplied URL.
@@ -22,6 +22,12 @@ GUEST = re.compile(r"([a-z0-9][a-z0-9-]{0,23})\.[a-f0-9]{20}")
 MAX_BYTES = 4 * 1024 * 1024
 POOL = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
 ALIAS = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+# GitHub's own words for a hosted runner that it stopped, lost or never started,
+# and for a service container that it could not download before the first step.
+HOSTED = re.compile(r"(?:The operation was canceled\.|The runner has received a shutdown signal\..{0,400}|"
+                    r"The hosted runner(?:: [\w .-]{1,80})? lost communication with the server\..{0,400}|"
+                    r"The job was not acquired by Runner of type hosted even after multiple attempts\.?)", re.S)
+SERVICES = re.compile(r"Docker pull failed with exit code [0-9]{1,3}\.?")
 GENERIC = {"linux", "macos", "arm64", "self-hosted", "runski-linux", "runski-macos",
            "runski-linux-arm64", "runski-macos-arm64", "runski-rust", "runski-web", "runski-rosetta"}
 
@@ -61,6 +67,7 @@ def mapping(raw):
 class Policy:
     retry: str = "full"
     main_push: bool = False
+    hosted: bool = False
     aliases: dict = field(default_factory=dict)
     checks: dict = field(default_factory=dict)
 
@@ -68,7 +75,8 @@ class Policy:
     def from_env(cls, env):
         retry = env.get("RECOVERY_RETRY", "full")
         push = env.get("RECOVERY_MAIN_PUSH", "false")
-        require(retry in ("full", "failed") and push in ("true", "false"), "Invalid retry options")
+        hosted = env.get("RECOVERY_HOSTED", "false")
+        require(retry in ("full", "failed") and {push, hosted} <= {"true", "false"}, "Invalid retry options")
         aliases = mapping(env.get("RECOVERY_ALIASES", "{}"))
         require(all(POOL.fullmatch(k) and isinstance(v, str) and ALIAS.fullmatch(v)
                     and v not in GENERIC and not v.startswith("runski-lease-") for k, v in aliases.items())
@@ -78,7 +86,7 @@ class Policy:
             require(0 < len(gate) <= 128 and isinstance(parents, list) and 1 <= len(parents) <= 16
                     and all(isinstance(p, str) and 0 < len(p) <= 128 and p not in checks for p in parents),
                     "Invalid dependent check")
-        return cls(retry, push == "true", aliases, checks)
+        return cls(retry, push == "true", hosted == "true", aliases, checks)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -215,6 +223,25 @@ def lost_worker(api, job, policy):
             "The failure is not exclusively a runner disconnect")
 
 
+def lost_hosted(api, job):
+    check = number(job["id"])
+    require(job["check_run_url"] == api.base + f"/check-runs/{check}", "Unexpected check run")
+    # A runner that GitHub stopped leaves a cancelled or unfinished step. A failed
+    # step may only be the service containers, which start before the job's own steps.
+    steps = job["steps"]
+    stopped = [s for s in steps if s["conclusion"] not in ("skipped", "success", None)]
+    services = any(s["conclusion"] == "failure" for s in stopped)
+    require(all(s["conclusion"] == "cancelled" or s["name"] == "Initialize containers" for s in stopped)
+            and (stopped or not steps or any(s["status"] == "in_progress" for s in steps)),
+            "A step of a hosted job failed")
+    notes = api.get(f"/check-runs/{check}/annotations?per_page=100")
+    require(isinstance(notes, list) and len(notes) < 100, "Incomplete check annotations")
+    failures = [a for a in notes if a["annotation_level"] == "failure"]
+    require(failures and all(a.get("path") == ".github" and not a.get("title")
+                             and (HOSTED.fullmatch(a["message"]) or services and SERVICES.fullmatch(a["message"]))
+                             for a in failures), "The failure is not exclusively a lost hosted runner")
+
+
 def disconnect(note, name):
     # Match GitHub's runner diagnostic, never test output or generic timeouts.
     text = note["message"]
@@ -262,11 +289,17 @@ def recover(api, repo, rid, filename, run_id, policy=None):
                 selectors.add(selector[1])
         else:
             require(job["conclusion"] == "skipped", "Canceled or ambiguous job result")
-    require(len(selectors) == 1 and failed, "Missing or conflicting selector or failed job")
     workers = [job for job in failed if job["name"] not in policy.checks]
     require(workers, "No failed worker job")
+    hosted = [job for job in workers if policy.hosted and "self-hosted" not in map(str.lower, job["labels"])]
+    # A run that never asked the Studio has no selector, and its retry uses the same hosted runners.
+    require(len(selectors) == 1 or not selectors and len(hosted) == len(workers),
+            "Missing or conflicting selector")
     for job in workers:
-        lost_worker(api, job, policy)
+        if job in hosted:
+            lost_hosted(api, job)
+        else:
+            lost_worker(api, job, policy)
     lost = {job["name"] for job in workers}
     for job in failed:
         if job["name"] in policy.checks:
@@ -277,10 +310,10 @@ def recover(api, repo, rid, filename, run_id, policy=None):
             and source(current, repo, rid, workflow, run_id, policy) == identity, "Run changed during verification")
     # Older callers only guarded the selector. Their failed jobs would reuse
     # a self-hosted assignment, so they must still receive a full rerun.
-    retry = policy.retry if "selective" in selectors else "full"
+    retry = "full" if "first" in selectors else policy.retry
     api.rerun(run_id, retry)
     scope = "failed jobs and dependents" if retry == "failed" else "all jobs"
-    print(f"Requested a rerun of {scope} for {run_id} after {len(workers)} lost worker(s).")
+    print(f"Requested a rerun of {scope} for {run_id} after {len(workers)} lost runner(s).")
 
 
 def main():

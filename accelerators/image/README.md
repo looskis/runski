@@ -6,17 +6,13 @@ compiles the locked release with an explicit target. BuildKit still runs
 downstream stages for Linux amd64. On ARM64 enable amd64 execution for
 downstream `RUN` instructions and container smoke tests.
 
-Use a trusted checkout with Python 3.9+, Docker access and a configured
-Buildx builder. The runner supplies Node 24 to the action. Replace the
-placeholders with a reviewed Runski commit and the SHA-256 of the whole
-Dockerfile. Keep that digest in workflow configuration so Dockerfile
-changes require review.
+Use a trusted checkout with Python 3.9+ and Docker access. The runner
+supplies Node 24 to the action.
 
 ```yaml
 - uses: looskis/runski/accelerators/image@REVIEWED_COMMIT_SHA
   with:
     dockerfile: Dockerfile
-    dockerfile-sha256: REVIEWED_DOCKERFILE_SHA256
     target: service
     tag: example:ci
     jobs: '12'
@@ -30,6 +26,12 @@ targets. Its final command must copy the binaries from `target/release/`.
 Choose a named runtime stage that consumes these binaries. The action
 retains source copies, binary selectors and downstream stages. See
 [the test fixture](test_recipe.py) for the supported shape.
+
+A Dockerfile of any other shape builds unchanged, with a warning. On ARM64
+its amd64 compiler then runs emulated, which is slow, so give that job a
+generous time limit. To review every change instead, set
+`dockerfile-sha256` to the SHA-256 of the whole file. A changed file then
+fails until someone updates the digest.
 
 `working-directory` defaults to the checkout and sets the Docker context.
 The generated Dockerfile goes to Buildx on stdin with the context's
@@ -56,6 +58,16 @@ binfmt registration and does not undo it on a persistent host.
     buildkitd-config-inline: |
       [registry."docker.io"]
         mirrors = ["mirror.gcr.io"]
+```
+
+To build with the Docker daemon itself, set `buildkit: 'false'` and leave
+out `setup-buildx-action`. The setup then only registers amd64 execution,
+and skips that too where Rosetta or an earlier installation provides it.
+
+```yaml
+- uses: looskis/runski/accelerators/image/setup@REVIEWED_COMMIT_SHA
+  with:
+    buildkit: 'false'
 ```
 
 The generated Rust stage also installs the GNU cross tools and Rust target
@@ -97,6 +109,15 @@ The lint subprocess receives selected toolchain and Cargo settings.
 GitHub credentials, cache runtime values and Docker settings are excluded
 from its environment. Both processes still share a VM and user account.
 Only combine workloads from the same trust boundary.
+
+## Layers on a warm disk
+
+`cache: local` keeps the planner and the dependency stage, so a builder that
+survives between jobs compiles only the application after a source change.
+Use it in a pool with a [warm disk](../../docs/STUDIO.md#keep-caches-between-jobs),
+which stores the layers of the Docker daemon's own builder. On an empty
+disk the default `cache: 'off'` is faster: it compiles everything in one
+step and needs no cargo-chef.
 
 ## Persistent layer caching
 

@@ -97,6 +97,11 @@ Additional inputs are optional. Keep them literal in the trusted workflow.
 - `allow-main-push: 'true'` permits a test-only push to `main` if the
   commit is still on that branch. Also allow that event in the controller's
   job condition. PR and manual run freshness checks remain unchanged.
+- `hosted: 'true'` also covers GitHub's own runners. It retries a job when
+  GitHub reports that it stopped, lost or never started the runner, or that
+  it could not download a service container before the first step. Every
+  failed job of the run must have such a cause. A run without a waiting job,
+  for example after a manual switch to hosted runners, then qualifies too.
 
 The controller reads GitHub metadata using the job token. It checks the
 private repository identity, exact workflow path and ID, original attempt,

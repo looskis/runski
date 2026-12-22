@@ -72,6 +72,19 @@ class SetupTests(unittest.TestCase):
         self.assertIn("pull mirror.gcr.io/" + image + "\n", calls)
         self.assertIn("pull " + image + "\n", calls)
 
+    def test_daemon_builder_needs_only_the_missing_emulation(self):
+        (self.d / "builder").touch()
+        self.assertEqual(self.invoke(["bash", PREPARE], RUNSKI_BUILDKIT="false"), 0)
+        self.assertNotIn("pull", (self.d / "calls").read_text())
+        self.assertEqual((self.d / "output").read_text(), "image=\n")
+        self.assertEqual(self.invoke(["bash", PREPARE], RUNSKI_BUILDKIT="false", INSTALL="9"), 9)
+        # A handler that is present and enabled is enough.
+        (self.d / "calls").unlink()
+        for state, installs in (("enabled", False), ("disabled", True)):
+            (self.d / "rosetta").write_text(state + "\ninterpreter /mnt/rosetta\n")
+            self.assertEqual(self.invoke(["bash", PREPARE], RUNSKI_BUILDKIT="false", RUNSKI_BINFMT=str(self.d)), 0)
+            self.assertEqual("--install amd64" in (self.d / "calls").read_text(), installs)
+
     def test_no_output_if_either_side_fails(self):
         for settings in [dict(INSTALL="9"), dict(MIRROR="1", HUB="9")]:
             self.assertEqual(self.invoke(["bash", PREPARE], **settings), 9)
@@ -113,3 +126,7 @@ exit "$RUST"
                 self.assertEqual(rc == 0, ok)
                 self.assertEqual((self.d / "apt-done").exists(), arch == "arm64")
                 self.assertEqual((self.d / "rust-done").exists(), arch in ("amd64", "arm64"))
+
+
+if __name__ == "__main__":
+    unittest.main()
