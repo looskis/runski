@@ -68,6 +68,8 @@ Keep `studio.json` in a private repository. It contains no secrets.
 
 Set `idle` to the number of workers that one run needs, and `slots` to twice
 that. The next run's machines then start while the current run still works.
+If one guest can use most of the cores, also set [`spare`](FLEET.md) to 1. Its
+replacement then boots after the job and not beside it.
 A guest's CPUs and memory are limits, not reservations, so pools may add up
 to more than the Mac has.
 
