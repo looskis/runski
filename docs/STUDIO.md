@@ -59,7 +59,7 @@ Keep `studio.json` in a private repository. It contains no secrets.
 | --- | --- |
 | `pools` | [Pool settings](FLEET.md#configuration), each with one host named `localhost`. |
 | `turns` | The heavy workflow of each repository, with its typical seconds on the Mac. The Mac serves one of these runs at a time. |
-| `also` | Small workflows with pools of their own. They never wait for a turn. |
+| `also` | Small workflows. They never wait for a turn and take workers that are idle anyway. |
 | `forecasts` | `true` also publishes the reports that the [older routers](QUEUE.md) read. |
 | `seconds` | Typical job seconds for each pool. Only those reports use it. |
 | `prewarm-macos` | A macOS pool that prepares its next guest [while a job runs](PREPARED-MAC.md#optional-standby-for-a-single-job-slot). |
@@ -196,8 +196,11 @@ replace the pool's copy. A pull request can read the cache but never change
 it for anyone else. Do not store credentials there, such as the token that
 `actions/checkout` leaves in `.git/config`.
 
-Run that workflow after changes to a lockfile and once a day. It should start
-from an empty folder now and then, so old files do not pile up.
+Run that workflow after changes to a lockfile and once a day. List it under
+`also` in the file, and give its job a route like any other. Idle guests that
+still have the old copy leave as soon as their replacements are online. The
+job should start from an empty folder now and then, so old files do not pile
+up.
 
 ## How it works
 

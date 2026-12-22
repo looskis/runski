@@ -36,6 +36,8 @@ ASSIGNED = re.compile(r"Assigned ([1-9][0-9]?) Studio workers")
 REFS = "refs/runski/turn/"
 DOMAIN = "runski-turn-v2"
 ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
+# The same trusted events as in studio-queue.yml.
+EVENTS = {"push", "pull_request", "workflow_dispatch", "schedule"}
 # A waiting job lasts 15 minutes at most.
 WINDOW = 1000
 # An offered turn that its run never answers goes to the next run.
@@ -143,7 +145,7 @@ def identity(row, repo, spec):
 def eligible(row, repo, spec, now):
     if row["status"] not in ACTIVE or row["conclusion"] is not None:
         return None
-    if (row["event"] not in ("push", "pull_request", "workflow_dispatch") or
+    if (row["event"] not in EVENTS or
             (row["head_repository"] or {}).get("full_name") != repo or
             not row["actor"]["login"] or row["actor"]["login"].lower() == "dependabot[bot]"):
         return None

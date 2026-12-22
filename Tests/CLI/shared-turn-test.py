@@ -252,10 +252,14 @@ class Turns(Case):
         self.assertEqual(self.studio.owner["attempt"], 3)
         self.assertEqual(self.answer(A, 1, attempt=3), "go.main_3")
 
+    def test_the_reusable_workflow_accepts_the_same_events(self):
+        text = (ROOT / ".github/workflows/studio-queue.yml").read_text()
+        self.assertEqual(set(re.findall(r"github\.event_name == '(\w+)'", text)), turn.EVENTS)
+
     def test_small_workflows_start_beside_the_turn_one_at_a_time(self):
         self.hub.idle[B] = {"docs": 1}
         self.hub.run(A, 1, age=4)
-        self.hub.run(B, 2, age=3, file="docs.yml")
+        self.hub.run(B, 2, age=3, file="docs.yml", event="schedule")
         self.hub.run(B, 3, age=2, file="docs.yml")
         self.assertEqual(self.tick(), 1)
         self.assertEqual([self.answer(B, 2), self.answer(B, 3)], ["go.docs_1", "wait.10"])
@@ -287,7 +291,7 @@ class Turns(Case):
 
     def test_ignores_forks_bots_old_runs_other_events_and_skipped_routes(self):
         self.hub.run(A, 1, [job(turn.ROUTE, "", "completed", "skipped")])
-        self.hub.run(A, 2, event="schedule")
+        self.hub.run(A, 2, event="pull_request_target")
         self.hub.run(B, 3, head_repository=dict(full_name="Fork/ui"))
         self.hub.run(B, 4, head_repository=None)
         self.hub.run(C, 5, actor=dict(login="Dependabot[bot]"))
