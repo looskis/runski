@@ -343,11 +343,11 @@ class Moving(Case):
         self.quiet(studio.activate, self.folder())
         now = int(studio.time.time())
         turn = dict(repo=REPO, run=4, created=now - 90, granted=now - 80, workers=2)
-        studio.store(studio.STATE / "shared-turn/status.json", dict(ts=now, owner=turn, queue=[1]))
+        studio.store(studio.STATE / "shared-turn/status.json", dict(ts=now, owners=[turn, dict(turn, run=5)], queue=[1]))
         studio.store(studio.STATE / "shared-turn/turns.jsonl", json.dumps(dict(turn, released=now)).encode())
         self.commands.reset_mock()
         self.quiet(studio.status, None)
-        self.assertRegex(self.said, r"Services 3, all running\nQueue    Example/api run 4 for 8\ds, 1 waiting\n.*waited 10s, used 80s, 2 workers")
+        self.assertRegex(self.said, r"Services 3, all running\nQueue    Example/api run 4 for 8\ds, Example/api run 5 for 8\ds, 1 waiting\n.*waited 10s, used 80s, 2 workers")
         self.assertIn("0 of 4 VMs, 2 kept idle", self.said)
         self.commands.assert_not_called()
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Offer one physical build host to one private workflow run at a time.
+"""Share one physical build host between the workflow runs of private repositories.
 
+Runs start in order. One has the whole host, or several that fit on it together.
 Every waiting run gets a live, signed answer. Its turn comes with the number of
 workers ready for it. All others learn how long the host stays busy. An answer
 is a short-lived Git ref outside branches and tags, which a waiting job reads
@@ -44,6 +45,8 @@ WINDOW = 1000
 UNANSWERED = 180
 # Overlapping two runs is only slower. An unreadable run must not block everyone.
 UNREADABLE = 600
+# By then a run has either decided and claimed its workers, or some job never will.
+ARRIVED = 150
 RENEW = 25
 # Poll less important lists, and a run that just started its jobs, at this pace.
 SLOWER = 12
@@ -65,7 +68,7 @@ def config(value):
     require(len({k.lower() for k in value}) == len(value))
     for repo, spec in value.items():
         forecast["repository"](repo)
-        require(isinstance(spec, dict) and set(spec) - {"hosted-jobs", "also"} == {"workflow", "seconds"})
+        require(isinstance(spec, dict) and set(spec) - {"hosted-jobs", "also", "cores"} == {"workflow", "seconds"})
         if "hosted-jobs" in spec:
             labels = spec["hosted-jobs"]
             require(isinstance(labels, dict) and 1 <= len(labels) <= 64)
@@ -79,7 +82,7 @@ def config(value):
         files = [spec["workflow"], *also]
         require(all(isinstance(f, str) and re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.ya?ml", f) for f in files)
                 and len(set(files)) == len(files))
-        require(number(spec["seconds"]) <= 3600)
+        require(number(spec["seconds"]) <= 3600 and number(spec.get("cores", 1)) <= 1024)
     return value
 
 
@@ -247,24 +250,27 @@ def released(owner, spec, now, jobs=job_list):
     require(row["status"] in ACTIVE and row["conclusion"] is None)
     rows = jobs(owner)
     state, workers = progress(rows)
+    there = [job.get("status") for job in on_studio(rows)]
+    owner["started"] = there.count("in_progress") + there.count("completed")
     if state == "studio":
         # Hosted jobs may finish later. They no longer need the Studio.
         owner["workers"] = workers
-        return sum(job.get("status") == "completed" for job in on_studio(rows)) >= workers
+        return there.count("completed") >= workers
     if state == "older":
         # It never says how many workers it takes. Keep its turn until the run ends.
-        owner["workers"] = len(on_studio(rows))
+        owner["workers"] = len(there)
         return hosted_only(owner, rows, spec.get("hosted-jobs", {}))
     if state == "waiting":
         return now - owner["granted"] > UNANSWERED
     return state == "hosted"
 
 
-def signal_for(repo, owner, remaining):
-    if owner is None:
+def signal_for(repo, owners, remaining):
+    if not owners:
         return {"idle": [0]}
-    if repo == owner["repo"] and not owner["workers"]:
-        return {"turn-" + str(owner["run"]): [0]}
+    for owner in owners:
+        if owner["older"] and owner["repo"] == repo and not owner["workers"]:
+            return {"turn-" + str(owner["run"]): [0]}
     return {"waiting": [min(120, max(20, remaining))]}
 
 
@@ -275,19 +281,24 @@ def private(path, directory=False):
             else stat.S_ISREG(st.st_mode) and st.st_nlink == 1))
 
 
-def restore(path, configs):
-    if not os.path.lexists(path):
-        return None
+def restore(folder, configs):
+    """Read the runs that have the Studio. Earlier versions kept a single one in owner.json."""
+    path = next((folder / name for name in ("owner.json", "owners.json") if os.path.lexists(folder / name)), None)
+    if not path:
+        return []
     private(path)
     data = json.loads(path.read_text(), object_pairs_hook=forecast["unique"])
-    if data is None:
-        return None
-    require(isinstance(data, dict) and data["repo"] in configs and number(data["run"]) and number(data["created"]))
-    if set(data) == {"repo", "run", "created"}:  # Written by an earlier version.
-        data.update(attempt=1, light=False, sha=None, granted=data["created"], workers=0, older=True)
-    require(set(data) == {"repo", "run", "created", "attempt", "light", "sha", "granted", "workers", "older"}
-            and number(data["attempt"]) and number(data["granted"]) and type(data["workers"]) is int)
-    return data
+    owners = data if isinstance(data, list) else [data] if data else []
+    for owner in owners:
+        require(isinstance(owner, dict) and number(owner["run"]) and number(owner["created"]))
+        if set(owner) == {"repo", "run", "created"}:
+            owner.update(attempt=1, light=False, sha=None, granted=owner["created"], workers=0, older=True)
+        owner.setdefault("started", 0)
+        require(set(owner) == {"repo", "run", "created", "attempt", "light", "sha", "granted", "workers", "started", "older"}
+                and number(owner["attempt"]) and number(owner["granted"])
+                and type(owner["workers"]) is int and type(owner["started"]) is int)
+    # The configuration may have dropped a repository since.
+    return [owner for owner in owners if owner["repo"] in configs]
 
 
 def commit(path, value):
@@ -340,13 +351,15 @@ class History:
 class Studio:
     def __init__(self, configs, folder, pools):
         self.configs, self.folder, self.pools = configs, folder, pools
-        self.owner = restore(folder / "owner.json", configs)
+        self.owners = restore(folder, configs)  # Runs that have the Studio, or a share of it.
+        self.saved = None
+        self.cores = os.cpu_count()
         self.history = History(folder / "turns.jsonl", configs)
         self.settled = set()   # Runs that no longer need an answer.
         self.sent = {}         # The answer each waiting run can see now.
         self.trash = {}        # Replaced answers to delete, with the number of attempts.
         self.active = {}       # Each repository's last list of running workflows.
-        self.checked = 0       # When the current turn was last verified.
+        self.checked = {}      # When each of these runs was last verified.
         self.ready = {}        # Worker observations per repository.
         self.claim = {}        # Give a small run's jobs time to claim their workers.
         self.known, self.published = {}, {}
@@ -396,41 +409,60 @@ class Studio:
         with ThreadPoolExecutor(max(1, min(8, len(items)))) as pool:
             return list(zip(items, pool.map(attempt, items)))
 
-    def verify(self, now):
-        """Release a finished turn."""
-        owner = self.owner
-        started = owner["workers"] and now - owner["granted"] < 0.6 * min(self.history.lengths(owner["repo"]))
-        if started and 0 <= now - self.checked < SLOWER:
-            return
-        before = owner["workers"]
-        done = released(owner, self.configs[owner["repo"]], now)
-        self.checked = now
-        if done:
-            self.history.add(owner, now)
-            self.release(now, f"with {owner['workers']} workers")
-        elif owner["workers"] != before:
-            commit(self.folder / "owner.json", owner)
+    def share(self, entry):
+        """Cores that a run keeps busy. It has the whole Mac unless the configuration says otherwise."""
+        return self.cores if entry["older"] else min(self.cores, self.configs[entry["repo"]].get("cores", self.cores))
 
-    def release(self, now, detail):
-        owner, self.owner = self.owner, None
-        self.settled.add(key(owner))
-        commit(self.folder / "owner.json", None)
-        print(f"Released {owner['repo']} run {owner['run']} after {now - owner['granted']}s, {detail}", flush=True)
+    def fits(self, entry, now):
+        """Whether a run can start beside the others."""
+        for owner in self.owners:
+            # Idle workers may still be promised to an earlier run of the same repository.
+            if (owner["repo"] == entry["repo"] and now - owner["granted"] < ARRIVED
+                    and not 0 < owner["workers"] <= owner["started"]):
+                return False
+        return sum(map(self.share, [*self.owners, entry])) <= self.cores
+
+    def finished(self, owner, now):
+        """Read a run's own records, but less often while all its jobs work and none can end soon."""
+        working = (0 < owner["workers"] <= owner["started"]
+                   and now - owner["granted"] < 0.6 * min(self.history.lengths(owner["repo"])))
+        if working and 0 <= now - self.checked[key(owner)] < SLOWER:
+            return False
+        done = released(owner, self.configs[owner["repo"]], now)
+        self.checked[key(owner)] = now
+        return done
+
+    def verify(self, now):
+        """Release finished runs."""
+        for owner in self.owners:
+            self.checked.setdefault(key(owner), now)
+        for owner, done in self.each("Current turn", lambda owner: self.finished(owner, now), self.owners):
+            if done:
+                self.history.add(owner, now)
+            elif now - self.checked[key(owner)] <= UNREADABLE:
+                continue
+            self.owners.remove(owner)
+            self.settled.add(key(owner))
+            print(f"Released {owner['repo']} run {owner['run']} after {now - owner['granted']}s, "
+                  + (f"with {owner['workers']} workers" if done else "unreadable"), flush=True)
+        self.checked = {key(owner): self.checked[key(owner)] for owner in self.owners}
+
+    def save(self):
+        if self.owners != self.saved:
+            commit(self.folder / "owners.json", self.owners)
+            (self.folder / "owner.json").unlink(missing_ok=True)
+            self.saved = [dict(owner) for owner in self.owners]
 
     def assign(self, now):
-        """Give a free Studio to the oldest waiting run. Return small runs, which never need the turn."""
-        if self.owner:
-            self.checked = self.checked or now
-            self.each("Current turn", self.verify, [now])
-            if self.owner and now - self.checked > UNREADABLE:
-                self.release(now, "unreadable")
+        """Give the Studio to the oldest waiting runs that fit. Return small runs, which never need the turn."""
+        self.verify(now)
         found = {}
         for _, entries in self.each("Run list", lambda repo: self.discover(repo, now), self.configs):
             found.update(entries or {})
-        current = self.owner and key(self.owner)
+        current = set(map(key, self.owners))
         self.settled &= found.keys()
         self.queue, small = [], []
-        pending = sorted((entry for name, entry in found.items() if name not in self.settled and name != current),
+        pending = sorted((entry for name, entry in found.items() if name not in self.settled | current),
                          key=lambda e: (e["created"], e["run"], e["repo"]))
         for entry, jobs in self.each("Job list", job_list, pending):
             state, workers = progress(jobs or ())
@@ -443,23 +475,32 @@ class Studio:
                 if entry["light"] and workers:
                     self.claim[entry["repo"]] = now + 10
                 self.settled.add(key(entry))
-        if not self.owner and self.queue and not self.paused(now):
-            self.owner, self.checked = dict(self.queue.pop(0), granted=now, workers=0), now
-            commit(self.folder / "owner.json", self.owner)
-            print(f"Granted {self.owner['repo']} run {self.owner['run']} attempt {self.owner['attempt']} "
-                  f"after {now - self.owner['created']}s" + (" to an older caller" if self.owner["older"] else ""), flush=True)
+        # Nobody overtakes the oldest run, so one that needs the whole Mac gets it soon.
+        while self.queue and not self.paused(now) and self.fits(self.queue[0], now):
+            owner = dict(self.queue.pop(0), granted=now, workers=0, started=0)
+            self.owners.append(owner)
+            print(f"Granted {owner['repo']} run {owner['run']} attempt {owner['attempt']} after {now - owner['created']}s"
+                  + (" to an older caller" if owner["older"] else ""), flush=True)
+        self.save()
         return small
+
+    def estimate(self, now):
+        """Predict when each waiting run can start: in order, and as soon as enough cores are free."""
+        busy = [(self.history.remaining(owner, now), self.share(owner)) for owner in self.owners]
+        start = self.paused(now)
+        for entry in self.queue:
+            for start in sorted({start, *(end for end, _ in busy if end > start)}):
+                if sum(cores for end, cores in busy if end > start) + self.share(entry) <= self.cores:
+                    break
+            busy.append((start + self.history.typical(entry["repo"]), self.share(entry)))
+            entry["wait"] = max(10, start)
 
     def answers(self, small, now):
         """Decide what each waiting run should read now. Older callers read the variable instead."""
-        wanted, owner, pause = {}, self.owner, self.paused(now)
-        ahead = max(pause, self.history.remaining(owner, now) if owner else 0)
-        for entry in self.queue:
-            entry["wait"] = ahead
-            if not entry["older"]:
-                wanted[key(entry)] = entry, f"wait.{ahead}"
-            ahead += self.history.typical(entry["repo"])
-        ready = [owner] if owner and not owner["workers"] and not owner["older"] else []
+        self.estimate(now)
+        pause = self.paused(now)
+        wanted = {key(entry): (entry, f"wait.{entry['wait']}") for entry in self.queue if not entry["older"]}
+        ready = [owner for owner in self.owners if not owner["workers"] and not owner["older"]]
         for entry in small:
             # One at a time, so two small runs never count the same worker.
             if pause:
@@ -510,10 +551,10 @@ class Studio:
     def announce(self, now):
         """Report the same turn to older callers. A fresh report also shows that the Studio is online."""
         pause = self.paused(now)
-        remaining = max(pause, self.history.remaining(self.owner, now) if self.owner else 0)
+        remaining = max([pause, *(self.history.remaining(owner, now) for owner in self.owners)])
 
         def update(repo):
-            pools = signal_for(repo, self.owner, remaining)
+            pools = signal_for(repo, self.owners, remaining)
             if pause and pools == {"idle": [0]}:
                 pools = {"waiting": [min(120, max(20, pause))]}
             prior = self.published.get(repo)
@@ -535,7 +576,7 @@ class Studio:
     def record(self, now):
         """Keep a readable copy of the queue for the operator."""
         fields = "repo", "run", "attempt", "created", "wait"
-        status = dict(owner=self.owner and dict(self.owner), paused=self.paused(now) > 0,
+        status = dict(owners=[dict(owner) for owner in self.owners], paused=self.paused(now) > 0,
                       queue=[{name: entry[name] for name in fields} for entry in self.queue])
         if not self.status or status != self.status[1] or now - self.status[0] >= 60:
             commit(self.folder / "status.json", dict(status, ts=now))

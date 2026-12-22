@@ -138,6 +138,7 @@ class Case(unittest.TestCase):
         for target in (patch.object(turn, "read", side_effect=lambda *a: self.hub.read(*a)),
                        patch.object(turn, "send", side_effect=lambda *a: self.hub.send(*a)),
                        patch.object(turn.time, "time", side_effect=lambda: self.hub.now),
+                       patch.object(turn.os, "cpu_count", return_value=36),
                        patch.dict(turn.forecast, sign=sign, authenticate=authenticate, snapshot=self.hub.snapshot)):
             target.start()
         self.calls = patch.object(subprocess, "run", side_effect=AssertionError("unexpected command")).start()
@@ -152,7 +153,8 @@ class Case(unittest.TestCase):
         self.said = io.StringIO()
         with contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said):
             self.studio.tick(self.hub.now)
-        return self.studio.owner and self.studio.owner["run"]
+        runs = [owner["run"] for owner in self.studio.owners]
+        return runs if len(runs) > 1 else runs[0] if runs else None
 
     def answer(self, repo, run_id, attempt=1):
         """Read an answer exactly as the waiting job does."""
@@ -232,14 +234,26 @@ class Turns(Case):
         self.assertFalse(before & set(self.hub.refs))
         self.assertEqual([self.answer(A, 1), self.answer(B, 2)], ["go.main_3", "wait.390"])
 
-    def test_owner_from_the_previous_version_is_still_an_older_caller(self):
-        self.path.touch(mode=0o600)
-        self.path.write_text(json.dumps(dict(repo=A, run=1, created=NOW - 60)))
-        self.hub.run(A, 1, [job(turn.OLDER, "ubuntu-slim", "completed", "success"), *studio_jobs(2)], age=60)
-        self.hub.run(A, 2, age=5)
-        self.restart()
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(self.answer(A, 2), "wait.140")
+    def test_an_update_keeps_the_owner_that_an_earlier_version_recorded(self):
+        first = dict(repo=A, run=1, created=NOW - 60)
+        second = dict(first, attempt=1, light=False, sha="c" * 40, granted=NOW - 60, workers=2, older=False)
+        for owner, jobs in ((first, job(turn.OLDER, "ubuntu-slim", "completed", "success")), (second, selector(2, done=True))):
+            self.path.touch(mode=0o600)
+            self.path.write_text(json.dumps(owner))
+            self.hub.run(A, 1, [jobs, *studio_jobs(2)], age=60)
+            self.hub.run(A, 2, age=5)
+            with self.subTest(owner):
+                self.restart()
+                self.assertEqual(self.tick(12), 1)
+                self.assertEqual(self.answer(A, 2), f"wait.{140 - (self.hub.now - NOW)}")
+                self.assertFalse(self.path.exists())
+        self.path.write_text("null")  # An older version ran in between and found nothing to do.
+        self.path.chmod(0o600)
+        self.assertEqual(turn.restore(self.root, self.configs), [])
+        self.path.unlink()
+        self.assertEqual([owner["run"] for owner in turn.restore(self.root, self.configs)], [1])
+        del self.configs[A]
+        self.assertEqual(turn.restore(self.root, self.configs), [])
 
     def test_full_rerun_uses_the_studio_and_partial_rerun_does_not(self):
         self.hub.run(A, 1, [selector(attempt=2)], age=9000, run_attempt=2, run_started_at=iso(NOW - 5))
@@ -251,7 +265,7 @@ class Turns(Case):
         self.hub.rows[A, 1].update(run_attempt=3, run_started_at=iso(NOW))
         self.hub.jobs[A, 1] = [selector(attempt=3)]
         self.tick(4)
-        self.assertEqual(self.studio.owner["attempt"], 3)
+        self.assertEqual([owner["attempt"] for owner in self.studio.owners], [3])
         self.assertEqual(self.answer(A, 1, attempt=3), "go.main_3")
 
     def test_the_reusable_workflow_accepts_the_same_events(self):
@@ -360,7 +374,7 @@ class Turns(Case):
         for _ in range(19):
             self.assertEqual(self.tick(30), 1)
             self.assertRegex(self.answer(B, 2), "wait")
-        self.assertEqual(turn.restore(self.path, self.configs)["run"], 1)
+        self.assertEqual([owner["run"] for owner in turn.restore(self.root, self.configs)], [1])
         self.assertEqual(self.tick(30), 2)
 
     def test_lost_answers_and_failed_deletes_are_retried(self):
@@ -385,6 +399,83 @@ class Turns(Case):
         self.tick(4)
         self.tick(4)
         self.assertFalse(self.hub.refs)
+
+
+class Overlap(Case):
+    def setUp(self):
+        super().setUp()
+        self.configs[A]["cores"], self.configs[B]["cores"] = 16, 20
+
+    def work(self, repo, run_id, total=3, done=0):
+        self.hub.jobs[repo, run_id] = [selector(total, done=True), *studio_jobs(total, done)]
+
+    def test_runs_that_fit_start_together_and_nobody_overtakes_the_oldest(self):
+        self.hub.run(A, 1, age=5)
+        self.hub.run(B, 2, age=4)
+        self.hub.run(C, 3, age=3)  # Needs the whole Mac.
+        self.hub.run(A, 4, age=2)
+        self.hub.run(B, 5, age=1)
+        self.assertEqual(self.tick(), [1, 2])
+        self.assertEqual([self.answer(A, 1), self.answer(B, 2)], ["go.main_3", "go.main_3"])
+        self.assertEqual([self.answer(C, 3), self.answer(A, 4), self.answer(B, 5)], ["wait.200", "wait.400", "wait.400"])
+        self.work(A, 1)
+        self.work(B, 2)
+        self.tick(4)
+        self.hub.finish(A, 1)
+        self.assertEqual(self.tick(150), 2)
+        self.assertEqual([self.answer(C, 3), self.answer(A, 4)], ["wait.46", "wait.246"])
+        self.hub.finish(B, 2)
+        self.assertEqual(self.tick(4), 3)
+        self.hub.finish(C, 3)
+        self.assertEqual(self.tick(4), [4, 5])
+        # A restart keeps both.
+        self.restart()
+        self.assertEqual(self.tick(4), [4, 5])
+
+    def test_next_run_of_a_repository_counts_workers_only_after_the_first_has_its_own(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(A, 2, age=1)
+        for jobs in (None, [selector(3)], [selector(3, done=True), *studio_jobs(2)],
+                     [selector(3, done=True), *studio_jobs(2), job("lane 3", "self-hosted", "queued")]):
+            self.hub.jobs[A, 1] = jobs or self.hub.jobs[A, 1]
+            self.assertEqual(self.tick(4), 1)
+            self.assertEqual(self.answer(A, 2), "wait.10")
+        self.work(A, 1)
+        self.hub.idle[A] = {"main": 1}  # Replacements are still starting.
+        self.assertEqual(self.tick(4), [1, 2])
+        self.assertEqual(self.answer(A, 2), "go.main_1")
+        # A third one does not fit, whatever its workers do.
+        self.work(A, 2)
+        self.hub.run(A, 3)
+        self.assertEqual(self.tick(4), [1, 2])
+        self.assertRegex(self.answer(A, 3), "wait.1[78]")
+        self.hub.finish(A, 2)
+        self.assertEqual(self.tick(turn.SLOWER), [1, 3])
+
+    def test_a_job_that_never_starts_delays_the_next_run_only_briefly(self):
+        self.hub.run(A, 1, age=2)
+        self.hub.run(A, 2, age=1)
+        self.tick()
+        self.hub.jobs[A, 1] = [selector(3, done=True), *studio_jobs(2)]
+        self.assertEqual(self.tick(turn.ARRIVED - 4), 1)
+        self.assertEqual(self.tick(4), [1, 2])
+
+    def test_a_smaller_mac_or_an_older_caller_gives_each_run_its_own_turn(self):
+        self.hub.run(A, 1, [job(turn.OLDER, "ubuntu-slim")], age=3)
+        self.hub.run(B, 2, age=2)
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.signal(A), {"turn-1": [0]})
+        self.hub.finish(A, 1)
+        self.hub.run(A, 3, [job(turn.OLDER, "ubuntu-slim")], age=1)
+        self.assertEqual(self.tick(4), 2)
+        self.assertEqual(self.signal(A), {"waiting": [120]})
+        self.hub.finish(A, 3)
+        self.hub.run(A, 4)
+        self.studio.cores = 24
+        self.assertEqual(self.tick(4), 2)
+        self.studio.cores = 12  # Less than one run's own number.
+        self.hub.finish(B, 2)
+        self.assertEqual(self.tick(4), 4)
 
 
 class OlderCallers(Case):
@@ -562,7 +653,7 @@ class Operator(Case):
         spec = CONFIG[A]
         for bad in ({}, {**CONFIG, A.lower(): spec}, {A: dict(spec, seconds=True)}, {A: dict(spec, workflow="../ci.yml")},
                     {A: dict(spec, custom=0)}, {A: dict(spec, also="docs.yml")}, {A: dict(spec, also=[spec["workflow"]])},
-                    {A: {**spec, "hosted-jobs": {}}}, {A: {**spec, "hosted-jobs": {"build": "SELF-HOSTED"}}}):
+                    {A: dict(spec, cores=0)}, {A: dict(spec, cores="16")}, {A: {**spec, "hosted-jobs": {}}}, {A: {**spec, "hosted-jobs": {"build": "SELF-HOSTED"}}}):
             with self.subTest(bad), self.assertRaises(ValueError):
                 turn.config(bad)
 
@@ -570,7 +661,7 @@ class Operator(Case):
         self.path.write_text("null")
         self.path.chmod(0o644)
         with self.assertRaises(ValueError):
-            turn.restore(self.path, CONFIG)
+            turn.restore(self.root, CONFIG)
         self.path.chmod(0o600)
         alias = self.root / "alias"
         alias.symlink_to(self.path)
@@ -578,7 +669,7 @@ class Operator(Case):
             turn.private(alias)
         self.path.write_text('{"repo":"Example/api","run":1,"run":2,"created":1}')
         with self.assertRaises(turn.ERRORS):
-            turn.restore(self.path, CONFIG)
+            turn.restore(self.root, CONFIG)
         self.root.chmod(0o755)
         with self.assertRaises(ValueError):
             turn.serve(CONFIG, self.root, self.root, check=True)
@@ -598,7 +689,7 @@ class Operator(Case):
         with contextlib.redirect_stdout(io.StringIO()) as said:
             turn.serve(CONFIG, self.root, self.root, check=True)
         self.assertIn("Verified Example/api with 1 active runs and go.main_3", said.getvalue())
-        self.assertFalse(self.hub.writes or self.path.exists())
+        self.assertFalse(self.hub.writes or list(self.root.glob("*.json")))
 
     def test_rejected_incomplete_or_foreign_environment_variable_inventory(self):
         info = dict(full_name=A, private=True, archived=False)

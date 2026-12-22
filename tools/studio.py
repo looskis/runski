@@ -556,10 +556,9 @@ def status(args):
     try:
         queue = json.loads((STATE / "shared-turn/status.json").read_text())
         age = now - queue["ts"]
-        owner = queue["owner"]
+        runs = [f"{run['repo']} run {run['run']} for {now - run['granted']}s" for run in queue.get("owners", ())]
         say("Queue    " + ("" if age < 150 else f"STALE for {age}s, ") + ("paused, " if queue.get("paused") else "") +
-            (f"{owner['repo']} run {owner['run']} for {now - owner['granted']}s, " if owner else "free, ") +
-            f"{len(queue['queue'])} waiting")
+            f"{', '.join(runs) or 'free'}, {len(queue['queue'])} waiting")
         lines = (STATE / "shared-turn/turns.jsonl").read_text().splitlines()[-5:]
         for turn in map(json.loads, lines):
             say(f"         {time.strftime('%H:%M', time.localtime(turn['granted']))} {turn['repo']} waited "

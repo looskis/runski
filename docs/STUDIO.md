@@ -1,10 +1,11 @@
 # One Mac for the CI of several repositories
 
 A fast Mac can run the heavy CI jobs of several private repositories. Every
-job gets a new virtual machine. One workflow run at a time uses the whole
-Mac, and its jobs run in parallel. Runs that wait know how long the Mac
-stays busy, so each of them picks whatever finishes first: the Mac, or
-GitHub's own runners. When the Mac is off, runs use GitHub within seconds.
+job gets a new virtual machine, and the jobs of one run work in parallel.
+Runs take turns, or share the Mac when it has enough cores for them. Runs
+that wait know how long the Mac stays busy, so each of them picks whatever
+finishes first: the Mac, or GitHub's own runners. When the Mac is off, runs
+use GitHub within seconds.
 
 One reviewed file describes the whole setup. Installing it, updating it,
 going back and moving to another Mac are each one command.
@@ -49,7 +50,7 @@ Keep `studio.json` in a private repository. It contains no secrets.
      "hosts": [{"alias": "localhost", "slots": 2, "cpus": 30, "memory": 96}]}
   ],
   "turns": {
-    "example/api": {"workflow": "test.yml", "seconds": 300},
+    "example/api": {"workflow": "test.yml", "seconds": 300, "cores": 12},
     "example/client": {"workflow": "ci.yml", "seconds": 240, "also": ["docs.yml"]}
   }
 }
@@ -58,7 +59,8 @@ Keep `studio.json` in a private repository. It contains no secrets.
 | Field | Meaning |
 | --- | --- |
 | `pools` | [Pool settings](FLEET.md#configuration), each with one host named `localhost`. |
-| `turns` | The heavy workflow of each repository, with its typical seconds on the Mac. The Mac serves one of these runs at a time. |
+| `turns` | The heavy workflow of each repository, with its typical seconds on the Mac. Runs start in the order they were created. |
+| `cores` | Cores that one of these runs keeps busy on average. Runs work at the same time while their sum fits on the Mac. Without this number, a run has the Mac to itself. |
 | `also` | Small workflows. They never wait for a turn and take workers that are idle anyway. |
 | `forecasts` | `true` also publishes the reports that the [older routers](QUEUE.md) read. |
 | `seconds` | Typical job seconds for each pool. Only those reports use it. |
@@ -67,7 +69,11 @@ Keep `studio.json` in a private repository. It contains no secrets.
 Set `idle` to the number of workers that one run needs, and `slots` to twice
 that. The next run's machines then start while the current run still works.
 A guest's CPUs and memory are limits, not reservations, so pools may add up
-to more than the Mac has. Only one heavy run uses them at a time.
+to more than the Mac has.
+
+Leave out `cores` at first. Later, watch a few runs in Activity Monitor. Many
+test jobs mostly wait for a database or a disk, so two such runs side by side
+take hardly longer than one. A build that uses every core is better off alone.
 
 ## Use it from a workflow
 
@@ -205,9 +211,13 @@ up.
 ## How it works
 
 One [coordinator](../tools/shared-turn.py) on the Mac looks at the active runs
-of all repositories every four seconds. It gives a free Mac to the oldest
-waiting run and tells the others how long the Mac stays busy, based on recent
-turns. An answer is a signed Git reference below `refs/runski/turn/` in the
+of all repositories every four seconds. It starts the oldest waiting run as
+soon as the Mac has enough free cores for it. Nobody overtakes that run, so
+one that needs the whole Mac gets it soon. The others learn when they can
+start, based on recent runs. Two runs of the same repository use the same
+pools, so the second one starts once every job of the first has its worker.
+
+An answer is a signed Git reference below `refs/runski/turn/` in the
 run's own repository. It names no secrets, expires after 90 seconds and is
 deleted afterwards. Such references start no workflows and do not appear as
 branches or tags.
