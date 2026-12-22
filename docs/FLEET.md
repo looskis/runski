@@ -14,6 +14,9 @@ To run all pools of one Mac from a single file, use [the Studio
 guide](STUDIO.md). The same coordinator can also [include SSH pools in
 live routing](STUDIO.md#share-work-with-other-macs).
 
+To distribute one build output to fresh Linux test guests on a private
+Thunderbolt network, see the experimental [artifact relay](RELAY.md).
+
 ## Run everything on one Mac
 
 Use the [local fleet](../tools/fleet.py) on a trusted Apple Silicon Mac with
