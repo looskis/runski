@@ -215,9 +215,12 @@ def hosted_only(entry, jobs, expected):
     return bool(expected) and seen == expected.keys()
 
 
-def on_studio(jobs):
-    return [job for job in jobs if job.get("conclusion") != "skipped"
-            and "self-hosted" in [str(label).lower() for label in job.get("labels") or ()]]
+def on_studio(jobs, known=None):
+    """Jobs for this Mac's pools. One that asks for any other label runs on another machine."""
+    def here(job):
+        labels = {str(label).lower() for label in job.get("labels") or ()}
+        return "self-hosted" in labels and (known is None or labels <= known)
+    return [job for job in jobs if job.get("conclusion") != "skipped" and here(job)]
 
 
 def progress(jobs):
@@ -236,7 +239,7 @@ def progress(jobs):
     return "unknown", 0
 
 
-def released(owner, spec, now, jobs=job_list):
+def released(owner, spec, now, jobs=job_list, known=None):
     """Whether the Studio is free again, decided only from this run's own records."""
     row = read(owner["repo"], "/actions/runs/" + str(number(owner["run"])))
     latest = identity(row, owner["repo"], spec)
@@ -250,7 +253,7 @@ def released(owner, spec, now, jobs=job_list):
     require(row["status"] in ACTIVE and row["conclusion"] is None)
     rows = jobs(owner)
     state, workers = progress(rows)
-    there = [job.get("status") for job in on_studio(rows)]
+    there = [job.get("status") for job in on_studio(rows, known)]
     owner["started"] = there.count("in_progress") + there.count("completed")
     if state == "studio":
         # Hosted jobs may finish later. They no longer need the Studio.
@@ -389,6 +392,14 @@ class Studio:
         idle = [f"{pool}_{times.count(0)}" for pool, times in sorted(report["pools"].items()) if 0 in times]
         return ".".join(["go", *idle] if idle else ["go", "none"])
 
+    def labels(self, repo):
+        """Every label that a job on one of this Mac's pools can ask for."""
+        try:
+            pools = forecast["load"](repo, self.pools, self.folder.parent, None)[0].values()
+        except ERRORS:
+            return None  # Count every self-hosted job rather than release a turn too early.
+        return forecast["fleet"]["RESERVED"] | {label.lower() for pool in pools for label in pool["labels"]}
+
     def discover(self, repo, now):
         rows = recent(repo, self.configs[repo])
         stamped = self.active.get(repo)
@@ -428,7 +439,7 @@ class Studio:
                    and now - owner["granted"] < 0.6 * min(self.history.lengths(owner["repo"])))
         if working and 0 <= now - self.checked[key(owner)] < SLOWER:
             return False
-        done = released(owner, self.configs[owner["repo"]], now)
+        done = released(owner, self.configs[owner["repo"]], now, known=self.labels(owner["repo"]))
         self.checked[key(owner)] = now
         return done
 

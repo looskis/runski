@@ -228,7 +228,8 @@ It takes no code from the pull request. The Mac needs no open port, and no
 GitHub credential ever enters a guest or a workflow.
 
 A turn ends when the run's last job on the Mac is done, even if its hosted
-jobs continue. A run that does not use its turn within three minutes loses it.
+jobs continue. Jobs on other self-hosted machines count as hosted here, as long
+as they ask for a label that none of the Mac's pools has. A run that does not use its turn within three minutes loses it.
 
 Another service keeps [every action that the workflows use](LINUX.md#actions-and-images-that-are-already-there),
 so a job starts its own steps right away.
