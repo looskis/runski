@@ -21,6 +21,8 @@ mkdir -p "$cache"
     exit 2
 }
 lab=$(mktemp -d /tmp/runski.XXXXXXXX)
+# A restarted coordinator finds its guests here. Without a folder, a guest is gone.
+echo "$name $$" >"$lab/guest"
 export HOME="$lab/home" LIMA_HOME="$lab/lima" XDG_CACHE_HOME="$lab/cache" TMPDIR="$lab/tmp/"
 mkdir "$HOME" "$lab/tmp" "$lab/cache" "$lab/tools"
 suspect=
@@ -36,7 +38,8 @@ cleanup() {
     local rc=$?
     trap - EXIT HUP INT TERM
     # A disk that failed to start must not fail every later guest as well.
-    if [[ -n $suspect && $rc != 0 && $rc != 130 ]]; then rm -f "$suspect"; fi
+    # Being told to stop, by one of these signals, says nothing about the disk.
+    if [[ -n $suspect && ! $rc =~ ^(0|129|130|143)$ ]]; then rm -f "$suspect"; fi
     if ! remove_guest; then
         echo "VM cleanup failed. Inspect private lab $lab" >&2
         exit 1
@@ -220,6 +223,12 @@ sudo -n -H -u ciworker openssl version
 WEB
 fi
 guest sudo -n -H -u ciworker tar -xzf - -C /opt/actions-runner <"$cache/runner-2.339.1.tgz"
+# GitHub's own archive of its most used actions. The runner takes an action from
+# it when the exact commit matches, instead of downloading it again for each job.
+fetch https://github.com/actions/action-versions/releases/download/v1.0.60/action-versions.tar.gz actions-1.0.60.tgz bb91db696916cd1a675d3626481e59688f4a9b006a62f57250c88c96d8c4537e
+# shellcheck disable=SC2016
+guest sudo -n -H -u ciworker bash -ec 'cd /opt/actions-runner; mkdir archives; tar -xzf - -C archives; echo "ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=$PWD/archives" >>.env' \
+    <"$cache/actions-1.0.60.tgz"
 if [[ $profile == rust || $profile == web ]]; then
     fetch https://nodejs.org/dist/v22.23.0/node-v22.23.0-linux-arm64.tar.xz node-22.23.0.txz 4018815ac1bed4f18208901bbde524fee881253b591ee7bc952660e69bd057af
     fetch https://go.dev/dl/go1.27.5.linux-arm64.tar.gz go-1.27.5.tgz 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb

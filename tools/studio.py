@@ -244,12 +244,14 @@ def pool_of(path):
 
 
 def drain(cfg, deadline):
-    """Wait for running jobs, then give up every idle registration."""
-    repo, name, told = cfg["repository"], cfg["pool"], 0
+    """Wait for running jobs and starting guests, then give up every idle registration."""
+    repo, name, told, patience = cfg["repository"], cfg["pool"], 0, time.monotonic() + 180
     while True:
+        leases = {path.stem for path in STATE.glob(name + ".*.active")}
         rows = fleet["registrations"](repo, name + ".")
         busy = [row["name"] for row in rows.values() if row["busy"]]
-        if not busy:
+        starting = leases - set(rows) if time.monotonic() < patience else ()
+        if not busy and not starting:
             for row in rows.values():
                 try:
                     fleet["api"](repo, f"/{row['id']}", "DELETE", None)
@@ -259,7 +261,7 @@ def drain(cfg, deadline):
                 return
         if time.monotonic() > deadline:
             raise Stop(f"{name}: {len(busy)} jobs are still running. Nothing was interrupted.")
-        if time.monotonic() - told > 60:
+        if busy and time.monotonic() - told > 60:
             told = time.monotonic()
             say(f"{name}: waiting for {len(busy)} running jobs")
         time.sleep(5)
@@ -277,8 +279,12 @@ def switch(label, old, new, deadline):
             if time.monotonic() > limit:
                 raise Stop(f"{label} did not stop")
             time.sleep(0.5)
-        if cfg and (left := sorted(STATE.glob(cfg["pool"] + ".*.active"))):
-            raise Stop(f"{cfg['pool']}: check for a leftover VM, then remove {left[0]}")
+        # A guest can outlive its coordinator for a moment.
+        while cfg and (left := sorted(STATE.glob(cfg["pool"] + ".*.active"))):
+            fleet["settle_leases"](STATE, cfg)
+            if left[0].exists() and time.monotonic() > limit:
+                raise Stop(f"{cfg['pool']}: check for a leftover VM, then remove {left[0]}")
+            time.sleep(1)
     target = AGENTS / (label + ".plist")
     if not new:
         target.unlink(missing_ok=True)

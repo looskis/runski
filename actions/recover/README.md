@@ -7,32 +7,33 @@ this policy to a deployment, publish, migration, or external side effect.
 
 ## Configure the test workflow
 
-Use a fixed revision of the [Studio-first workflow](../../docs/QUEUE.md).
-Set the calling job's name to `Studio selective attempt` and include
-`github.run_attempt == '1'` in its existing eligibility check. This
-identifies opted-in runs by their hosted selector job and skips the
-selector on a full rerun. Make sure workloads use their normal hosted
-matrix when selection is skipped. Continue to gate tests on required
+Use a fixed revision of the
+[shared Studio workflow](../../docs/STUDIO.md#use-it-from-a-workflow) and
+name the calling job `Studio selective attempt`. This identifies opted-in
+runs by their hosted waiting job. Continue to gate tests on required
 upstream jobs. Use a per-run concurrency group on retries to avoid
 displacing pending work for newer commits.
 
 ### Retrying the failed jobs only
 
-The default `retry: full` reruns the entire workflow. To preserve completed
-work, set `retry: failed`. GitHub reruns failed jobs and their dependents.
-Older workflows named `Studio first attempt` always receive a full rerun,
-even when the controller requests selective recovery.
-It reuses the outputs of successful jobs, including the original selector.
-Guard each worker destination independently, even if the selector itself
-is skipped on full reruns.
+The default `retry: full` reruns the entire workflow, including the wait
+for the Studio. To preserve completed work, set `retry: failed`. GitHub
+reruns failed jobs and their dependents. It reuses the outputs of successful
+jobs, including the original route. A route names the attempt that owns it,
+so retried jobs use hosted runners when each destination compares the two:
 
 ~~~yaml
 runs-on: >-
-  ${{ fromJSON(github.run_attempt == '1' &&
-      fromJSON(needs.route.outputs.routes || '{}').build == true &&
+  ${{ fromJSON(fromJSON(needs.route.outputs.routes || '{}').build == github.run_attempt &&
       '["self-hosted","Linux","ARM64","runski-linux-arm64","build"]' ||
       '["ubuntu-latest"]') }}
 ~~~
+
+Callers of the older [Studio-first workflow](../../docs/QUEUE.md) get `true`
+instead of an attempt. They need `github.run_attempt == '1'` in the calling
+job's eligibility check and in every destination. Older workflows named
+`Studio first attempt` always receive a full rerun, even when the controller
+requests selective recovery.
 
 Preserve the original matrix keys on partial retries. Use the actual
 `runner.environment` and `runner.arch` for setup and downstream checks.

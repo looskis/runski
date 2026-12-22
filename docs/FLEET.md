@@ -95,7 +95,15 @@ when starting replacements. The coordinator checks this on each inventory
 refresh. Records from an earlier boot never authorize deleting a runner or
 a disk image.
 
-An interrupted process on the same boot still needs [operator review](#shutdown-and-recovery).
+The same flag lets a Linux pool continue after its coordinator died, because
+its guests keep running. The restarted pool stops the ones without a job. If
+one still has a job, the pool ends and launchd starts it again 90 seconds
+later. Each supervisor keeps its guest in a folder `/tmp/runski.*` with the
+guest's name, and deletes that folder last. A guest counts as finished only
+when no folder has its name.
+
+A macOS guest that was interrupted on the same boot still needs [operator
+review](#shutdown-and-recovery), and so does a Linux folder that stays.
 The same applies to missing boot markers with outstanding leases, copied
 state, uncertain timestamps and malformed records. When upgrading an
 existing pool, drain its workers and reconcile old leases before first
@@ -247,6 +255,7 @@ physical capacity limit. Partition slots accordingly.
 SIGINT, SIGHUP or SIGTERM stops launches and terminates local supervisors
 or remote SSH connections. Interrupting
 an active job may cancel it. A disconnected VM can still be running.
+Local guests get 40 seconds, because launchd kills a service after 60.
 The coordinator reserves each slot on disk before launching SSH. Any
 unconfirmed shutdown leaves a private `~/.runski-fleet/<pool>.<id>.active`
 file containing just the repository and SSH alias. Further starts for this

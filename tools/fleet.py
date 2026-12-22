@@ -10,6 +10,7 @@ import plistlib
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -25,6 +26,7 @@ ALIAS = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"
 RESERVED = {"self-hosted", "linux", "macos", "windows", "arm64", "arm", "x86",
             "x64", "runski-macos", "runski-macos-arm64", "runski-linux", "runski-linux-arm64", "runski-rust", "runski-web",
             "runski-rosetta"}
+LABS = Path("/tmp")
 
 
 def require(ok, message):
@@ -163,6 +165,70 @@ def recover_local(root, cfg):
     return prior
 
 
+def guests():
+    """The folder and supervisor process of every local Linux guest, or None while any folder is unclear."""
+    found = {}
+    for lab in LABS.glob("runski.*"):
+        try:
+            name, pid = (lab / "guest").read_text().split()
+            found[name] = lab, int(pid)
+        except (OSError, ValueError):
+            if os.path.lexists(lab):
+                return None
+    return found
+
+
+def discard(lab):
+    """Delete the VM and the folder of a supervisor that was killed."""
+    if (lab / "lima/ci").exists():
+        env = dict(HOME=str(lab / "home"), LIMA_HOME=str(lab / "lima"), TMPDIR=f"{lab}/tmp/",
+                   PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        subprocess.run([str(lab / "tools/bin/limactl"), "delete", "--force", "ci"], env=env, timeout=60, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(lab)
+
+
+def settle_leases(root, cfg):
+    """Release the guests of a coordinator that died.
+
+    A Linux supervisor names its folder after its guest and deletes that folder last.
+    This stops guests without a job. A guest with a job keeps its lease until it is done.
+    """
+    leases = {path.stem: path for path in root.glob(cfg["pool"] + ".*.active")}
+    if not leases or cfg.get("platform", "linux") != "linux" or (present := guests()) is None:
+        return
+    left, stopping = leases.keys() & present.keys(), set()
+    rows = registrations(cfg["repository"], cfg["pool"] + ".") if left else {}
+    for name in left:
+        try:
+            if name in rows:
+                require(not rows[name]["busy"], "busy")
+                api(cfg["repository"], f"/{rows[name]['id']}", "DELETE", None)  # Refused if it just received a job.
+        except (ValueError, subprocess.CalledProcessError):
+            continue
+        lab, pid = present[name]
+        supervisor = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=10,
+                                    text=True, errors="replace")
+        if name in supervisor.stdout:
+            os.killpg(pid, signal.SIGTERM)
+        elif not supervisor.stdout:
+            discard(lab)
+        else:
+            continue
+        stopping.add(name)
+    deadline = time.monotonic() + 10
+    while stopping and time.monotonic() < deadline:
+        present = guests()  # Unclear for a moment while a folder is being deleted.
+        if present is not None:
+            stopping &= present.keys()
+        time.sleep(0.5)
+    for name in leases.keys() - (leases if present is None else present.keys()):
+        private_file(leases[name])
+        leases[name].rename(leases[name].with_suffix(".retired"))
+        print(f"Released {name}, a guest of a coordinator that stopped early", flush=True)
+
+
 def prior_offline(cfg, prior, records):
     """Archived leases grant no authority to delete registrations or operate on guests."""
     ignored = set()
@@ -194,6 +260,7 @@ def locked(root, pool, cfg=None):
         if cfg and cfg.get("recover_after_reboot"):
             require(cfg["pool"] == pool, "recovery pool mismatch")
             prior = recover_local(root, cfg)
+            settle_leases(root, cfg)
         # Only the process holding the original pipe may promote a standby.
         require(not any(root.glob(pool + ".*.standby")), f"inspect unfinished standby under {root}")
         require(not any(root.glob(pool + ".*.active")), f"inspect unfinished reservations under {root}")
@@ -417,7 +484,7 @@ class Refresh:
     def stop(self):
         if not self.proc:
             return
-        for sig, seconds in ((signal.SIGTERM, 60), (signal.SIGKILL, 5)):
+        for sig, seconds in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
             try:
                 os.killpg(self.proc.pid, sig)
             except ProcessLookupError:
@@ -638,7 +705,8 @@ def stop_local(slots, once):
                 os.killpg(s.proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-    deadline = time.monotonic() + 90
+    # launchd kills a service 60 seconds after it asked it to stop.
+    deadline = time.monotonic() + 40
     for s in active:
         try:
             code = s.proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -859,7 +927,8 @@ def main():
     parser.add_argument("--prewarm-macos", action="store_true",
                         help="Prepare an unregistered standby for one local macOS slot during a busy job")
     parser.add_argument("--recover-after-reboot", action="store_true",
-                        help="Resume local pools after a verified host reboot without removing old runners")
+                        help="Resume local pools after a verified host reboot, or after this coordinator died, "
+                             "without removing old runners")
     args = parser.parse_args()
     if args.recover_after_reboot and not (args.local and args.serve):
         parser.error("--recover-after-reboot requires --local --serve")

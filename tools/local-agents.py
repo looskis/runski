@@ -28,7 +28,7 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
     def agent(suffix, script, args, extra=None):
         label = "dev.runski.local." + suffix
         return dict(Label=label, RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False),
-                    ProcessType="Background", ThrottleInterval=90, ExitTimeOut=150,
+                    ProcessType="Background", ThrottleInterval=90, ExitTimeOut=60,
                     ProgramArguments=["/usr/bin/python3", "-I", "-B", "-u", str(HERE / script), *args],
                     StandardOutPath=str(folder / (label + ".log")),
                     StandardErrorPath=str(folder / (label + ".err")),

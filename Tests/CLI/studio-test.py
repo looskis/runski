@@ -44,6 +44,9 @@ class Case(unittest.TestCase):
         patch.object(studio.time, "monotonic", side_effect=lambda: self.clock).start()
         patch.object(studio.time, "sleep", side_effect=self.sleep).start()
         self.commands = patch.object(studio.subprocess, "run", side_effect=self.command).start()
+        self.labs = home / "labs"
+        patch.dict(studio.fleet["settle_leases"].__globals__, LABS=self.labs,
+                   registrations=studio.fleet["registrations"], api=self.api).start()
         self.addCleanup(patch.stopall)
         (home / "Library/LaunchAgents").mkdir(parents=True)
         self.during = lambda: None
@@ -243,11 +246,44 @@ class Switching(Case):
         self.by_hand("build")
         self.quiet(studio.pause, 30)
         paused = (studio.STATE / "shared-turn/pause.json").read_bytes()
-        (studio.STATE / "build.00000000000000000001.active").touch()
+        lease = studio.store(studio.STATE / "build.00000000000000000001.active", b"")
+        lab = self.labs / "runski.aaaaaaaa"
+        lab.mkdir(parents=True)
+        (lab / "guest").write_text(lease.stem + " 1\n")
         with self.assertRaisesRegex(studio.Stop, "leftover VM"):
             self.quiet(studio.activate, self.folder())
         self.assertNotIn(("bootstrap", "pool.build", True), self.events)
         self.assertEqual((studio.STATE / "shared-turn/pause.json").read_bytes(), paused)
+
+        def finish():
+            if self.clock > 600:
+                studio.shutil.rmtree(self.labs, ignore_errors=True)
+        self.loaded.add(studio.PREFIX + "pool.build")
+        self.clock, self.during = 400, finish
+        self.quiet(studio.activate, self.folder())
+        self.assertIn(("bootstrap", "pool.build", True), self.events)
+        self.assertFalse(lease.exists())
+        self.assertTrue(lease.with_suffix(".retired").exists())
+
+    def test_starting_guest_is_not_interrupted(self):
+        self.by_hand("build")
+        lease = studio.store(studio.STATE / "build.00000000000000000001.active", b"")
+        stopped = []
+
+        def advance():
+            if self.clock >= 20 and not self.runners and not stopped:
+                self.runner(1, "build")
+        self.during = advance
+        launchctl = studio.launchctl.side_effect
+
+        def stop(action, *args, **options):
+            if action == "bootout" and args[-1].endswith("pool.build"):
+                stopped.append((self.clock, dict(self.runners)))
+                lease.unlink()
+            return launchctl(action, *args, **options)
+        studio.launchctl.side_effect = stop
+        self.quiet(studio.activate, self.folder())
+        self.assertEqual(stopped, [(20, {})])
 
 
 class Moving(Case):

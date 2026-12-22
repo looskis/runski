@@ -25,6 +25,7 @@ jobs:
         run: |
           bash Tests/CLI/discovery-install.sh "$PWD/.build/debug/runski"
           bash Tests/CLI/register-stdin.sh "$PWD/.build/debug/runski"
+          bash Tests/CLI/linux-stop.sh "$PWD/.build/debug/runski"
           for file in Tests/CLI/*-test.py; do
             echo "::group::$file"
             /usr/bin/python3 -I -B "$file"

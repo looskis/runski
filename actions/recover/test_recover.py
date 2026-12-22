@@ -111,6 +111,12 @@ class Recovery(unittest.TestCase):
         self.assertEqual(c.writes, [1234])
         self.assertEqual(c.modes, ["failed"])
 
+    def test_the_live_queue_retries_only_the_lost_jobs(self):
+        c = self.case
+        c.jobs[0]["name"] = "Studio selective attempt / turn"
+        self.apply(c, RECOVERY_RETRY="failed")
+        self.assertEqual(c.modes, ["failed"])
+
     def test_older_workflows_cannot_reuse_their_studio_route_on_retry(self):
         c = self.case
         self.apply(c, RECOVERY_RETRY="failed")
@@ -285,7 +291,8 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.case.writes, [1234])
 
     def test_require_the_first_attempt_contract(self):
-        for name in ["route / initial / select", "Studio first attempt", "Studio first attempt / retry1 / pause"]:
+        for name in ["route / initial / select", "Studio first attempt", "Studio first attempt / retry1 / pause",
+                     "route / turn", "Studio selective attempt / turn / select"]:
             c = Fake()
             c.jobs[0]["name"] = name
             self.reject(c)
