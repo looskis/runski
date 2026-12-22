@@ -21,8 +21,8 @@ mkdir -p "$cache"
     exit 2
 }
 lab=$(mktemp -d /tmp/runski.XXXXXXXX)
-# A restarted coordinator takes a guest for gone when no folder has its name.
-echo "$name" >"$lab/name"
+# A restarted coordinator finds its guests here. Without a folder, a guest is gone.
+echo "$name $$" >"$lab/guest"
 export HOME="$lab/home" LIMA_HOME="$lab/lima" XDG_CACHE_HOME="$lab/cache" TMPDIR="$lab/tmp/"
 mkdir "$HOME" "$lab/tmp" "$lab/cache" "$lab/tools"
 suspect=

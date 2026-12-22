@@ -95,11 +95,12 @@ when starting replacements. The coordinator checks this on each inventory
 refresh. Records from an earlier boot never authorize deleting a runner or
 a disk image.
 
-The same flag lets a Linux pool continue after its coordinator died. A guest
-outlives its coordinator until its job ends. Its supervisor deletes the folder
-with the guest's name last, so the restarted pool waits until no folder in
-`/tmp/runski.*` has that name, and then treats the guest as finished. launchd
-repeats this every 90 seconds.
+The same flag lets a Linux pool continue after its coordinator died, because
+its guests keep running. The restarted pool stops the ones without a job. If
+one still has a job, the pool ends and launchd starts it again 90 seconds
+later. Each supervisor keeps its guest in a folder `/tmp/runski.*` with the
+guest's name, and deletes that folder last. A guest counts as finished only
+when no folder has its name.
 
 A macOS guest that was interrupted on the same boot still needs [operator
 review](#shutdown-and-recovery), and so does a Linux folder that stays.

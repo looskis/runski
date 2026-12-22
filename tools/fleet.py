@@ -10,6 +10,7 @@ import plistlib
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -164,27 +165,68 @@ def recover_local(root, cfg):
     return prior
 
 
-def settle_leases(root, cfg):
-    """Release the guests of a coordinator that died, once their VMs are gone.
-
-    A Linux supervisor keeps its guest in a folder that has the guest's name, and
-    deletes the folder last. A guest that still runs a job keeps its lease, and so
-    does every guest while any folder is unclear.
-    """
-    if cfg.get("platform", "linux") != "linux":
-        return
-    present = set()
+def guests():
+    """The folder and supervisor process of every local Linux guest, or None while any folder is unclear."""
+    found = {}
     for lab in LABS.glob("runski.*"):
         try:
-            present.add((lab / "name").read_text().strip())
-        except OSError:
+            name, pid = (lab / "guest").read_text().split()
+            found[name] = lab, int(pid)
+        except (OSError, ValueError):
             if os.path.lexists(lab):
-                return
-    for lease in root.glob(cfg["pool"] + ".*.active"):
-        if lease.stem not in present:
-            private_file(lease)
-            lease.rename(lease.with_suffix(".retired"))
-            print(f"Released {lease.stem}. Its coordinator stopped early, and its VM is gone", flush=True)
+                return None
+    return found
+
+
+def discard(lab):
+    """Delete the VM and the folder of a supervisor that was killed."""
+    if (lab / "lima/ci").exists():
+        env = dict(HOME=str(lab / "home"), LIMA_HOME=str(lab / "lima"), TMPDIR=f"{lab}/tmp/",
+                   PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        subprocess.run([str(lab / "tools/bin/limactl"), "delete", "--force", "ci"], env=env, timeout=60, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(lab)
+
+
+def settle_leases(root, cfg):
+    """Release the guests of a coordinator that died.
+
+    A Linux supervisor names its folder after its guest and deletes that folder last.
+    This stops guests without a job. A guest with a job keeps its lease until it is done.
+    """
+    leases = {path.stem: path for path in root.glob(cfg["pool"] + ".*.active")}
+    if not leases or cfg.get("platform", "linux") != "linux" or (present := guests()) is None:
+        return
+    left, stopping = leases.keys() & present.keys(), set()
+    rows = registrations(cfg["repository"], cfg["pool"] + ".") if left else {}
+    for name in left:
+        try:
+            if name in rows:
+                require(not rows[name]["busy"], "busy")
+                api(cfg["repository"], f"/{rows[name]['id']}", "DELETE", None)  # Refused if it just received a job.
+        except (ValueError, subprocess.CalledProcessError):
+            continue
+        lab, pid = present[name]
+        supervisor = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=10,
+                                    text=True, errors="replace")
+        if name in supervisor.stdout:
+            os.killpg(pid, signal.SIGTERM)
+        elif not supervisor.stdout:
+            discard(lab)
+        else:
+            continue
+        stopping.add(name)
+    deadline = time.monotonic() + 10
+    while stopping and time.monotonic() < deadline:
+        present = guests()  # Unclear for a moment while a folder is being deleted.
+        if present is not None:
+            stopping &= present.keys()
+        time.sleep(0.5)
+    for name in leases.keys() - (leases if present is None else present.keys()):
+        private_file(leases[name])
+        leases[name].rename(leases[name].with_suffix(".retired"))
+        print(f"Released {name}, a guest of a coordinator that stopped early", flush=True)
 
 
 def prior_offline(cfg, prior, records):

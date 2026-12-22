@@ -127,7 +127,7 @@ class Cleanup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             disk = Path(tmp) / "shared.raw"
             disk.touch()
-            body = script + f'suspect={disk}\ntest "$(cat "$lab/name")" = {NAME}\necho "$lab"\n{ending}\n'
+            body = script + f'suspect={disk}\ntest "$(cat "$lab/guest")" = "{NAME} $$"\necho "$lab"\n{ending}\n'
             result = subprocess.run(["/bin/bash", "-c", body], env=dict(name=NAME, PATH="/usr/bin:/bin"), timeout=10,
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
             lab, *rest = result.stdout.split("\n")

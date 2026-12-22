@@ -854,32 +854,83 @@ class RebootRecovery(unittest.TestCase):
         self.assertFalse(standby.exists())
         self.assertEqual(self.recover(), {self.first})
 
-    def lab(self, name=None, folder="runski.aaaaaaaa"):
+    def lab(self, name=None, pid=0, folder="runski.aaaaaaaa"):
         lab = self.labs / folder
         lab.mkdir(parents=True, exist_ok=True)
         if name:
-            (lab / "name").write_text(name + "\n")
+            (lab / "guest").write_text(f"{name} {pid}\n")
         return lab
 
-    def test_restart_after_a_crash_waits_for_the_last_guest(self):
+    def test_restart_after_a_crash_stops_idle_guests_and_waits_for_a_job(self):
         self.recover()
         first, second = self.lease(self.first), self.lease(self.second)
-        lab = self.lab(self.first)
-        # Another folder without a name proves nothing about any guest.
-        unclear = self.lab(folder="runski.bbbbbbbb")
-        with self.assertRaisesRegex(ValueError, "unfinished"):
-            self.recover()
-        self.assertTrue(first.exists() and second.exists())
-        unclear.rmdir()
-        with self.assertRaisesRegex(ValueError, "unfinished"):
-            self.recover()
-        self.assertTrue(first.exists())
-        self.assertTrue(second.with_suffix(".retired").exists())
-        (lab / "name").unlink()
-        lab.rmdir()
-        self.assertEqual(self.recover(), set())
-        self.assertTrue(first.with_suffix(".retired").exists())
+        gone = self.lease("ci." + "c" * 20)
+        # Real processes stand in for the supervisors. Each deletes its folder when it is told to stop.
+        script = "import shutil, signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: " \
+                 "(shutil.rmtree(sys.argv[1]), sys.exit()))\nprint(flush=True)\ntime.sleep(60)"
+        labs, workers = {}, {}
+        for name in (self.first, self.second):
+            labs[name] = self.lab(folder="runski." + name[-8:])
+            workers[name] = subprocess.Popen([sys.executable, "-c", script, str(labs[name]), name],
+                                             stdout=subprocess.PIPE, start_new_session=True)
+            self.addCleanup(workers[name].stdout.close)
+            self.addCleanup(workers[name].wait)
+            self.addCleanup(workers[name].kill)
+            workers[name].stdout.readline()
+            self.lab(name, workers[name].pid, "runski." + name[-8:])
+        rows = {name: dict(id=n, name=name, busy=False) for n, name in enumerate((self.first, self.second), 1)}
+        rows[self.first]["busy"] = True
+        deleted = []
+        with patch.object(fleet, "registrations", return_value=rows), \
+                patch.object(fleet, "api", side_effect=lambda repo, path, *_: deleted.append(path)):
+            # A folder that names no guest proves nothing about any of them.
+            unclear = self.lab(folder="runski.unclear0")
+            with self.assertRaisesRegex(ValueError, "unfinished"):
+                self.recover()
+            self.assertTrue(first.exists() and second.exists() and gone.exists())
+            unclear.rmdir()
+            with self.assertRaisesRegex(ValueError, "unfinished"):
+                self.recover()
+            self.assertEqual(deleted, ["/2"])
+            self.assertEqual(workers[self.second].wait(timeout=5), 0)
+            self.assertIsNone(workers[self.first].poll())
+            self.assertTrue(first.exists())
+            self.assertTrue(second.with_suffix(".retired").exists() and gone.with_suffix(".retired").exists())
+            rows[self.first]["busy"] = False
+            self.assertEqual(self.recover(), set())
+        self.assertEqual(deleted, ["/2", "/1"])
+        self.assertEqual(workers[self.first].wait(timeout=5), 0)
         self.assertFalse(list(self.root.glob("*.active")))
+
+    def test_restart_deletes_the_vm_of_a_supervisor_that_was_killed(self):
+        self.recover()
+        for name in (self.first, self.second):
+            self.lease(name)
+            dead = subprocess.Popen(["/usr/bin/true"])
+            dead.wait()
+            lab = self.lab(name, dead.pid, "runski." + name[-8:])
+        # Only this one got as far as creating its VM.
+        (lab / "lima/ci").mkdir(parents=True)
+        tool = lab / "tools/bin/limactl"
+        tool.parent.mkdir(parents=True)
+        tool.write_text(f"#!/bin/sh\necho $LIMA_HOME $* >{self.root}/deleted\n")
+        tool.chmod(0o700)
+        with patch.object(fleet, "registrations", return_value={}):
+            self.recover()
+        self.assertEqual((self.root / "deleted").read_text(), f"{lab}/lima delete --force ci\n")
+        self.assertFalse(list(self.labs.iterdir()) or list(self.root.glob("*.active")))
+        self.assertEqual(len(list(self.root.glob("*.retired"))), 2)
+
+    def test_restart_never_signals_an_unrelated_process(self):
+        self.recover()
+        active = self.lease(self.first)
+        self.lab(self.first, os.getpid())
+        with patch.object(fleet, "registrations", return_value={}), patch.object(fleet.os, "killpg") as kill, \
+                patch.object(fleet.time, "monotonic", side_effect=range(0, 1000, 20)), \
+                self.assertRaisesRegex(ValueError, "unfinished"):
+            self.recover()
+        kill.assert_not_called()
+        self.assertTrue(active.exists())
 
     def test_macos_guest_is_never_released_by_its_folder(self):
         self.cfg["platform"] = "macos"
@@ -890,7 +941,7 @@ class RebootRecovery(unittest.TestCase):
         self.assertTrue(active.exists())
 
     def test_same_boot_active_and_unproven_restarts_fail_closed(self):
-        self.lab(self.first)
+        self.lab(folder="runski.unclear0")
         active = self.lease(self.first)
         with self.assertRaises((ValueError, RuntimeError)):
             self.recover()

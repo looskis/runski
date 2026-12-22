@@ -45,7 +45,8 @@ class Case(unittest.TestCase):
         patch.object(studio.time, "sleep", side_effect=self.sleep).start()
         self.commands = patch.object(studio.subprocess, "run", side_effect=self.command).start()
         self.labs = home / "labs"
-        patch.dict(studio.fleet["settle_leases"].__globals__, LABS=self.labs).start()
+        patch.dict(studio.fleet["settle_leases"].__globals__, LABS=self.labs,
+                   registrations=studio.fleet["registrations"], api=self.api).start()
         self.addCleanup(patch.stopall)
         (home / "Library/LaunchAgents").mkdir(parents=True)
         self.during = lambda: None
@@ -248,7 +249,7 @@ class Switching(Case):
         lease = studio.store(studio.STATE / "build.00000000000000000001.active", b"")
         lab = self.labs / "runski.aaaaaaaa"
         lab.mkdir(parents=True)
-        (lab / "name").write_text(lease.stem + "\n")
+        (lab / "guest").write_text(lease.stem + " 1\n")
         with self.assertRaisesRegex(studio.Stop, "leftover VM"):
             self.quiet(studio.activate, self.folder())
         self.assertNotIn(("bootstrap", "pool.build", True), self.events)
