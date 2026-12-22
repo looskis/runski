@@ -16,7 +16,8 @@ from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-SELECTOR = re.compile(r"Studio (first|selective) attempt / (?:initial|retry[1-5]) / select")
+# The one waiting job of studio-queue.yml, or a selector of an older router.
+SELECTOR = re.compile(r"Studio (first|selective) attempt / (?:turn|(?:initial|retry[1-5]) / select)")
 GUEST = re.compile(r"([a-z0-9][a-z0-9-]{0,23})\.[a-f0-9]{20}")
 MAX_BYTES = 4 * 1024 * 1024
 POOL = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
