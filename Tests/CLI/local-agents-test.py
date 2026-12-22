@@ -76,6 +76,20 @@ class LocalAgents(unittest.TestCase):
         plain = list(AGENTS["definitions"](paths, self.home, "test", forecast=True))
         self.assertEqual([a for a in plain if ".discovery." not in a["Label"]], agents)
 
+    def test_one_service_keeps_the_actions_of_every_repository_with_linux_guests(self):
+        mac = self.pool("native", "example/mac")
+        mac.write_text(json.dumps(dict(json.loads(mac.read_text()), platform="macos",
+                                       image="ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64)))
+        paths = [self.pool("two", "example/two"), self.pool("one"), self.pool("more"), mac]
+        plain = list(AGENTS["definitions"](paths, self.home, "test"))
+        agents = list(AGENTS["definitions"](paths, self.home, "test", archives=True))
+        added = [a for a in agents if a not in plain]
+        self.assertEqual([a["Label"] for a in added], ["dev.runski.local.actions"])
+        self.assertEqual(len(agents), len(plain) + 1)
+        self.assertEqual(added[0]["ProgramArguments"][-3:], ["example/repo", "example/two", "--serve"])
+        self.assertEqual(list(AGENTS["definitions"]([mac], self.home, "test", archives=True)),
+                         list(AGENTS["definitions"]([mac], self.home, "test")))
+
     def test_reboot_recovery_is_opt_in_and_only_for_local_pools(self):
         path = self.pool("build")
         for agent in self.generate(path):

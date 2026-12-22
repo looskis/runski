@@ -230,6 +230,9 @@ GitHub credential ever enters a guest or a workflow.
 A turn ends when the run's last job on the Mac is done, even if its hosted
 jobs continue. A run that does not use its turn within three minutes loses it.
 
+Another service keeps [every action that the workflows use](LINUX.md#actions-and-images-that-are-already-there),
+so a job starts its own steps right away.
+
 Test the whole system offline with the files in `Tests/CLI`,
 `python3 -I -B actions/turn/test_turn.py` and
 `python3 -B -m unittest discover -s actions/queue`.

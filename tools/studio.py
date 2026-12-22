@@ -35,8 +35,8 @@ RELEASES = SHARE / "releases"
 DOMAIN = f"gui/{os.getuid()}"
 PREFIX = "dev.runski.local."
 FIELDS = {"pools", "turns", "seconds", "forecasts", "prewarm-macos"}
-SCRIPTS = ("fleet.py", "shared-turn.py", "publish-forecast.py", "publish-capacity.py", "local-agents.py",
-           "studio.py", "macos-worker.sh")
+SCRIPTS = ("fleet.py", "shared-turn.py", "action-archives.py", "publish-forecast.py", "publish-capacity.py",
+           "local-agents.py", "studio.py", "macos-worker.sh")
 TART = ("https://github.com/cirruslabs/tart/releases/download/2.43.0/tart.tar.gz",
         "5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411")
 TROUBLE = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
@@ -147,7 +147,8 @@ def build(data):
     forecasts = data.get("forecasts", False)
     agents = runpy.run_path(str(folder / "tools/local-agents.py"))["definitions"](
         paths, HOME, os.environ["USER"], retire=True, recover=True, forecast=forecasts,
-        durations=seconds if forecasts else None, prewarm_macos=data.get("prewarm-macos"), shared_turns=turns, capacity=False)
+        durations=seconds if forecasts else None, prewarm_macos=data.get("prewarm-macos"), shared_turns=turns, capacity=False,
+        archives=True)
     for agent in agents:
         # Nothing outside this folder decides which version runs.
         agent["EnvironmentVariables"].update(RUNSKI_BIN=str(folder / "runski"),
@@ -193,6 +194,11 @@ def prepare_macos(folder, cfg):
 
 def prepare(folder, data):
     """Build missing guest disks first, so new workers start in seconds after the switch."""
+    if linux := sorted({pool["repository"] for pool in data["pools"] if pool.get("platform") != "macos"}):
+        say("Downloading the actions that the workflows use")
+        # Only a head start. The service repeats it, and a job can always download its own.
+        subprocess.run([sys.executable, "-I", "-B", str(folder / "tools/action-archives.py"), *linux],
+                       stdin=subprocess.DEVNULL, env=environment())
     for pool in data["pools"]:
         cfg = dict(fleet["config"](json.loads(json.dumps(pool))), local=True)
         if cfg["platform"] == "macos":
