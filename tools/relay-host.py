@@ -125,14 +125,19 @@ def find_lab(name, root=Path("/tmp")):
     return matches[0]
 
 
-def guest(path, op, name, run, digest=None):
+def bundle_prefix(run, phase):
     check(re.fullmatch(r"[1-9][0-9]{0,19}", run))
+    check(phase in (None, "early", "remaining"))
+    return "/tmp/runski-" + run + "-1" + ("-" + phase if phase else "")
+
+
+def guest(path, op, name, run, digest=None, phase=None):
+    prefix = bundle_prefix(run, phase)
     lab = find_lab(name)
     env = dict(HOME=str(lab / "home"), LIMA_HOME=str(lab / "lima"), TMPDIR=str(lab / "tmp") + "/",
                XDG_CACHE_HOME=str(lab / "cache"), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
     cmd = [lab / "tools/bin/limactl", "shell", "--workdir", "/tmp", "ci", "--",
            "sudo", "-n", "-u", "ciworker", "-H", "sh", "-ec"]
-    prefix = "/tmp/runski-" + run + "-1"
     # No guest logs on the control channel. Never expand a guest-supplied
     # path or extract an archive on the Mac.
     options = dict(env=env, stderr=subprocess.DEVNULL)

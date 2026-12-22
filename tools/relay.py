@@ -53,7 +53,7 @@ class Host:
         return json.loads(line)
 
 
-def transfer(source, peers, size, sha256):
+def transfer(source, peers, size, sha256, phase=None):
     start = time.monotonic()
     for peer in peers:
         peer.send("listen", source=source.ip, expected=dict(size=size, sha256=sha256))
@@ -63,7 +63,7 @@ def transfer(source, peers, size, sha256):
     elapsed = source.read()["seconds"]
     for peer in peers:
         peer.read()
-    log("replicated", destinations=[p.alias for p in peers], bytes_each=size, send_seconds=elapsed,
+    log("replicated", phase=phase, destinations=[p.alias for p in peers], bytes_each=size, send_seconds=elapsed,
         total_seconds=round(time.monotonic() - start, 3))
 
 
@@ -125,26 +125,42 @@ def relay(args, cfg, hosts, source, others):
             and args.producer_pool != cfg["pool"], "provide a pinned run and separate producer pool")
     validate_run(api(args, repo), args, repo)
     producer = wait_assignments(args, repo, args.producer_pool, {source.alias: source})[source.alias]
-    log("producer", host=source.alias, runner=producer)
-    source.send("export", name=producer, run=args.run_id)
+    log("producer", phase=args.phase, host=source.alias, runner=producer)
+    source.send("export", name=producer, run=args.run_id, phase=args.phase)
     result = source.read(timeout=2700)
-    log("exported", **result)
-    transfer(source, others, result["size"], result["sha256"])
-    source.send("ack", name=producer, run=args.run_id, digest=result["sha256"])
-    log("acknowledged", **source.read())
+    log("exported", phase=args.phase, **result)
+    transfer(source, others, result["size"], result["sha256"], args.phase)
+    source.send("ack", name=producer, run=args.run_id, phase=args.phase, digest=result["sha256"])
+    log("acknowledged", phase=args.phase, **source.read())
     consumers = wait_assignments(args, repo, cfg["pool"], hosts)
     for alias, name in consumers.items():
-        hosts[alias].send("import", name=name, run=args.run_id)
+        hosts[alias].send("import", name=name, run=args.run_id, phase=args.phase)
     for alias in consumers:
-        log("imported", host=alias, runner=consumers[alias], **hosts[alias].read())
+        log("imported", phase=args.phase, host=alias, runner=consumers[alias], **hosts[alias].read())
+
+
+def endpoints(cfg, source, phase):
+    """A staged build can send its first archive to a separate test pool."""
+    consumers = fleet["discovery_hosts"](cfg)
+    require(re.fullmatch(fleet["ALIAS"], source) and source.lower() != "localhost",
+            "expected a remote producer alias")
+    require(source in consumers or phase in ("early", "remaining"),
+            "include the producer in the consumer fleet for an unstaged relay")
+    aliases = list(dict.fromkeys([source, *consumers]))
+    require(2 <= len(aliases) <= 9 and len({x.lower() for x in aliases}) == len(aliases)
+            and cfg["platform"] == "linux" and all(n == 1 for n in consumers.values())
+            and all(x.lower() != "localhost" for x in aliases), "expected one Linux slot per Mac")
+    return aliases, list(consumers)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("consumers", type=Path, help="consumer fleet JSON, including the producer Mac")
+    parser.add_argument("consumers", type=Path, help="consumer fleet JSON")
     parser.add_argument("--source", required=True, help="producer SSH alias")
     parser.add_argument("--ssh-config", required=True, type=Path)
     parser.add_argument("--probe", type=int, metavar="MiB")
+    parser.add_argument("--phase", choices=("early", "remaining"),
+                        help="scope the guest files to a stage, allowing a separate producer")
     parser.add_argument("--run-id")
     parser.add_argument("--branch")
     parser.add_argument("--sha")
@@ -153,9 +169,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     cfg = fleet["config"](json.loads(args.consumers.read_text()))
-    aliases = fleet["discovery_hosts"](cfg)
-    require(2 <= len(aliases) <= 9 and all(n == 1 for n in aliases.values())
-            and cfg["platform"] == "linux" and args.source in aliases, "expected one Linux slot per Mac")
+    aliases, consumers = endpoints(cfg, args.source, args.phase)
     with ExitStack() as stack:
         hosts = {h: Host(h, args.ssh_config, stack) for h in aliases}
         source = hosts[args.source]
@@ -168,9 +182,9 @@ def main():
             require(not args.run_id and 1 <= args.probe <= 1024, "expected a 1..1024 MiB probe only")
             source.send("probe", mib=args.probe)
             result = source.read()
-            transfer(source, others, result["size"], result["sha256"])
+            transfer(source, others, result["size"], result["sha256"], args.phase)
         else:
-            relay(args, cfg, hosts, source, others)
+            relay(args, cfg, {h: hosts[h] for h in consumers}, source, others)
 
 
 if __name__ == "__main__":
