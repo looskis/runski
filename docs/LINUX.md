@@ -54,12 +54,6 @@ minutes for every guest. With `--prepared`, or `"prepared": true` in a
 [fleet file](FLEET.md#configuration), the first guest builds a clean disk once
 and every later guest starts from an instant copy of it.
 
-Every guest also has GitHub's
-[archive of its most used actions](https://github.com/actions/action-versions),
-such as `actions/checkout` and `actions/cache`. A job that uses one of the
-archived commits starts without downloading it. The runner still asks GitHub
-which commit a tag means, so a moved tag is followed as usual.
-
 ```bash
 runski linux --prepare-only --profile rust --name build.0123456789abcdef0123 \
   --url https://github.com/acme/app </dev/null
@@ -75,6 +69,27 @@ deleted, and the next guest builds a new one. Disks are in
 `~/Library/Caches/dev.runski/linux/images`.
 
 A prepared pool can also [keep caches between jobs](STUDIO.md#keep-caches-between-jobs).
+
+## Actions and images that are already there
+
+Every guest has GitHub's
+[archive of its most used actions](https://github.com/actions/action-versions),
+such as `actions/checkout` and `actions/cache`. A job that uses one of the
+archived commits starts without downloading it. The runner still asks GitHub
+which commit a tag means, so a moved tag is followed as usual.
+
+For all other public actions, run
+`python3 tools/action-archives.py --serve owner/repository` on the Mac. It
+reads the workflows on the default branch every 20 minutes and keeps the
+exact commits that they use, including those inside composite actions. Each
+guest receives its own repository's part before it registers. A job downloads
+only what is missing, such as a version that a pull request just introduced.
+[One Mac for several repositories](STUDIO.md) runs this service for you.
+
+Docker in a guest pulls the popular images of Docker Hub from
+[Google's mirror](https://cloud.google.com/artifact-registry/docs/pull-cached-dockerhub-images),
+because Docker Hub limits how much one address can pull. Every other image
+comes from Docker Hub itself.
 
 ## Build amd64 images on Apple Silicon
 

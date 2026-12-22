@@ -211,7 +211,7 @@ sudo() { [[ "$*" == "-n mount -o remount,ro /mnt/lima-rosetta" ]]; }
 
     def test_boundaries(self):
         subprocess.run(["/bin/bash", "-n"], input=SCRIPT.encode(), check=True)
-        for step in ("worker bash -se --", "\n    boot ", "\n        mount_warm\n"):
+        for step in ("worker bash -se --", "\n    boot ", "\n        mount_warm\n", "\ngive_actions\n"):
             self.assertLess(SCRIPT.index(step), SCRIPT.index("ACTIONS_RUNNER_INPUT_TOKEN"))
         # Every guest starts in one function, which ends with the boundary check.
         self.assertEqual(SCRIPT.count("lima start "), 1)
@@ -395,6 +395,32 @@ class Disks(unittest.TestCase):
                     self.assertEqual((offers / found[0]).stat().st_mode & 0o777, 0o600)
                     for name in found:
                         (offers / name).unlink()
+
+    def test_a_guest_receives_only_its_own_repositorys_actions(self):
+        kept, guest = self.cache / "actions", self.root / "guest"
+        (guest / "archives/acme_one").mkdir(parents=True)
+        (guest / "archives/acme_one/0.tar.gz").write_text("from the image")
+        for name in ("acme_one/1.tar.gz", "acme_two/2.tar.gz", "acme_other/3.tar.gz"):
+            (kept / name).parent.mkdir(parents=True, exist_ok=True)
+            (kept / name).write_text(name)
+
+        def give(*names, repo="acme/app"):
+            (kept / "acme.app.list").write_text("".join(name + "\n" for name in names))
+            done = self.bash("give_actions", run='worker() { cd "$GUEST"; "$@"; }\ngive_actions', GUEST=str(guest),
+                             repo="https://github.com/" + repo)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertFalse((guest / "new").exists())
+            return sorted(str(path.relative_to(guest / "archives")) for path in guest.glob("archives/*/*")), done.stderr
+
+        self.assertEqual(give(), (["acme_one/0.tar.gz"], ""))
+        self.assertEqual(give("acme_one/1.tar.gz", repo="acme/site"), (["acme_one/0.tar.gz"], ""))
+        # A file that is replaced at this moment does not hold up the others.
+        found, said = give("acme_one/1.tar.gz", "acme_gone/4.tar.gz")
+        self.assertEqual(found, ["acme_one/0.tar.gz", "acme_one/1.tar.gz"])
+        self.assertIn(f"Some actions for {NAME} are missing", said)
+        found, said = give("acme_one/1.tar.gz", "acme_two/2.tar.gz")
+        self.assertEqual((found, said), (["acme_one/0.tar.gz", "acme_one/1.tar.gz", "acme_two/2.tar.gz"], ""))
+        self.assertEqual((guest / "archives/acme_two/2.tar.gz").read_text(), "acme_two/2.tar.gz")
 
     def test_a_disk_that_fails_to_start_is_not_used_again(self):
         for code, kept in ((0, True), (1, False), (130, True)):

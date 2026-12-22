@@ -190,6 +190,10 @@ guest bash -se <<'PACKAGES'
 set -euo pipefail
 # Unattended updates would compete with the only job for CPU and the dpkg lock.
 sudo -n systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
+# Docker Hub limits how much one address can pull, and all guests share one.
+# Google mirrors its popular images. Docker asks Docker Hub for every other.
+sudo -n install -d /etc/docker
+echo '{"registry-mirrors": ["https://mirror.gcr.io"]}' | sudo -n tee /etc/docker/daemon.json >/dev/null
 sudo -n apt-get update -qq
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
   ca-certificates curl git jq unzip zip zstd rsync libicu74 libssl3t64 libkrb5-3 \
@@ -436,6 +440,18 @@ SCRUB
     mv "$offers/$name.new" "$offers/$name.offer"
     echo "Offered the cache disk of $name"
 }
+# The actions of this repository's workflows, kept by tools/action-archives.py.
+# The runner takes one only for the exact commit that GitHub names, and
+# downloads whatever is missing here.
+give_actions() {
+    local list=${repo#https://github.com/}
+    list="$cache/actions/${list/\//.}.list"
+    [[ -s $list ]] || return 0
+    # shellcheck disable=SC2016
+    COPYFILE_DISABLE=1 tar -cf - -C "$cache/actions" -T "$list" |
+        worker bash -ec 'mkdir new; tar -xf - -C new; cp -a new/. archives/; rm -rf new' ||
+        echo "Some actions for $name are missing. Its job downloads them" >&2
+}
 echo "Preparing a disposable Ubuntu ARM64 guest for $name"
 fetch https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-arm64.tar.gz lima-2.3.1.tgz 79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1
 tar -xzf "$cache/lima-2.3.1.tgz" -C "$lab/tools"
@@ -478,6 +494,7 @@ sys.exit("Timed out waiting for another prepared disk")'
     worker bash -ec 'for _ in {1..60}; do if docker info >/dev/null 2>&1; then exit 0; fi; sleep 0.5; done; exit 1'
     suspect=
 fi
+give_actions
 # shellcheck disable=SC2016
 printf '%s\n' "$registration" | worker bash -ec '
     IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN

@@ -121,7 +121,7 @@ class Files(Case):
         folder = self.folder()
         self.assertEqual(folder.name, studio.identify(DATA))
         agents = {path.stem.removeprefix(studio.PREFIX): plistlib.loads(path.read_bytes()) for path in (folder / "agents").glob("*")}
-        self.assertEqual(sorted(agents), ["pool.build", "pool.docs", "shared-turn"])
+        self.assertEqual(sorted(agents), ["actions", "pool.build", "pool.docs", "shared-turn"])
         for agent in agents.values():
             self.assertEqual(agent["EnvironmentVariables"]["RUNSKI_BIN"], str(folder / "runski"))
             self.assertEqual(agent["EnvironmentVariables"]["RUNSKI_MAC_WORKER"], str(folder / "tools/macos-worker.sh"))
@@ -142,7 +142,8 @@ class Files(Case):
         runs = [event[1] for event in self.events if "--prepare-only" in event[1]]
         self.assertEqual(len(runs), 1)
         self.assertRegex(runs[0], r"^R/\w+/runski linux --url https://github.com/Example/api --name build\.[0-9a-f]{20} .*--prepared")
-
+        # The first guests after the switch already find their actions.
+        self.assertRegex(self.events[-2][1], r" -I -B R/\w+/tools/action-archives\.py Example/api$")
 
     def test_a_new_mac_gets_tart_and_its_own_macos_image_once(self):
         image = "ghcr.io/cirruslabs/macos-example@sha256:" + "a" * 64
@@ -210,7 +211,7 @@ class Switching(Case):
         self.assertEqual(steps[0], ("bootstrap", "shared-turn", True))
         self.assertTrue(all(paused for _, _, paused in steps))
         self.assertLess(steps.index(("bootout", "pool.build", True)), steps.index(("bootstrap", "pool.build", True)))
-        self.assertEqual(sorted(studio.installed()), [studio.PREFIX + name for name in ("pool.build", "pool.docs", "shared-turn")])
+        self.assertEqual(sorted(studio.installed()), [studio.PREFIX + name for name in ("actions", "pool.build", "pool.docs", "shared-turn")])
         self.assertFalse((studio.STATE / "shared-turn/pause.json").exists())
 
     def test_job_that_arrives_during_the_switch_is_never_interrupted(self):
@@ -347,7 +348,7 @@ class Moving(Case):
         studio.store(studio.STATE / "shared-turn/turns.jsonl", json.dumps(dict(turn, released=now)).encode())
         self.commands.reset_mock()
         self.quiet(studio.status, None)
-        self.assertRegex(self.said, r"Services 3, all running\nQueue    Example/api run 4 for 8\ds, Example/api run 5 for 8\ds, 1 waiting\n.*waited 10s, used 80s, 2 workers")
+        self.assertRegex(self.said, r"Services 4, all running\nQueue    Example/api run 4 for 8\ds, Example/api run 5 for 8\ds, 1 waiting\n.*waited 10s, used 80s, 2 workers")
         self.assertIn("0 of 4 VMs, 2 kept idle", self.said)
         self.commands.assert_not_called()
 

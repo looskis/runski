@@ -14,12 +14,12 @@ fleet = runpy.run_path(str(HERE / "fleet.py"))
 
 
 def definitions(configs, home, user, retire=False, recover=False, forecast=False, durations=None, prewarm_macos=None,
-                shared_turns=None, capacity=True):
+                shared_turns=None, capacity=True, archives=False):
     """Emit a local agent per pool and a single set of publishers per repository."""
     if durations is not None and (not forecast or not durations.is_absolute()):
         raise ValueError("--durations requires --forecast and an absolute JSON file path")
     config_dir = None
-    pools, publishers = set(), {}
+    pools, publishers, linux = set(), {}, set()
     folder = home / ".runski-fleet" / "logs"
     binary = home / ".local/bin"
     env = dict(PATH=f"{binary}:/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(home),
@@ -50,6 +50,8 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
         repo = cfg["repository"]
         if publishers.setdefault(repo.lower(), repo) != repo:
             raise ValueError("Inconsistent repository casing")
+        if cfg["platform"] == "linux":
+            linux.add(repo)
         args = [str(path.resolve(strict=True)), "--local", "--serve"]
         if recover:
             args.append("--recover-after-reboot")
@@ -63,6 +65,8 @@ def definitions(configs, home, user, retire=False, recover=False, forecast=False
 
     if prewarm_macos is not None and prewarm_macos not in pools:
         raise ValueError("Unknown macOS prewarm pool")
+    if archives and linux:
+        yield agent("actions", "action-archives.py", [*sorted(linux), "--serve"])
     for key, repo in publishers.items():
         if capacity:
             yield agent("discovery." + key.replace("/", "."), "publish-capacity.py",
@@ -114,6 +118,8 @@ def main():
                         help="Recover local pools after a verified host reboot")
     parser.add_argument("--forecast", action="store_true",
                         help="Also publish per-pool availability forecasts for each repository")
+    parser.add_argument("--action-archives", action="store_true",
+                        help="Also keep the actions of each repository's workflows ready for Linux guests")
     parser.add_argument("--no-capacity", action="store_true",
                         help="Skip the capacity report, which only the pick-runner action reads")
     parser.add_argument("--durations", type=Path, help="Absolute path to forecast job durations JSON")
@@ -129,7 +135,7 @@ def main():
     user = pwd.getpwuid(os.getuid()).pw_name
     agents = list(definitions(args.configs, home, user, args.retire_expired, args.recover_after_reboot,
                               args.forecast, args.durations, args.prewarm_macos, args.shared_turns,
-                              not args.no_capacity))
+                              not args.no_capacity, args.action_archives))
     logs = home / ".runski-fleet" / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in [logs.parent, logs]:
