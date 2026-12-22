@@ -41,8 +41,11 @@ cd ~/.runski-fleet/apps
 
 The operator needs GitHub permission to read runner inventory and update the
 environment variable `RUNSKI_FORECAST`. No operator credential is sent to CI.
-The publisher verifies the repository, local leases, platform, labels and
-registration identities. It polls every 15 seconds and refreshes its report
+The publisher verifies the repository, coordinator leases, platform, labels and
+registration identities. A pool can use one local host or several SSH aliases.
+Only leases with the exact repository and configured alias count. The publisher
+checks each alias's slot limit before combining the estimates. It polls every
+15 seconds and refreshes its report
 at least every 45 seconds when healthy. Idle is zero. Positive values use
 the observed job age and configured duration plus VM preparation, or the
 remaining preparation time for an already booting slot. Missing or overdue

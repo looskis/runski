@@ -34,7 +34,7 @@ AGENTS = HOME / "Library/LaunchAgents"
 RELEASES = SHARE / "releases"
 DOMAIN = f"gui/{os.getuid()}"
 PREFIX = "dev.runski.local."
-FIELDS = {"pools", "turns", "seconds", "forecasts", "prewarm-macos"}
+FIELDS = {"pools", "remote-pools", "turns", "seconds", "forecasts", "prewarm-macos"}
 SCRIPTS = ("fleet.py", "shared-turn.py", "action-archives.py", "publish-forecast.py", "publish-capacity.py",
            "local-agents.py", "studio.py", "macos-worker.sh")
 TART = ("https://github.com/cirruslabs/tart/releases/download/2.43.0/tart.tar.gz",
@@ -79,13 +79,29 @@ def load(path):
         if checked["pool"] in names or repos.setdefault(checked["repository"].lower(), checked["repository"]) != checked["repository"]:
             raise Stop(f"{pool['pool']}: repeated pool name or inconsistent repository spelling")
         names.add(checked["pool"])
+    if data.get("prewarm-macos", next(iter(names))) not in names:
+        raise Stop("prewarm-macos names an unknown local pool")
+    # The SSH fleet runs on this coordinator under its own lifecycle. Include
+    # its leases in discovery without giving local cleanup authority over them.
+    local_labels = {label.lower() for pool in data["pools"] for label in pool.get("labels", [])}
+    for pool in data.get("remote-pools", []):
+        checked = fleet["config"](json.loads(json.dumps(pool)))
+        name = checked["pool"]
+        if name in names or checked["repository"] not in repos.values():
+            raise Stop(f"{name}: use a distinct remote pool for a repository with a local pool")
+        if "localhost" in fleet["discovery_hosts"](checked):
+            raise Stop(f"{name}: remote pools need SSH aliases")
+        if checked["labels"] != [name] or name in local_labels:
+            raise Stop(f"{name}: give only this remote pool its own name as a routing label")
+        names.add(name)
+    for repo in repos.values():
+        if sum(p["repository"] == repo for p in [*data["pools"], *data.get("remote-pools", [])]) > 32:
+            raise Stop(f"{repo}: discovery supports at most 32 pools per repository")
     turns = runpy.run_path(str(HERE / "shared-turn.py"))["config"](data["turns"]) if "turns" in data else {}
     for repo in set(turns) - set(repos.values()):
         raise Stop(f"{repo} shares the Studio but has no pool")
     for pool in set(data.get("seconds", {})) - names:
         raise Stop(f"seconds names an unknown pool {pool}")
-    if data.get("prewarm-macos", next(iter(names))) not in names:
-        raise Stop("prewarm-macos names an unknown pool")
     return data
 
 
@@ -142,6 +158,9 @@ def build(data):
     (folder / "runski").chmod(0o700)
     store(folder / "studio.json", data)
     paths = [store(folder / "pools" / (pool["pool"] + ".json"), pool) for pool in data["pools"]]
+    # Publishers scan this folder. Only paths in the local list get an agent.
+    for pool in data.get("remote-pools", []):
+        store(folder / "pools" / (pool["pool"] + ".json"), pool)
     seconds = store(folder / "seconds.json", data["seconds"]) if data.get("seconds") else None
     turns = store(folder / "turns.json", data["turns"]) if data.get("turns") else None
     forecasts = data.get("forecasts", False)

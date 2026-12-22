@@ -59,6 +59,7 @@ Keep `studio.json` in a private repository. It contains no secrets.
 | Field | Meaning |
 | --- | --- |
 | `pools` | [Pool settings](FLEET.md#configuration), each with one host named `localhost`. |
+| `remote-pools` | Optional [SSH pools](#share-work-with-other-macs) run separately by the same operator. The Studio reports their capacity. |
 | `turns` | The heavy workflow of each repository, with its typical seconds on the Mac. Runs start in the order they were created. |
 | `cores` | Cores that one of these runs keeps busy on average. Runs work at the same time while their sum fits on the Mac. Without this number, a run has the Mac to itself. |
 | `also` | Small workflows. They never wait for a turn and take workers that are idle anyway. |
@@ -74,6 +75,59 @@ to more than the Mac has.
 Leave out `cores` at first. Later, watch a few runs in Activity Monitor. Many
 test jobs mostly wait for a database or a disk, so two such runs side by side
 take hardly longer than one. A build that uses every core is better off alone.
+
+## Share work with other Macs
+
+Keep a build pool on the Studio. Give independent jobs such as lint or
+image builds a second pool of disposable Linux guests on other Macs.
+Add this array to the Studio file alongside `pools`. The repository must
+already have a local pool.
+
+```json
+{
+  "remote-pools": [
+    {"repository": "example/api", "pool": "satellites", "labels": ["satellites"],
+     "profile": "rust", "prepared": true, "idle": 2,
+     "hosts": [{"alias": "mini-a", "slots": 1, "cpus": 8, "memory": 10},
+               {"alias": "mini-b", "slots": 1, "cpus": 8, "memory": 10}]}
+  ]
+}
+```
+
+1. Follow the [remote fleet prerequisites](FLEET.md). Set the login user
+   and address for each SSH alias on the Studio. Verify host keys first.
+   Install the same worker build under each login. Choose CPU and memory
+   limits that leave room for macOS. Each host prepares its own guest disk.
+2. Save the object inside the array as a private `satellites.json` file.
+   Run the SSH supervisor on the Studio as the same operator. It must use
+   the same `~/.runski-fleet` directory as the publisher. For a trial use
+   `--once` in place of `--serve` and dispatch one job per slot.
+
+   ```bash
+   python3 -IB tools/fleet.py ~/studio/satellites.json --check
+   python3 -IB tools/fleet.py ~/studio/satellites.json --serve --retire-expired
+   ```
+
+3. Check and install the Studio file. The coordinator reads both pools for
+   live turns and forecasts. It never installs, drains, restarts or cleans
+   up the SSH workers. Keep the SSH supervisor running independently.
+4. Give each remote job a plan entry like
+   `{"pool":"satellites","studio":180,"hosted":400,"wait":false}`.
+   When selected, target
+   `[self-hosted, Linux, ARM64, runski-linux-arm64, runski-rust, satellites]`.
+   With `wait: false` a missing slot sends that job to its hosted fallback.
+   Keep the main build in a required pool. The Studio's CPU budget still
+   controls simultaneous runs. Count only work on the Studio in `cores`.
+
+Use a unique pool name as the sole extra label of a remote pool. Keep the
+same name out of local labels. Each pool supports up to 64 slots. A single
+host cannot use another host's spare slots. A job still runs inside one VM,
+including any local test partitions. Only pool counts reach the workflow.
+
+To withdraw a pool, remove its routes first, let assigned jobs finish,
+then [stop its SSH supervisor and reconcile leases](FLEET.md#shutdown-and-recovery).
+Remove the entry from `remote-pools` and reinstall. Never reuse the name
+of an unfinished SSH pool for local guests.
 
 ## Use it from a workflow
 

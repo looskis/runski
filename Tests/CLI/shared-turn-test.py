@@ -127,6 +127,42 @@ class GitHub:
         return dict(pools={pool: [0] * n + [86400] for pool, n in self.idle[repo].items()})
 
 
+class DistributedWorkers(unittest.TestCase):
+    def test_combined_lease_inventory_reaches_the_waiting_job(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            pools = state / "pools"
+            pools.mkdir(mode=0o700)
+            workers = {}
+            for pool, hosts in (("build", ["localhost"]), ("satellites", ["a", "b", "c", "d"])):
+                config = dict(repository=A, pool=pool, labels=[pool],
+                              hosts=[dict(alias=h, slots=1) for h in hosts])
+                path = pools / (pool + ".json")
+                path.write_text(json.dumps(config))
+                path.chmod(0o600)
+                for i, host in enumerate(hosts):
+                    name = f"{pool}.{i:020x}"
+                    lease = state / (name + ".active")
+                    lease.write_text(f"{A} {host}\n")
+                    lease.chmod(0o600)
+                    labels = ["self-hosted", "Linux", "ARM64", "runski-linux", "runski-linux-arm64", "runski-rust", pool]
+                    workers[name] = dict(id=len(workers) + 1, busy=False, os="Linux", status="online",
+                                         labels=[dict(name=label) for label in labels])
+            studio = turn.Studio(CONFIG, state / "shared-turn", pools)
+            jobs = {"tests": ("build", 100, 300), **{f"job{i}": ("satellites", 30, 80-i) for i in range(4)}}
+            with patch.dict(turn.forecast["snapshot"].__globals__, inventory=lambda repo: workers):
+                body = studio.workers(A)
+                self.assertEqual(body, "go.build_1.satellites_4")
+                self.assertEqual(waiting.allocate(body, jobs, None, set()), (dict.fromkeys(jobs, True), 5))
+                # One disconnected guest cannot block a companion with a hosted fallback.
+                workers[name]["status"] = "offline"
+                body = studio.workers(A)
+                self.assertEqual(body, "go.build_1.satellites_3")
+                self.assertIsNone(waiting.allocate(body, jobs, None, set()))
+                self.assertEqual(waiting.allocate(body, jobs, None, {"job3"}),
+                                 ({**dict.fromkeys(jobs, True), "job3": False}, 4))
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

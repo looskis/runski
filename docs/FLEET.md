@@ -11,7 +11,8 @@ install the Tart supervisor on each host and use a separate pool with
 `"platform": "macos"` and a digest-pinned image. The default is Linux.
 
 To run all pools of one Mac from a single file, use [the Studio
-guide](STUDIO.md). It installs everything on this page for you.
+guide](STUDIO.md). The same coordinator can also [include SSH pools in
+live routing](STUDIO.md#share-work-with-other-macs).
 
 ## Run everything on one Mac
 
@@ -278,6 +279,11 @@ verify the corresponding guest has stopped and remove that one registration
 in GitHub. Never delete an online or busy runner to clear a reservation.
 Leave the record in place for the next inventory check. Reconcile affected
 records before changing the repository, aliases or slot counts.
+
+If an SSH supervisor loses contact in a multi-host pool, the coordinator
+stops launching new workers and lets the other supervisors finish. The
+unconfirmed lease still blocks a restart. Idle guests can take until their
+lifetime expires to exit.
 
 For an unconfirmed shutdown:
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forecast availability of local one-job VMs. The default is a read-only preview.
+"""Forecast availability of one-job VMs supervised by this coordinator.
 
 An idle slot is 0. A positive estimate is seconds until a fresh worker should
 be ready. Consumers must treat 86400 as unknown, regardless of elapsed time.
@@ -116,15 +116,15 @@ def load(repo, configs, state, durations):
     for path in sorted(configs.glob("*.json")):
         if path == durations:
             continue
-        fleet["private_file"](path)
+        # A multi-host configuration can be larger than a single lease.
+        fleet["private_file"](path, limit=65536)
         cfg = json.loads(path.read_text(), object_pairs_hook=unique)
         require(isinstance(cfg, dict))
         if cfg.get("repository") != repo:
             continue
         fleet["config"](cfg)
-        require(len(cfg["hosts"]) == 1 and cfg["hosts"][0]["alias"] == "localhost"
-                and cfg["pool"] not in result)
-        result[cfg["pool"]] = cfg
+        require(cfg["pool"] not in result)
+        result[cfg["pool"]] = (cfg, fleet["discovery_hosts"](cfg))
     require(1 <= len(result) <= 32)
     return result, expected
 
@@ -178,33 +178,40 @@ def estimate(cfg, row, age, duration, now, history):
 
 def snapshot(repo, configs, state, durations, history, check_repo=True):
     cfgs, expected = load(repo, configs, state, durations)
-    now = int(time.time())
+    # Compare file mtimes before truncating the report timestamp. A fresh lease
+    # created within this second should not look like it came from the future.
+    now = time.time()
     if check_repo:
         info = api(repo)
         require(isinstance(info, dict) and info.get("private") is True
                 and info.get("full_name") == repo and not info.get("archived"))
     rows = inventory(repo)
     pools, observed = {}, {}
-    for pool, cfg in cfgs.items():
-        slots = cfg["hosts"][0]["slots"]
+    for pool, (cfg, remaining) in cfgs.items():
+        owners = {f"{repo} {alias}\n": alias for alias in remaining}
         times = []
         for path in state.glob(pool + ".*.active"):
             if not re.fullmatch(re.escape(pool) + r"\.[a-f0-9]{20}", path.stem):
                 continue
             try:
                 meta = fleet["private_file"](path)
-                if path.read_text() != repo + " localhost\n":
+                alias = owners.get(path.read_text())
+                if alias is None:
                     continue
             except FileNotFoundError:
                 continue  # The supervisor may have just retired this lease.
+            # Free slots on another host cannot cover an overbooked host.
+            require(remaining[alias] > 0)
+            remaining[alias] -= 1
             sample = observed[path.stem] = history.get(path.stem, {}).copy()
+            if sample.setdefault("alias", alias) != alias:
+                sample["invalid"] = True
             times.append(estimate(cfg, rows.get(path.stem), now - meta.st_mtime,
-                                  expected.get(pool), now, sample))
-        require(len(times) <= slots)
-        pools[pool] = sorted(times + [UNKNOWN] * (slots - len(times)))
+                                  expected.get(pool), int(now), sample))
+        pools[pool] = sorted(times + [UNKNOWN] * sum(remaining.values()))
     history.clear()
     history.update(observed)
-    return dict(v=1, repo=repo, ts=now, pools=pools)
+    return dict(v=1, repo=repo, ts=int(now), pools=pools)
 
 
 def authenticate(data):
@@ -295,7 +302,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     home = Path.home() / ".runski-fleet"
     parser.add_argument("repository", type=repository)
-    parser.add_argument("--configs", type=Path, default=home / "apps", help="Absolute folder of local pool JSON files")
+    parser.add_argument("--configs", type=Path, default=home / "apps", help="Absolute folder of coordinator pool JSON files")
     parser.add_argument("--state", type=Path, default=home, help="Absolute fleet state directory")
     parser.add_argument("--durations", type=Path, help="Private JSON map of pool names to expected busy seconds")
     parser.add_argument("--interval", type=int, choices=range(1, 16), default=INTERVAL, help="Polling seconds")
