@@ -68,6 +68,36 @@ fi
         self.assertEqual((self.work / "calls").read_text().splitlines(),
                          [f"image inspect {image}", f"pull {image}", f"pull {image}"])
 
+    def test_a_limited_library_image_comes_from_its_copy(self):
+        digest = "@sha256:" + "a" * 64
+        image, copy = f"public.ecr.aws/docker/library/db:15{digest}", f"mirror.gcr.io/library/db{digest}"
+        self.plan["postgres"]["image"] = image
+        limit = "Error response from daemon: error from registry: Data limit exceeded"
+        with self.fake_docker(), patch.dict(os.environ, FAILURE=limit), \
+             patch.object(self.runner.cancel_event, "wait") as wait:
+            self.runner.prepare(image)
+        wait.assert_not_called()
+        self.assertEqual((self.work / "calls").read_text().splitlines(),
+                         [f"image inspect {image}", f"pull {image}", f"pull {copy}"])
+        self.assertEqual(self.runner.copies, {image: copy})
+        # Both limited: wait, then ask the first one again.
+        (self.work / "calls").unlink()
+        with self.fake_docker(), patch.dict(os.environ, FAILURE=limit, FAIL_UNTIL="3"), \
+             patch.object(self.runner.cancel_event, "wait", return_value=False) as wait:
+            self.runner.prepare(image)
+        wait.assert_called_once()
+        self.assertEqual((self.work / "calls").read_text().splitlines()[1:],
+                         [f"pull {image}", f"pull {copy}", f"pull {image}"])
+        # A wrong name, or an image without a digest, has no copy.
+        for other, failure in ((image, "manifest unknown"), ("public.ecr.aws/docker/library/db:15", limit)):
+            (self.work / "calls").unlink()
+            with self.subTest(image=other), self.fake_docker(), \
+                 patch.dict(os.environ, FAILURE=failure, FAIL_UNTIL="99"), \
+                 patch.object(self.runner.cancel_event, "wait", return_value=False), \
+                 self.assertRaisesRegex(RuntimeError, "Failed to pull"):
+                self.runner.prepare(other)
+            self.assertNotIn("mirror", (self.work / "calls").read_text())
+
     def test_cached_image_and_permanent_failures_never_retry(self):
         with self.fake_docker(), patch.object(self.runner.cancel_event, "wait") as wait:
             with patch.dict(os.environ, INSPECT="0"):

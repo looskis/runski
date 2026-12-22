@@ -110,6 +110,7 @@ class Runner:
         self.started = time.monotonic()
         self.prefix = "runski-" + secrets.token_hex(8)
         self.active = set()
+        self.copies = {}
         self.cancelled = 0
         self.cancel_event = threading.Event()
         self.history_path = history_path
@@ -167,16 +168,24 @@ class Runner:
 
         def observe(line):
             nonlocal throttled
-            if re.search(r"\b(?:429 Too Many Requests\b|TOOMANYREQUESTS:)", line, re.IGNORECASE):
+            if re.search(r"\b(?:429 Too Many Requests\b|TOOMANYREQUESTS:|Data limit exceeded\b)", line, re.IGNORECASE):
                 throttled = True
 
-        # The registry may rate-limit manifest requests. Give it a minute
-        # across retries while compilation continues, without changing refs.
+        # The registry may limit requests or data. A copy with the same digest is the
+        # same image. Without one, give the registry a minute while compilation continues.
+        library = re.fullmatch(r"public\.ecr\.aws/docker/library/([a-z0-9._-]+)(?::[^@]+)?(@sha256:[0-9a-f]{64})", image)
+        copy = library and f"mirror.gcr.io/library/{library[1]}{library[2]}"
         for delay in (5, 15, 40, None):
             throttled = False
             if not self.command("image", ["docker", "pull", image], on_line=observe):
                 return
-            if self.cancelled or not throttled or delay is None:
+            limited = throttled
+            if copy and limited and not self.cancelled:
+                print(f"[image] Registry limit for {image}. Pulling {copy} instead.", flush=True)
+                if not self.command("image", ["docker", "pull", copy]):
+                    self.copies[image] = copy
+                    return
+            if self.cancelled or not limited or delay is None:
                 break
             wait = delay + secrets.randbelow(3)
             print(f"[image] Registry rate limited {image}. Retrying pull in {wait}s.", flush=True)
@@ -273,7 +282,8 @@ class Runner:
                 "--tmpfs", "/var/lib/postgresql/data:rw,size=4g",
                 "-e", "POSTGRES_PASSWORD", "-e", f"POSTGRES_USER={pg['user']}",
                 "-e", f"POSTGRES_DB={pg['database']}", "-e", "PGDATA=/var/lib/postgresql/data",
-                "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256", pg["image"]]
+                "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256",
+                self.copies.get(pg["image"], pg["image"])]
         for setting, value in {**pg.get("settings", {}), **SERVER}.items():
             args += ["-c", f"{setting}={value}"]
         if self.command(name, args, env, password):
@@ -335,7 +345,8 @@ done
 export PATH="/runski/bin:/usr/local/go/bin:$PATH"
 tar --no-same-owner -xf /runski/sources.tar
 """
-        return args + ["--entrypoint", "/bin/bash", self.plan["testImage"], "-euo", "pipefail",
+        return args + ["--entrypoint", "/bin/bash",
+                       self.copies.get(self.plan["testImage"], self.plan["testImage"]), "-euo", "pipefail",
                        "-c", setup + self.plan["test"]]
 
     def shard(self, index, threads, build, images, prepared):
