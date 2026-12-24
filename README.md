@@ -79,6 +79,10 @@ runski logs
 
 ## Switch providers
 
+Using the [Runski CI GitHub App](docs/GITHUB-APP.md)? The managed preview
+requires a configured runner pool. Keep your current labels until your pool
+is ready. You can run your own workers without installing the app.
+
 Register each worker with the repository or an organization that grants
 that repository access. GitHub matches all requested labels. Register
 native Mac workers with `--labels runski-macos-arm64` on Apple Silicon.
