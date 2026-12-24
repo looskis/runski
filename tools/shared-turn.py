@@ -398,7 +398,7 @@ class Studio:
             pools = forecast["load"](repo, self.pools, self.folder.parent, None)[0].values()
         except ERRORS:
             return None  # Count every self-hosted job rather than release a turn too early.
-        return forecast["fleet"]["RESERVED"] | {label.lower() for pool in pools for label in pool["labels"]}
+        return forecast["fleet"]["RESERVED"] | {label.lower() for pool, _ in pools for label in pool["labels"]}
 
     def discover(self, repo, now):
         rows = recent(repo, self.configs[repo])
