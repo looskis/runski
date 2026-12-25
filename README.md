@@ -1,4 +1,10 @@
-# runski
+<h1>
+  <a name="runski"></a>
+  <picture>
+    <source media="(max-width: 640px)" srcset="docs/brand/runski-compact.jpg">
+    <img src="docs/brand/runski.jpg" width="100%" alt="Runski CI — Build on Apple Silicon.">
+  </picture>
+</h1>
 
 **Managed Linux ARM64 preview** · [Install Runski CI](https://github.com/apps/runski-ci/installations/new) for a GitHub organization, then set `runs-on: runski-linux-arm64` on one job. [See the example, permissions and limits](docs/GITHUB-APP.md).
 
