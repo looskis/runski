@@ -37,8 +37,8 @@ jobs:
             /usr/bin/python3 -I -B "$file"
             echo "::endgroup::"
           done
-  # Default, PR and retry paths use standard GitHub runners. Only the
-  # opt-in companion workflow can request a managed ARM64 worker.
+  # The actions run on GitHub's Linux runners, with their Python.
+  # Only the opt-in push trial can use a managed ARM64 worker.
   actions:
     runs-on: >-
       ${{ inputs.runski_trial && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
