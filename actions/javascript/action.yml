@@ -1,0 +1,21 @@
+name: Runski JavaScript
+description: Plan, execute or verify a JavaScript release in a disposable job
+inputs:
+  phase:
+    description: plan, run or verify
+    required: true
+outputs:
+  matrix:
+    description: Numeric job slots
+    value: ${{ steps.js.outputs.matrix }}
+  spec:
+    description: Validated plan
+    value: ${{ steps.js.outputs.spec }}
+runs:
+  using: composite
+  steps:
+    - id: js
+      shell: bash
+      env:
+        PHASE: ${{ inputs.phase }}
+      run: python3 -IB "$GITHUB_ACTION_PATH/run.py" "$PHASE"
