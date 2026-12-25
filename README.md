@@ -8,6 +8,8 @@
 
 **Managed Linux ARM64 preview** · [Install Runski CI](https://github.com/apps/runski-ci/installations/new) for a GitHub organization, then set `runs-on: runski-linux-arm64` on one job. [See the example, permissions and limits](docs/GITHUB-APP.md).
 
+[JavaScript builds and tests](actions/javascript) support independent workspace targets, test shards and verified comparisons against a single worker.
+
 ## Run on your own Macs
 
 **Use the idle Macs you already own as GitHub Actions runners.** No changes to your

@@ -1,0 +1,19 @@
+name: Runski JS benchmark
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: runski-js-benchmark
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.run_number <= 3 && vars.RUNSKI_JS_OPTIMIZE == 'true'))
+    uses: looskis/runski/.github/workflows/javascript.yml@c45370036fb963856a49167731d13d9189cfaa31
+    with:
+      command: auto
+      workers: '4'
+      profile: standard
+      benchmark: true
