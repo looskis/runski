@@ -1,5 +1,10 @@
 name: Test
 on:
+  workflow_call:
+    inputs:
+      runski_trial:
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -8,11 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: test-${{ github.ref }}
+  group: ${{ inputs.runski_trial && 'runski-trial' || 'test' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   mac:
+    if: ${{ !inputs.runski_trial }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -31,15 +37,62 @@ jobs:
             /usr/bin/python3 -I -B "$file"
             echo "::endgroup::"
           done
-  # The actions run on GitHub's Linux runners, with their Python.
+  # Default, PR and retry paths use standard GitHub runners. Only the
+  # opt-in companion workflow can request a managed ARM64 worker.
   actions:
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ inputs.runski_trial && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'looskis/runski' && vars.RUNSKI_LINUX == 'auto' && github.run_attempt == '1' &&
+          'runski-linux-arm64' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Check the optional ARM64 result for this commit
+        id: arm
+        if: >-
+          !inputs.runski_trial && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'looskis/runski' && vars.RUNSKI_LINUX == 'auto' && github.run_attempt == '1'
+        shell: bash
+        run: |
+          set -eu
+          api="https://api.github.com/repos/looskis/runski/actions"
+          get() { curl -fsS --connect-timeout 2 --max-time 4 "$api/$1"; }
+          fallback() { echo 'Running the tests on GitHub.'; exit 0; }
+          deadline=$((SECONDS + 60))
+          while (( SECONDS < deadline )); do
+            runs=$(get "workflows/runski-linux.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=2") || fallback
+            run=$(jq -er --arg sha "$GITHUB_SHA" '
+              select(.total_count == 1) | .workflow_runs[0] |
+              select(.head_sha == $sha and .head_branch == "main" and .event == "push" and
+                .path == ".github/workflows/runski-linux.yml" and .run_attempt == 1 and
+                .repository.full_name == "looskis/runski") | .id | numbers' <<<"$runs") || fallback
+            jobs=$(get "runs/$run/attempts/1/jobs?per_page=10") || fallback
+            state=$(jq -er --arg sha "$GITHUB_SHA" '
+              [.jobs[] | select(.head_sha == $sha and .name == "trial / actions" and
+                .labels == ["runski-linux-arm64"])] |
+              if length == 0 then "waiting"
+              elif length != 1 then "unknown"
+              else .[0] |
+                if .status != "completed" then "waiting"
+                elif any(.steps[]?; .name == "Run Linux tests" and .conclusion == "failure") then "failed"
+                elif .conclusion == "success" and (.runner_name | startswith("runski-")) and
+                  any(.steps[]?; .name == "Run Linux tests" and .conclusion == "success") then "passed"
+                else "unknown" end
+              end' <<<"$jobs") || fallback
+            case "$state" in
+              passed) echo 'Runski tests passed.'; echo 'passed=true' >> "$GITHUB_OUTPUT"; exit 0 ;;
+              failed) echo '::error::Linux tests failed on Runski'; exit 1 ;;
+              waiting) sleep 5 ;;
+              *) fallback ;;
+            esac
+          done
+          fallback
+      - if: steps.arm.outputs.passed != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - run: |
+      - name: Run Linux tests
+        if: steps.arm.outputs.passed != 'true'
+        run: |
           for file in $(git ls-files 'actions/*/test_*.py' 'accelerators/**/test_*.py'); do
             echo "::group::$file"
             grep -q 'unittest.main()' "$file" || { echo "::error::$file runs no tests"; exit 1; }

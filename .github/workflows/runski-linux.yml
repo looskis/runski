@@ -1,0 +1,14 @@
+name: Optional Runski Linux
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    if: github.repository == 'looskis/runski' && vars.RUNSKI_LINUX == 'auto' && github.run_attempt == '1'
+    uses: ./.github/workflows/test.yml
+    with:
+      runski_trial: true
