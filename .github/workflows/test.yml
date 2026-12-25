@@ -26,11 +26,26 @@ jobs:
           bash Tests/CLI/discovery-install.sh "$PWD/.build/debug/runski"
           bash Tests/CLI/register-stdin.sh "$PWD/.build/debug/runski"
           bash Tests/CLI/linux-stop.sh "$PWD/.build/debug/runski"
-          for file in Tests/CLI/*-test.py; do
-            echo "::group::$file"
-            /usr/bin/python3 -I -B "$file"
-            echo "::endgroup::"
-          done
+          /usr/bin/python3 -I -B - Tests/CLI/*-test.py <<'PY'
+          import subprocess
+          import sys
+          from concurrent.futures import ThreadPoolExecutor
+
+          def run(path):
+              return subprocess.run(
+                  ["/usr/bin/python3", "-I", "-B", path],
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+              )
+
+          failed = False
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              for path, result in zip(sys.argv[1:], pool.map(run, sys.argv[1:])):
+                  print(f"::group::{path}", flush=True)
+                  sys.stdout.buffer.write(result.stdout)
+                  print("::endgroup::", flush=True)
+                  failed |= result.returncode != 0
+          sys.exit(int(failed))
+          PY
   # The actions run on GitHub's Linux runners, with their Python.
   actions:
     runs-on: ubuntu-latest
