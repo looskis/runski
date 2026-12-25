@@ -1,5 +1,9 @@
 # runski
 
+**Managed Linux ARM64 preview** · [Install Runski CI](https://github.com/apps/runski-ci/installations/new) for a GitHub organization, then set `runs-on: runski-linux-arm64` on one job. [See the example, permissions and limits](docs/GITHUB-APP.md).
+
+## Run on your own Macs
+
 **Use the idle Macs you already own as GitHub Actions runners.** No changes to your
 workflows beyond `runs-on`, no GitHub-hosted macOS minutes on the bill.
 
@@ -79,9 +83,9 @@ runski logs
 
 ## Switch providers
 
-Using the [Runski CI GitHub App](docs/GITHUB-APP.md)? The managed preview
-requires a configured runner pool. Keep your current labels until your pool
-is ready. You can run your own workers without installing the app.
+For a managed Linux job, [install the GitHub App](docs/GITHUB-APP.md) and
+select the repository. Runski CI provisions a fresh Linux ARM64 VM for
+each job. The instructions below cover workers you operate yourself.
 
 Register each worker with the repository or an organization that grants
 that repository access. GitHub matches all requested labels. Register
