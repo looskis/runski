@@ -1,0 +1,45 @@
+name: Runski parallel CI
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  shard:
+    name: Shard ${{ matrix.index }} of 4
+    runs-on: runski-linux-arm64-10
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        index: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Run the repository shard
+        env:
+          RUNSKI_SHARD_INDEX: ${{ matrix.index }}
+          RUNSKI_SHARD_COUNT: '4'
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          test "$(nproc)" -eq 10
+          bash -euo pipefail .github/runski/shard.sh
+
+  result:
+    name: Runski result
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require every shard to succeed
+        env:
+          RESULT: ${{ needs.shard.result }}
+        run: |
+          echo "Four-shard result is $RESULT" >> "$GITHUB_STEP_SUMMARY"
+          test "$RESULT" = success
