@@ -65,6 +65,45 @@ Storage, npm and PyPI endpoints. Tools must honor the supplied proxy
 settings. Direct internet, LAN, SSH, privileged containers, Docker
 services and arbitrary package mirrors are unavailable.
 
+## Four-way CI for enabled repositories
+
+The parallel pilot requires operator approval for a specific organization and
+repository. Confirm access and at least four remaining starts before using it.
+Ordinary installations keep the limits above. Without access, parallel jobs
+stay queued. Keep your existing workflow available while evaluating the pilot.
+
+Call the reusable workflow from a job in your repository. Pin the reference
+to a reviewed commit for production use.
+
+```yaml
+name: Unit tests
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  unit:
+    uses: looskis/runski/.github/workflows/parallel.yml@main
+```
+
+Commit a Bash script at `.github/runski/shard.sh` to install your dependencies
+and select the work for that VM. The workflow supplies a one-based index and
+a total of four. For example, a project with an npm lockfile and Vitest can use
+
+```bash
+npm ci
+./node_modules/.bin/vitest run --shard="$RUNSKI_SHARD_INDEX/$RUNSKI_SHARD_COUNT"
+```
+
+Each shard gets a separate clean checkout and a disposable 10-vCPU, 10 GiB
+ARM64 Linux VM. Files and processes stay local to the shard. All four jobs
+can run concurrently, subject to capacity. Each counts as one start. Each
+shard has an 18-minute job timeout and uses the same network allowlist as
+ordinary jobs. A small GitHub-hosted Linux job collects the matrix result
+with no checkout or token permissions. Require the **Runski result** check
+shown by GitHub for your caller. The four shard logs remain visible. A
+failure, cancellation or skipped matrix cannot pass the result check.
+Avoid passing secrets to this workflow.
+
 ## Permissions and trust
 
 | App permission | Purpose |
