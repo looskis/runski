@@ -57,3 +57,19 @@ To opt in on a selected repository with a `main` default branch, copy [benchmark
 Set the repository variable `RUNSKI_JS_OPTIMIZE=true` for the first three scheduled runs or dispatch the benchmark manually on main. Each run spends one start plus the chosen number of workers. Three four-way comparisons need fifteen starts, so spread them across days where necessary. Keep the revision stable for the comparisons. A scheduled run after the first three workflow runs skips the benchmark. The service reads GitHub workflow records and timings. It never clones or executes your repository on the coordinator.
 
 After three matching successful comparisons that meet the performance threshold, Optimize can open a draft companion workflow. Review its timings, permissions, target coverage and costs. Existing checks continue unchanged. Disable scheduling by clearing the variable. Remove the benchmark workflow to end the opt-in. No optimizer proposal is automatically merged.
+
+### Optional monthly comparisons
+
+Use this option if your repository can run four slots concurrently and has four or more independent targets or test shards. A single-slot installation cannot demonstrate a parallel win. Existing capped trials keep their original schedule.
+
+1. Copy [periodic.yml](periodic.yml) to `.github/workflows/runski-js-benchmark.yml` on `main`, replacing the capped template if present. The only supported edit is changing `profile: standard` to `profile: large` with an approved grant.
+2. Set the repository variable `RUNSKI_JS_OPTIMIZE` to `periodic`. GitHub [schedules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) two workers at 06:23 UTC and four workers at 14:23 UTC on days 1–3 of each month. Each comparison runs a one-worker reference first. For manual trials, dispatch three times at each size on the same main commit.
+3. Budget up to **8 Runski starts per scheduled day, 24 per full month of scheduled comparisons**. Extra manual dispatches consume more starts. A GitHub-hosted job with Contents and Pull requests read access skips benchmarks if the companion already exists or this recipe has a previous PR, even a closed one. GitHub-hosted checks, planning, verification and storage may incur charges. The schedule keeps running independently of the app, so clear the variable to stop scheduled comparisons and remove the workflow when withdrawing.
+
+### When a draft is worth reviewing
+
+Optimize checks the most recent three capped or six recurring comparisons. All must be successful first attempts on the current main commit within 14 days. They must show separate guests, real overlap between workers and verified matching results. Missing or failed comparisons block a draft until a fresh complete set qualifies.
+
+Each qualifying worker count must beat the reference by **at least 10% and five seconds in all three runs**. Parallel time includes planning, queueing for workers, uploads and verification. The reference excludes queue time. Within 2% of the fastest qualifying median, Optimize prefers the lower median total worker time. Worker time sums the parallel jobs and does not predict the bill.
+
+The draft links the measurements and proposes one manual `.github/workflows/runski-js.yml` workflow. It leaves existing CI alone. A previous proposal prevents a second draft for the same recipe. If no option qualifies, the next monthly batch can try again while scheduling remains enabled.
