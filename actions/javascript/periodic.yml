@@ -1,0 +1,55 @@
+name: Runski JS periodic benchmark
+run-name: Runski JS benchmark with ${{ inputs.workers || (github.event.schedule == '23 6 1-3 * *' && '2' || '4') }} workers
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: Worker count to measure
+        type: choice
+        options: ['2', '4']
+        required: true
+  schedule:
+    - cron: '23 6 1-3 * *'
+    - cron: '23 14 1-3 * *'
+permissions:
+  contents: read
+concurrency:
+  group: runski-js-benchmark
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && (github.event_name == 'workflow_dispatch' || vars.RUNSKI_JS_OPTIMIZE == 'periodic')
+    name: Check Runski enrollment
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - name: Check for a previous proposal
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          branch='runski-optimize/javascript-v1'
+          existing=$(gh api "$repo/contents/.github/workflows?ref=$GITHUB_SHA" |
+            jq -ser 'if length == 1 and (.[0] | type == "array" and length < 1000) then [.[0][] | select((.name | ascii_downcase) == "runski-js.yml")] | length else error("Incomplete inventory") end')
+          previous=$(gh api "$repo/pulls?state=all&head=$GITHUB_REPOSITORY_OWNER:$branch&per_page=1" |
+            jq -ser 'if length == 1 and (.[0] | type == "array") then .[0] | length else error("Incomplete proposals") end')
+          if [[ "$existing" == 0 && "$previous" == 0 ]]; then
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+          fi
+  benchmark:
+    needs: review
+    if: needs.review.outputs.needed == 'true'
+    uses: looskis/runski/.github/workflows/javascript.yml@c45370036fb963856a49167731d13d9189cfaa31
+    with:
+      command: auto
+      workers: ${{ inputs.workers || (github.event.schedule == '23 6 1-3 * *' && '2' || '4') }}
+      profile: standard
+      benchmark: true
